@@ -146,7 +146,7 @@ RUN case $DEBIAN_VERSION in \
     esac && \
     apt update &&  \
     apt install --no-install-recommends --no-install-suggests -y \
-    ninja-build git autoconf automake libtool build-essential bison flex libreadline-dev \
+    ninja-build git python3 autoconf automake libtool build-essential bison flex libreadline-dev \
     zlib1g-dev libxml2-dev libcurl4-openssl-dev libossp-uuid-dev wget ca-certificates pkg-config libssl-dev \
     libicu-dev libxslt1-dev liblz4-dev libzstd-dev zstd curl unzip g++ \
     libclang-dev \
@@ -169,7 +169,17 @@ RUN case $DEBIAN_VERSION in \
 #########################################################################################
 FROM build-deps AS pg-build
 ARG PG_VERSION
-COPY vendor/postgres-${PG_VERSION:?} postgres
+COPY vendor/postgres-${PG_VERSION:?} /vendor/postgres-${PG_VERSION}
+COPY vendor/revisions.json /vendor/revisions.json
+COPY pg_patches/v17 /pg_patches/v17
+COPY scripts/prepare_postgres.py /scripts/prepare_postgres.py
+# Replay the same verified series as storage before applying compute-only contrib changes.
+RUN if [ "${PG_VERSION}" = v17 ]; then \
+        python3 /scripts/prepare_postgres.py /build && \
+        mv /build/postgres-src/v17 /postgres; \
+    else \
+        mv "/vendor/postgres-${PG_VERSION}" /postgres; \
+    fi
 COPY compute/patches/postgres_fdw.patch .
 COPY compute/patches/pg_stat_statements_pg14-16.patch .
 COPY compute/patches/pg_stat_statements_pg17.patch .

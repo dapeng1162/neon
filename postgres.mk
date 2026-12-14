@@ -5,8 +5,7 @@
 # CI workflows and Dockerfiles can take advantage of the following
 # properties for caching:
 #
-# - Compiling the targets in this file only builds the PostgreSQL sources
-#   under the vendor/ subdirectory, nothing else from the repository.
+# - Builds use vendor/ and, for v17, scripts/prepare_postgres.py and pg_patches/v17/.
 # - All outputs go to POSTGRES_INSTALL_DIR (by default 'pg_install',
 #   see parent Makefile)
 # - intermediate build artifacts go to BUILD_DIR
@@ -30,6 +29,33 @@
 ###
 ### These are called from the main Makefile, and can also be called
 ### directly from command line
+
+# PG_V17_SOURCE can also point at an unpacked archive of the pinned commit.
+PG_V17_SOURCE ?= $(ROOT_PROJECT_DIR)vendor/postgres-v17
+PG_V17_SERIES ?= series
+PG_V17_SRC := $(abspath $(BUILD_DIR))/postgres-src/v17
+PG_V17_PREPARE = python3 $(ROOT_PROJECT_DIR)scripts/prepare_postgres.py \
+	--source "$(PG_V17_SOURCE)" --series "$(PG_V17_SERIES)" \
+	"$(BUILD_DIR)" $(if $(PG_V17_BASELINE),--baseline)
+
+.PHONY: postgres-prepare-v17 postgres-check-patches-v17 postgres-baseline-v17 postgres-csn-v17
+postgres-prepare-v17: $(PG_V17_SRC)/.neon-patch-id
+
+# Always replay into a disposable directory, even if the build is cached.
+postgres-check-patches-v17:
+	$(PG_V17_PREPARE) --check
+
+# Keep the unpatched build and install entirely separate from the new ABI.
+postgres-baseline-v17:
+	$(MAKE) BUILD_DIR="$(abspath $(BUILD_DIR))/baseline" \
+		POSTGRES_INSTALL_DIR="$(abspath $(POSTGRES_INSTALL_DIR))/baseline" \
+		PG_V17_BASELINE=1 postgres-v17
+
+# Opt in to the experimental CSN format without replacing the default installation.
+postgres-csn-v17:
+	$(MAKE) BUILD_DIR="$(abspath $(BUILD_DIR))/csn" \
+		POSTGRES_INSTALL_DIR="$(abspath $(POSTGRES_INSTALL_DIR))/csn" \
+		PG_V17_SERIES=series.csn postgres-v17
 
 # Compile and install a specific PostgreSQL version
 postgres-install-%: postgres-configure-% \
@@ -74,22 +100,40 @@ $(foreach pg_version,$(POSTGRES_VERSIONS),postgres-$(pg_version)): postgres-%: p
 ### These are not intended to be called directly, but are dependencies for the
 ### main targets.
 
+# Check content on every build. The script preserves the stamp's mtime on cache hits.
+$(PG_V17_SRC)/.neon-patch-id: FORCE
+	$(PG_V17_PREPARE)
+
+$(BUILD_DIR)/v17/config.status: $(PG_V17_SRC)/.neon-patch-id
+pg_source = $(if $(filter v17,$*),$(PG_V17_SRC),$(ROOT_PROJECT_DIR)vendor/postgres-$*)
+
 # Run 'configure'
 $(BUILD_DIR)/%/config.status:
 	mkdir -p $(BUILD_DIR)
 	test -e $(BUILD_DIR)/CACHEDIR.TAG || echo "$(CACHEDIR_TAG_CONTENTS)" > $(BUILD_DIR)/CACHEDIR.TAG
 
 	+@echo "Configuring Postgres $* build"
-	@test -s $(ROOT_PROJECT_DIR)/vendor/postgres-$*/configure || { \
+	@test -s $(pg_source)/configure || { \
 		echo "\nPostgres submodule not found in $(ROOT_PROJECT_DIR)/vendor/postgres-$*/, execute "; \
 		echo "'git submodule update --init --recursive --depth 2 --progress .' in project root.\n"; \
 		exit 1; }
+	# A patch can change the ABI or remove files, and release builds don't use --enable-depend.
+	@if [ "$*" = v17 ] && [ -f "$@" ]; then \
+		$(RM) -r "$(BUILD_DIR)/v17" "$(BUILD_DIR)/pgxn-v17" "$(BUILD_DIR)/walproposer-lib"; \
+	fi
 	mkdir -p $(BUILD_DIR)/$*
 
 	VERSION=$*; \
-	EXTRA_VERSION=$$(cd $(ROOT_PROJECT_DIR)/vendor/postgres-$$VERSION && git rev-parse HEAD); \
+	if [ "$*" = v17 ]; then \
+		EXTRA_VERSION=$$(head -n1 $(ROOT_PROJECT_DIR)pg_patches/v17/BASE_REVISION); \
+		if [ -z "$(PG_V17_BASELINE)" ]; then \
+			EXTRA_VERSION=$$EXTRA_VERSION+$$(head -c12 $(PG_V17_SRC)/.neon-patch-id); \
+		fi; \
+	else \
+		EXTRA_VERSION=$$(cd $(pg_source) && git rev-parse HEAD); \
+	fi; \
 	(cd $(BUILD_DIR)/$$VERSION && \
-	env PATH="$(EXTRA_PATH_OVERRIDES):$$PATH" $(ROOT_PROJECT_DIR)/vendor/postgres-$$VERSION/configure \
+	env PATH="$(EXTRA_PATH_OVERRIDES):$$PATH" $(pg_source)/configure \
 		CFLAGS='$(PG_CFLAGS)' LDFLAGS='$(PG_LDFLAGS)' \
 		$(PG_CONFIGURE_OPTS) --with-extra-version=" ($$EXTRA_VERSION)" \
 		--prefix=$(abspath $(POSTGRES_INSTALL_DIR))/$$VERSION > configure.log)

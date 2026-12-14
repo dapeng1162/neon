@@ -7,6 +7,8 @@
 !postgres.mk
 !rust-toolchain.toml
 !scripts/ninstall.sh
+!scripts/prepare_postgres.py
+!vendor/revisions.json
 !docker-compose/run-tests.sh
 
 # Directories
@@ -19,6 +21,7 @@
 !libs/
 !pageserver/
 !pgxn/
+!pg_patches/v17/
 !proxy/
 !endpoint_storage/
 !storage_scrubber/
@@ -26,5 +29,6 @@
 !storage_broker/
 !storage_controller/
 !vendor/postgres-*/
+vendor/postgres-*/.git
 !workspace_hack/
 !build-tools/patches
