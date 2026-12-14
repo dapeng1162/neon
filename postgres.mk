@@ -56,6 +56,10 @@ postgres-csn-v17:
 	$(MAKE) BUILD_DIR="$(abspath $(BUILD_DIR))/csn" \
 		POSTGRES_INSTALL_DIR="$(abspath $(POSTGRES_INSTALL_DIR))/csn" \
 		PG_V17_SERIES=series.csn postgres-v17
+	mkdir -p "$(abspath $(BUILD_DIR))/csn/pgxn-v17"
+	$(MAKE) PG_CONFIG="$(abspath $(POSTGRES_INSTALL_DIR))/csn/v17/bin/pg_config" \
+		-C "$(abspath $(BUILD_DIR))/csn/pgxn-v17" \
+		-f "$(ROOT_PROJECT_DIR)pgxn/Makefile" neon_rmgr
 
 # Compile and install a specific PostgreSQL version
 postgres-install-%: postgres-configure-% \

@@ -1,2 +1,5 @@
 # allows for nicer hunk headers with git show
 *.rs diff=rust
+
+# Context in unified diffs has a mandatory leading space.
+pg_patches/v17/*.patch whitespace=-blank-at-eol,-space-before-tab
