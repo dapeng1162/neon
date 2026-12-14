@@ -2,3 +2,4 @@
 0001-commit-csnlog.patch
 0002-heap-xid-base.patch
 0003-heap-xid-base-wal.patch
+0004-logical-replication-xid64.patch

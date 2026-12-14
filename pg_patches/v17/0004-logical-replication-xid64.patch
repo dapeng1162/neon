@@ -1,0 +1,1904 @@
+diff --git a/contrib/test_decoding/expected/invalidation_distribution.out b/contrib/test_decoding/expected/invalidation_distribution.out
+index ad0a944..91fedda 100644
+--- a/contrib/test_decoding/expected/invalidation_distribution.out
++++ b/contrib/test_decoding/expected/invalidation_distribution.out
+@@ -7,7 +7,7 @@ step s1_insert_tbl1: INSERT INTO tbl1 (val1, val2) VALUES (1, 1);
+ step s2_alter_pub_add_tbl: ALTER PUBLICATION pub ADD TABLE tbl1;
+ step s1_commit: COMMIT;
+ step s1_insert_tbl1: INSERT INTO tbl1 (val1, val2) VALUES (1, 1);
+-step s2_get_binary_changes: SELECT count(data) FROM pg_logical_slot_get_binary_changes('isolation_slot', NULL, NULL, 'proto_version', '4', 'publication_names', 'pub') WHERE get_byte(data, 0) = 73;
++step s2_get_binary_changes: SELECT count(data) FROM pg_logical_slot_get_binary_changes('isolation_slot', NULL, NULL, 'proto_version', '170501', 'publication_names', 'pub') WHERE get_byte(data, 0) = 73;
+ count
+ -----
+     1
+diff --git a/contrib/test_decoding/expected/replorigin.out b/contrib/test_decoding/expected/replorigin.out
+index c85e1a0..58d2452 100644
+--- a/contrib/test_decoding/expected/replorigin.out
++++ b/contrib/test_decoding/expected/replorigin.out
+@@ -290,14 +290,14 @@ SELECT pg_replication_origin_session_setup('regress_test_decoding: regression_sl
+ 
+ INSERT INTO target_tbl(data) VALUES ('test data');
+ -- The replayed change will be filtered.
+-SELECT count(*) = 0 FROM pg_logical_slot_peek_binary_changes('regression_slot', NULL, NULL, 'proto_version', '4', 'publication_names', 'pub', 'origin', 'none');
++SELECT count(*) = 0 FROM pg_logical_slot_peek_binary_changes('regression_slot', NULL, NULL, 'proto_version', '170501', 'publication_names', 'pub', 'origin', 'none');
+  ?column? 
+ ----------
+  t
+ (1 row)
+ 
+ -- The replayed change will be output if the origin value is not specified.
+-SELECT count(*) != 0 FROM pg_logical_slot_peek_binary_changes('regression_slot', NULL, NULL, 'proto_version', '4', 'publication_names', 'pub');
++SELECT count(*) != 0 FROM pg_logical_slot_peek_binary_changes('regression_slot', NULL, NULL, 'proto_version', '170501', 'publication_names', 'pub');
+  ?column? 
+ ----------
+  t
+diff --git a/contrib/test_decoding/specs/invalidation_distribution.spec b/contrib/test_decoding/specs/invalidation_distribution.spec
+index decbed6..3c16d43 100644
+--- a/contrib/test_decoding/specs/invalidation_distribution.spec
++++ b/contrib/test_decoding/specs/invalidation_distribution.spec
+@@ -26,7 +26,7 @@ session "s2"
+ setup { SET synchronous_commit=on; }
+ 
+ step "s2_alter_pub_add_tbl" { ALTER PUBLICATION pub ADD TABLE tbl1; }
+-step "s2_get_binary_changes" { SELECT count(data) FROM pg_logical_slot_get_binary_changes('isolation_slot', NULL, NULL, 'proto_version', '4', 'publication_names', 'pub') WHERE get_byte(data, 0) = 73; }
++step "s2_get_binary_changes" { SELECT count(data) FROM pg_logical_slot_get_binary_changes('isolation_slot', NULL, NULL, 'proto_version', '170501', 'publication_names', 'pub') WHERE get_byte(data, 0) = 73; }
+ 
+ # Expect to get one insert change. LOGICAL_REP_MSG_INSERT = 'I'
+ permutation "s1_insert_tbl1" "s1_begin" "s1_insert_tbl1" "s2_alter_pub_add_tbl" "s1_commit" "s1_insert_tbl1" "s2_get_binary_changes"
+diff --git a/contrib/test_decoding/sql/replorigin.sql b/contrib/test_decoding/sql/replorigin.sql
+index e71ee02..1b043df 100644
+--- a/contrib/test_decoding/sql/replorigin.sql
++++ b/contrib/test_decoding/sql/replorigin.sql
+@@ -136,10 +136,10 @@ SELECT pg_replication_origin_session_setup('regress_test_decoding: regression_sl
+ INSERT INTO target_tbl(data) VALUES ('test data');
+ 
+ -- The replayed change will be filtered.
+-SELECT count(*) = 0 FROM pg_logical_slot_peek_binary_changes('regression_slot', NULL, NULL, 'proto_version', '4', 'publication_names', 'pub', 'origin', 'none');
++SELECT count(*) = 0 FROM pg_logical_slot_peek_binary_changes('regression_slot', NULL, NULL, 'proto_version', '170501', 'publication_names', 'pub', 'origin', 'none');
+ 
+ -- The replayed change will be output if the origin value is not specified.
+-SELECT count(*) != 0 FROM pg_logical_slot_peek_binary_changes('regression_slot', NULL, NULL, 'proto_version', '4', 'publication_names', 'pub');
++SELECT count(*) != 0 FROM pg_logical_slot_peek_binary_changes('regression_slot', NULL, NULL, 'proto_version', '170501', 'publication_names', 'pub');
+ 
+ -- Clean up
+ SELECT pg_replication_origin_session_reset();
+diff --git a/src/backend/replication/logical/applyparallelworker.c b/src/backend/replication/logical/applyparallelworker.c
+index e7f7d4c..2e1b36e 100644
+--- a/src/backend/replication/logical/applyparallelworker.c
++++ b/src/backend/replication/logical/applyparallelworker.c
+@@ -214,7 +214,7 @@
+  */
+ typedef struct ParallelApplyWorkerEntry
+ {
+-	TransactionId xid;			/* Hash key -- must be first */
++	LogicalRepXid xid;			/* Hash key -- must be first */
+ 	ParallelApplyWorkerInfo *winfo;
+ } ParallelApplyWorkerEntry;
+ 
+@@ -467,7 +467,7 @@ pa_launch_parallel_worker(void)
+  * streaming changes.
+  */
+ void
+-pa_allocate_worker(TransactionId xid)
++pa_allocate_worker(LogicalRepXid xid)
+ {
+ 	bool		found;
+ 	ParallelApplyWorkerInfo *winfo = NULL;
+@@ -486,7 +486,7 @@ pa_allocate_worker(TransactionId xid)
+ 		HASHCTL		ctl;
+ 
+ 		MemSet(&ctl, 0, sizeof(ctl));
+-		ctl.keysize = sizeof(TransactionId);
++		ctl.keysize = sizeof(LogicalRepXid);
+ 		ctl.entrysize = sizeof(ParallelApplyWorkerEntry);
+ 		ctl.hcxt = ApplyContext;
+ 
+@@ -515,12 +515,12 @@ pa_allocate_worker(TransactionId xid)
+  * Find the assigned worker for the given transaction, if any.
+  */
+ ParallelApplyWorkerInfo *
+-pa_find_worker(TransactionId xid)
++pa_find_worker(LogicalRepXid xid)
+ {
+ 	bool		found;
+ 	ParallelApplyWorkerEntry *entry;
+ 
+-	if (!TransactionIdIsValid(xid))
++	if (!LogicalRepXidIsValid(xid))
+ 		return NULL;
+ 
+ 	if (!ParallelApplyTxnHash)
+@@ -1212,7 +1212,7 @@ pa_switch_to_partial_serialize(ParallelApplyWorkerInfo *winfo,
+ 							   bool stream_locked)
+ {
+ 	ereport(LOG,
+-			(errmsg("logical replication apply worker will serialize the remaining changes of remote transaction %u to a file",
++			(errmsg("logical replication apply worker will serialize the remaining changes of remote transaction " UINT64_FORMAT " to a file",
+ 					winfo->shared->xid)));
+ 
+ 	/*
+@@ -1345,9 +1345,9 @@ pa_set_stream_apply_worker(ParallelApplyWorkerInfo *winfo)
+  * Returns the name in the supplied buffer.
+  */
+ static void
+-pa_savepoint_name(Oid suboid, TransactionId xid, char *spname, Size szsp)
++pa_savepoint_name(Oid suboid, LogicalRepXid xid, char *spname, Size szsp)
+ {
+-	snprintf(spname, szsp, "pg_sp_%u_%u", suboid, xid);
++	snprintf(spname, szsp, "pg_sp_%u_" UINT64_FORMAT, suboid, xid);
+ }
+ 
+ /*
+@@ -1359,13 +1359,21 @@ pa_savepoint_name(Oid suboid, TransactionId xid, char *spname, Size szsp)
+  * if required.
+  */
+ void
+-pa_start_subtrans(TransactionId current_xid, TransactionId top_xid)
++pa_start_subtrans(LogicalRepXid current_xid, LogicalRepXid top_xid)
+ {
+-	if (current_xid != top_xid &&
+-		!list_member_xid(subxactlist, current_xid))
++	if (current_xid != top_xid)
+ 	{
+ 		MemoryContext oldctx;
+ 		char		spname[NAMEDATALEN];
++		LogicalRepXid *saved;
++		ListCell   *lc;
++
++		/* XidList cells only carry the local, currently 32-bit XID. */
++		foreach(lc, subxactlist)
++		{
++			if (*(LogicalRepXid *) lfirst(lc) == current_xid)
++				return;
++		}
+ 
+ 		pa_savepoint_name(MySubscription->oid, current_xid,
+ 						  spname, sizeof(spname));
+@@ -1392,7 +1400,9 @@ pa_start_subtrans(TransactionId current_xid, TransactionId top_xid)
+ 		CommitTransactionCommand();
+ 
+ 		oldctx = MemoryContextSwitchTo(TopTransactionContext);
+-		subxactlist = lappend_xid(subxactlist, current_xid);
++		saved = palloc(sizeof(*saved));
++		*saved = current_xid;
++		subxactlist = lappend(subxactlist, saved);
+ 		MemoryContextSwitchTo(oldctx);
+ 	}
+ }
+@@ -1415,8 +1425,8 @@ pa_reset_subtrans(void)
+ void
+ pa_stream_abort(LogicalRepStreamAbortData *abort_data)
+ {
+-	TransactionId xid = abort_data->xid;
+-	TransactionId subxid = abort_data->subxid;
++	LogicalRepXid xid = abort_data->xid;
++	LogicalRepXid subxid = abort_data->subxid;
+ 
+ 	/*
+ 	 * Update origin state so we can restart streaming from correct position
+@@ -1476,7 +1486,7 @@ pa_stream_abort(LogicalRepStreamAbortData *abort_data)
+ 		 */
+ 		for (i = list_length(subxactlist) - 1; i >= 0; i--)
+ 		{
+-			TransactionId xid_tmp = lfirst_xid(list_nth_cell(subxactlist, i));
++			LogicalRepXid xid_tmp = *(LogicalRepXid *) list_nth(subxactlist, i);
+ 
+ 			if (xid_tmp == subxid)
+ 			{
+@@ -1537,14 +1547,14 @@ pa_get_fileset_state(void)
+  * Refer to the comments atop this file to see how the stream lock is used.
+  */
+ void
+-pa_lock_stream(TransactionId xid, LOCKMODE lockmode)
++pa_lock_stream(LogicalRepXid xid, LOCKMODE lockmode)
+ {
+ 	LockApplyTransactionForSession(MyLogicalRepWorker->subid, xid,
+ 								   PARALLEL_APPLY_LOCK_STREAM, lockmode);
+ }
+ 
+ void
+-pa_unlock_stream(TransactionId xid, LOCKMODE lockmode)
++pa_unlock_stream(LogicalRepXid xid, LOCKMODE lockmode)
+ {
+ 	UnlockApplyTransactionForSession(MyLogicalRepWorker->subid, xid,
+ 									 PARALLEL_APPLY_LOCK_STREAM, lockmode);
+@@ -1570,14 +1580,14 @@ pa_unlock_stream(TransactionId xid, LOCKMODE lockmode)
+  * used.
+  */
+ void
+-pa_lock_transaction(TransactionId xid, LOCKMODE lockmode)
++pa_lock_transaction(LogicalRepXid xid, LOCKMODE lockmode)
+ {
+ 	LockApplyTransactionForSession(MyLogicalRepWorker->subid, xid,
+ 								   PARALLEL_APPLY_LOCK_XACT, lockmode);
+ }
+ 
+ void
+-pa_unlock_transaction(TransactionId xid, LOCKMODE lockmode)
++pa_unlock_transaction(LogicalRepXid xid, LOCKMODE lockmode)
+ {
+ 	UnlockApplyTransactionForSession(MyLogicalRepWorker->subid, xid,
+ 									 PARALLEL_APPLY_LOCK_XACT, lockmode);
+diff --git a/src/backend/replication/logical/proto.c b/src/backend/replication/logical/proto.c
+index 95c09c9..a70e25b 100644
+--- a/src/backend/replication/logical/proto.c
++++ b/src/backend/replication/logical/proto.c
+@@ -17,6 +17,7 @@
+ #include "catalog/pg_type.h"
+ #include "libpq/pqformat.h"
+ #include "replication/logicalproto.h"
++#include "storage/lwlock.h"
+ #include "utils/lsyscache.h"
+ #include "utils/syscache.h"
+ 
+@@ -40,6 +41,53 @@ static void logicalrep_read_tuple(StringInfo in, LogicalRepTupleData *tuple);
+ static void logicalrep_write_namespace(StringInfo out, Oid nspid);
+ static const char *logicalrep_read_namespace(StringInfo in);
+ 
++/*
++ * Transitional bridge for the PG17 reorder buffer. A live decoding slot
++ * retains the catalog horizon required by its transactions. Capture both
++ * ends of the allowable window under one lock. A historical low XID outside
++ * that window has no reliable epoch and must never be zero-extended.
++ */
++FullTransactionId
++logicalrep_full_xid(TransactionId xid)
++{
++	FullTransactionId next;
++	TransactionId oldest;
++	uint32		next_low;
++	uint32		span;
++
++	if (sizeof(TransactionId) == sizeof(uint64))
++		return FullTransactionIdFromU64(xid);
++
++	LWLockAcquire(XidGenLock, LW_SHARED);
++	next = TransamVariables->nextXid;
++	oldest = TransamVariables->oldestXid;
++	LWLockRelease(XidGenLock);
++
++	next_low = XidFromFullTransactionId(next);
++	span = next_low - oldest;
++	if (!TransactionIdIsNormal(xid) || !TransactionIdIsNormal(oldest) ||
++		span > PG_INT32_MAX || (uint32) (xid - oldest) >= span ||
++		(xid > next_low && EpochFromFullTransactionId(next) == 0))
++		ereport(ERROR,
++				(errcode(ERRCODE_DATA_EXCEPTION),
++				 errmsg("cannot determine epoch of logical replication transaction " UINT64_FORMAT,
++						(uint64) xid)));
++	return FullTransactionIdFromAllowableAt(next, xid);
++}
++
++/* Remote XIDs belong to a different cluster. Never infer their epoch locally. */
++LogicalRepXid
++logicalrep_read_xid(StringInfo in)
++{
++	LogicalRepXid xid = (uint64) pq_getmsgint64(in);
++
++	if (!LogicalRepXidIsValid(xid))
++		ereport(ERROR,
++				(errcode(ERRCODE_PROTOCOL_VIOLATION),
++				 errmsg("invalid transaction ID in logical replication message")));
++	return xid;
++}
++
+ /*
+  * Check if a column is covered by a column list.
+  *
+@@ -64,7 +112,7 @@ logicalrep_write_begin(StringInfo out, ReorderBufferTXN *txn)
+ 	/* fixed fields */
+ 	pq_sendint64(out, txn->final_lsn);
+ 	pq_sendint64(out, txn->xact_time.commit_time);
+-	pq_sendint32(out, txn->xid);
++	pq_sendint64(out, U64FromFullTransactionId(logicalrep_full_xid(txn->xid)));
+ }
+ 
+ /*
+@@ -78,7 +126,7 @@ logicalrep_read_begin(StringInfo in, LogicalRepBeginData *begin_data)
+ 	if (begin_data->final_lsn == InvalidXLogRecPtr)
+ 		elog(ERROR, "final_lsn not set in begin message");
+ 	begin_data->committime = pq_getmsgint64(in);
+-	begin_data->xid = pq_getmsgint(in, 4);
++	begin_data->xid = logicalrep_read_xid(in);
+ }
+ 
+ 
+@@ -132,7 +180,7 @@ logicalrep_write_begin_prepare(StringInfo out, ReorderBufferTXN *txn)
+ 	pq_sendint64(out, txn->final_lsn);
+ 	pq_sendint64(out, txn->end_lsn);
+ 	pq_sendint64(out, txn->xact_time.prepare_time);
+-	pq_sendint32(out, txn->xid);
++	pq_sendint64(out, U64FromFullTransactionId(logicalrep_full_xid(txn->xid)));
+ 
+ 	/* send gid */
+ 	pq_sendstring(out, txn->gid);
+@@ -152,7 +200,7 @@ logicalrep_read_begin_prepare(StringInfo in, LogicalRepPreparedTxnData *begin_da
+ 	if (begin_data->end_lsn == InvalidXLogRecPtr)
+ 		elog(ERROR, "end_lsn not set in begin prepare message");
+ 	begin_data->prepare_time = pq_getmsgint64(in);
+-	begin_data->xid = pq_getmsgint(in, 4);
++	begin_data->xid = logicalrep_read_xid(in);
+ 
+ 	/* read gid (copy it into a pre-allocated buffer) */
+ 	strlcpy(begin_data->gid, pq_getmsgstring(in), sizeof(begin_data->gid));
+@@ -185,7 +233,7 @@ logicalrep_write_prepare_common(StringInfo out, LogicalRepMsgType type,
+ 	pq_sendint64(out, prepare_lsn);
+ 	pq_sendint64(out, txn->end_lsn);
+ 	pq_sendint64(out, txn->xact_time.prepare_time);
+-	pq_sendint32(out, txn->xid);
++	pq_sendint64(out, U64FromFullTransactionId(logicalrep_full_xid(txn->xid)));
+ 
+ 	/* send gid */
+ 	pq_sendstring(out, txn->gid);
+@@ -224,9 +272,7 @@ logicalrep_read_prepare_common(StringInfo in, char *msgtype,
+ 	if (prepare_data->end_lsn == InvalidXLogRecPtr)
+ 		elog(ERROR, "end_lsn is not set in %s message", msgtype);
+ 	prepare_data->prepare_time = pq_getmsgint64(in);
+-	prepare_data->xid = pq_getmsgint(in, 4);
+-	if (prepare_data->xid == InvalidTransactionId)
+-		elog(ERROR, "invalid two-phase transaction ID in %s message", msgtype);
++	prepare_data->xid = logicalrep_read_xid(in);
+ 
+ 	/* read gid (copy it into a pre-allocated buffer) */
+ 	strlcpy(prepare_data->gid, pq_getmsgstring(in), sizeof(prepare_data->gid));
+@@ -265,7 +311,7 @@ logicalrep_write_commit_prepared(StringInfo out, ReorderBufferTXN *txn,
+ 	pq_sendint64(out, commit_lsn);
+ 	pq_sendint64(out, txn->end_lsn);
+ 	pq_sendint64(out, txn->xact_time.commit_time);
+-	pq_sendint32(out, txn->xid);
++	pq_sendint64(out, U64FromFullTransactionId(logicalrep_full_xid(txn->xid)));
+ 
+ 	/* send gid */
+ 	pq_sendstring(out, txn->gid);
+@@ -291,7 +337,7 @@ logicalrep_read_commit_prepared(StringInfo in, LogicalRepCommitPreparedTxnData *
+ 	if (prepare_data->end_lsn == InvalidXLogRecPtr)
+ 		elog(ERROR, "end_lsn is not set in commit prepared message");
+ 	prepare_data->commit_time = pq_getmsgint64(in);
+-	prepare_data->xid = pq_getmsgint(in, 4);
++	prepare_data->xid = logicalrep_read_xid(in);
+ 
+ 	/* read gid (copy it into a pre-allocated buffer) */
+ 	strlcpy(prepare_data->gid, pq_getmsgstring(in), sizeof(prepare_data->gid));
+@@ -323,7 +369,7 @@ logicalrep_write_rollback_prepared(StringInfo out, ReorderBufferTXN *txn,
+ 	pq_sendint64(out, txn->end_lsn);
+ 	pq_sendint64(out, prepare_time);
+ 	pq_sendint64(out, txn->xact_time.commit_time);
+-	pq_sendint32(out, txn->xid);
++	pq_sendint64(out, U64FromFullTransactionId(logicalrep_full_xid(txn->xid)));
+ 
+ 	/* send gid */
+ 	pq_sendstring(out, txn->gid);
+@@ -351,7 +397,7 @@ logicalrep_read_rollback_prepared(StringInfo in,
+ 		elog(ERROR, "rollback_end_lsn is not set in rollback prepared message");
+ 	rollback_data->prepare_time = pq_getmsgint64(in);
+ 	rollback_data->rollback_time = pq_getmsgint64(in);
+-	rollback_data->xid = pq_getmsgint(in, 4);
++	rollback_data->xid = logicalrep_read_xid(in);
+ 
+ 	/* read gid (copy it into a pre-allocated buffer) */
+ 	strlcpy(rollback_data->gid, pq_getmsgstring(in), sizeof(rollback_data->gid));
+@@ -411,14 +457,14 @@ logicalrep_read_origin(StringInfo in, XLogRecPtr *origin_lsn)
+  * Write INSERT to the output stream.
+  */
+ void
+-logicalrep_write_insert(StringInfo out, TransactionId xid, Relation rel,
++logicalrep_write_insert(StringInfo out, LogicalRepXid xid, Relation rel,
+ 						TupleTableSlot *newslot, bool binary, Bitmapset *columns)
+ {
+ 	pq_sendbyte(out, LOGICAL_REP_MSG_INSERT);
+ 
+ 	/* transaction ID (if not valid, we're not streaming) */
+-	if (TransactionIdIsValid(xid))
+-		pq_sendint32(out, xid);
++	if (LogicalRepXidIsValid(xid))
++		pq_sendint64(out, xid);
+ 
+ 	/* use Oid as relation identifier */
+ 	pq_sendint32(out, RelationGetRelid(rel));
+@@ -455,7 +501,7 @@ logicalrep_read_insert(StringInfo in, LogicalRepTupleData *newtup)
+  * Write UPDATE to the output stream.
+  */
+ void
+-logicalrep_write_update(StringInfo out, TransactionId xid, Relation rel,
++logicalrep_write_update(StringInfo out, LogicalRepXid xid, Relation rel,
+ 						TupleTableSlot *oldslot, TupleTableSlot *newslot,
+ 						bool binary, Bitmapset *columns)
+ {
+@@ -466,8 +512,8 @@ logicalrep_write_update(StringInfo out, TransactionId xid, Relation rel,
+ 		   rel->rd_rel->relreplident == REPLICA_IDENTITY_INDEX);
+ 
+ 	/* transaction ID (if not valid, we're not streaming) */
+-	if (TransactionIdIsValid(xid))
+-		pq_sendint32(out, xid);
++	if (LogicalRepXidIsValid(xid))
++		pq_sendint64(out, xid);
+ 
+ 	/* use Oid as relation identifier */
+ 	pq_sendint32(out, RelationGetRelid(rel));
+@@ -530,7 +576,7 @@ logicalrep_read_update(StringInfo in, bool *has_oldtuple,
+  * Write DELETE to the output stream.
+  */
+ void
+-logicalrep_write_delete(StringInfo out, TransactionId xid, Relation rel,
++logicalrep_write_delete(StringInfo out, LogicalRepXid xid, Relation rel,
+ 						TupleTableSlot *oldslot, bool binary,
+ 						Bitmapset *columns)
+ {
+@@ -541,8 +587,8 @@ logicalrep_write_delete(StringInfo out, TransactionId xid, Relation rel,
+ 	pq_sendbyte(out, LOGICAL_REP_MSG_DELETE);
+ 
+ 	/* transaction ID (if not valid, we're not streaming) */
+-	if (TransactionIdIsValid(xid))
+-		pq_sendint32(out, xid);
++	if (LogicalRepXidIsValid(xid))
++		pq_sendint64(out, xid);
+ 
+ 	/* use Oid as relation identifier */
+ 	pq_sendint32(out, RelationGetRelid(rel));
+@@ -584,7 +630,7 @@ logicalrep_read_delete(StringInfo in, LogicalRepTupleData *oldtup)
+  */
+ void
+ logicalrep_write_truncate(StringInfo out,
+-						  TransactionId xid,
++						  LogicalRepXid xid,
+ 						  int nrelids,
+ 						  Oid relids[],
+ 						  bool cascade, bool restart_seqs)
+@@ -595,8 +641,8 @@ logicalrep_write_truncate(StringInfo out,
+ 	pq_sendbyte(out, LOGICAL_REP_MSG_TRUNCATE);
+ 
+ 	/* transaction ID (if not valid, we're not streaming) */
+-	if (TransactionIdIsValid(xid))
+-		pq_sendint32(out, xid);
++	if (LogicalRepXidIsValid(xid))
++		pq_sendint64(out, xid);
+ 
+ 	pq_sendint32(out, nrelids);
+ 
+@@ -640,7 +686,7 @@ logicalrep_read_truncate(StringInfo in,
+  * Write MESSAGE to stream
+  */
+ void
+-logicalrep_write_message(StringInfo out, TransactionId xid, XLogRecPtr lsn,
++logicalrep_write_message(StringInfo out, LogicalRepXid xid, XLogRecPtr lsn,
+ 						 bool transactional, const char *prefix, Size sz,
+ 						 const char *message)
+ {
+@@ -653,8 +699,8 @@ logicalrep_write_message(StringInfo out, TransactionId xid, XLogRecPtr lsn,
+ 		flags |= MESSAGE_TRANSACTIONAL;
+ 
+ 	/* transaction ID (if not valid, we're not streaming) */
+-	if (TransactionIdIsValid(xid))
+-		pq_sendint32(out, xid);
++	if (LogicalRepXidIsValid(xid))
++		pq_sendint64(out, xid);
+ 
+ 	pq_sendint8(out, flags);
+ 	pq_sendint64(out, lsn);
+@@ -667,7 +713,7 @@ logicalrep_write_message(StringInfo out, TransactionId xid, XLogRecPtr lsn,
+  * Write relation description to the output stream.
+  */
+ void
+-logicalrep_write_rel(StringInfo out, TransactionId xid, Relation rel,
++logicalrep_write_rel(StringInfo out, LogicalRepXid xid, Relation rel,
+ 					 Bitmapset *columns)
+ {
+ 	char	   *relname;
+@@ -675,8 +721,8 @@ logicalrep_write_rel(StringInfo out, TransactionId xid, Relation rel,
+ 	pq_sendbyte(out, LOGICAL_REP_MSG_RELATION);
+ 
+ 	/* transaction ID (if not valid, we're not streaming) */
+-	if (TransactionIdIsValid(xid))
+-		pq_sendint32(out, xid);
++	if (LogicalRepXidIsValid(xid))
++		pq_sendint64(out, xid);
+ 
+ 	/* use Oid as relation identifier */
+ 	pq_sendint32(out, RelationGetRelid(rel));
+@@ -722,7 +768,7 @@ logicalrep_read_rel(StringInfo in)
+  * This function will always write base type info.
+  */
+ void
+-logicalrep_write_typ(StringInfo out, TransactionId xid, Oid typoid)
++logicalrep_write_typ(StringInfo out, LogicalRepXid xid, Oid typoid)
+ {
+ 	Oid			basetypoid = getBaseType(typoid);
+ 	HeapTuple	tup;
+@@ -731,8 +777,8 @@ logicalrep_write_typ(StringInfo out, TransactionId xid, Oid typoid)
+ 	pq_sendbyte(out, LOGICAL_REP_MSG_TYPE);
+ 
+ 	/* transaction ID (if not valid, we're not streaming) */
+-	if (TransactionIdIsValid(xid))
+-		pq_sendint32(out, xid);
++	if (LogicalRepXidIsValid(xid))
++		pq_sendint64(out, xid);
+ 
+ 	tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(basetypoid));
+ 	if (!HeapTupleIsValid(tup))
+@@ -1067,14 +1113,14 @@ logicalrep_read_namespace(StringInfo in)
+  */
+ void
+ logicalrep_write_stream_start(StringInfo out,
+-							  TransactionId xid, bool first_segment)
++							  LogicalRepXid xid, bool first_segment)
+ {
+ 	pq_sendbyte(out, LOGICAL_REP_MSG_STREAM_START);
+ 
+-	Assert(TransactionIdIsValid(xid));
++	Assert(LogicalRepXidIsValid(xid));
+ 
+ 	/* transaction ID (we're starting to stream, so must be valid) */
+-	pq_sendint32(out, xid);
++	pq_sendint64(out, xid);
+ 
+ 	/* 1 if this is the first streaming segment for this xid */
+ 	pq_sendbyte(out, first_segment ? 1 : 0);
+@@ -1083,14 +1129,14 @@ logicalrep_write_stream_start(StringInfo out,
+ /*
+  * Read the information about the start stream message from output stream.
+  */
+-TransactionId
++LogicalRepXid
+ logicalrep_read_stream_start(StringInfo in, bool *first_segment)
+ {
+-	TransactionId xid;
++	LogicalRepXid xid;
+ 
+ 	Assert(first_segment);
+ 
+-	xid = pq_getmsgint(in, 4);
++	xid = logicalrep_read_xid(in);
+ 	*first_segment = (pq_getmsgbyte(in) == 1);
+ 
+ 	return xid;
+@@ -1119,7 +1165,7 @@ logicalrep_write_stream_commit(StringInfo out, ReorderBufferTXN *txn,
+ 	Assert(TransactionIdIsValid(txn->xid));
+ 
+ 	/* transaction ID */
+-	pq_sendint32(out, txn->xid);
++	pq_sendint64(out, U64FromFullTransactionId(logicalrep_full_xid(txn->xid)));
+ 
+ 	/* send the flags field (unused for now) */
+ 	pq_sendbyte(out, flags);
+@@ -1133,13 +1179,13 @@ logicalrep_write_stream_commit(StringInfo out, ReorderBufferTXN *txn,
+ /*
+  * Read STREAM COMMIT from the output stream.
+  */
+-TransactionId
++LogicalRepXid
+ logicalrep_read_stream_commit(StringInfo in, LogicalRepCommitData *commit_data)
+ {
+-	TransactionId xid;
++	LogicalRepXid xid;
+ 	uint8		flags;
+ 
+-	xid = pq_getmsgint(in, 4);
++	xid = logicalrep_read_xid(in);
+ 
+ 	/* read flags (unused for now) */
+ 	flags = pq_getmsgbyte(in);
+@@ -1163,17 +1209,17 @@ logicalrep_read_stream_commit(StringInfo in, LogicalRepCommitData *commit_data)
+  * otherwise don't.
+  */
+ void
+-logicalrep_write_stream_abort(StringInfo out, TransactionId xid,
+-							  TransactionId subxid, XLogRecPtr abort_lsn,
++logicalrep_write_stream_abort(StringInfo out, LogicalRepXid xid,
++							  LogicalRepXid subxid, XLogRecPtr abort_lsn,
+ 							  TimestampTz abort_time, bool write_abort_info)
+ {
+ 	pq_sendbyte(out, LOGICAL_REP_MSG_STREAM_ABORT);
+ 
+-	Assert(TransactionIdIsValid(xid) && TransactionIdIsValid(subxid));
++	Assert(LogicalRepXidIsValid(xid) && LogicalRepXidIsValid(subxid));
+ 
+ 	/* transaction ID */
+-	pq_sendint32(out, xid);
+-	pq_sendint32(out, subxid);
++	pq_sendint64(out, xid);
++	pq_sendint64(out, subxid);
+ 
+ 	if (write_abort_info)
+ 	{
+@@ -1195,8 +1241,8 @@ logicalrep_read_stream_abort(StringInfo in,
+ {
+ 	Assert(abort_data);
+ 
+-	abort_data->xid = pq_getmsgint(in, 4);
+-	abort_data->subxid = pq_getmsgint(in, 4);
++	abort_data->xid = logicalrep_read_xid(in);
++	abort_data->subxid = logicalrep_read_xid(in);
+ 
+ 	if (read_abort_info)
+ 	{
+diff --git a/src/backend/replication/logical/worker.c b/src/backend/replication/logical/worker.c
+index c4f4917..a21ddf8 100644
+--- a/src/backend/replication/logical/worker.c
++++ b/src/backend/replication/logical/worker.c
+@@ -224,7 +224,7 @@ typedef struct ApplyErrorCallbackArg
+ 
+ 	/* Remote node information */
+ 	int			remote_attnum;	/* -1 if invalid */
+-	TransactionId remote_xid;
++	LogicalRepXid remote_xid;
+ 	XLogRecPtr	finish_lsn;
+ 	char	   *origin_name;
+ } ApplyErrorCallbackArg;
+@@ -281,7 +281,7 @@ ApplyErrorCallbackArg apply_error_callback_arg =
+ 	.command = 0,
+ 	.rel = NULL,
+ 	.remote_attnum = -1,
+-	.remote_xid = InvalidTransactionId,
++	.remote_xid = InvalidLogicalRepXid,
+ 	.finish_lsn = InvalidXLogRecPtr,
+ 	.origin_name = NULL,
+ };
+@@ -307,7 +307,7 @@ static XLogRecPtr remote_final_lsn = InvalidXLogRecPtr;
+ /* fields valid only when processing streamed transaction */
+ static bool in_streamed_transaction = false;
+ 
+-static TransactionId stream_xid = InvalidTransactionId;
++static LogicalRepXid stream_xid = InvalidLogicalRepXid;
+ 
+ /*
+  * The number of changes applied by parallel apply worker during one streaming
+@@ -341,7 +341,7 @@ static BufFile *stream_fd = NULL;
+ 
+ typedef struct SubXactInfo
+ {
+-	TransactionId xid;			/* XID of the subxact */
++	LogicalRepXid xid;			/* XID of the subxact */
+ 	int			fileno;			/* file number in the buffile */
+ 	off_t		offset;			/* offset in the file */
+ } SubXactInfo;
+@@ -351,30 +351,30 @@ typedef struct ApplySubXactData
+ {
+ 	uint32		nsubxacts;		/* number of sub-transactions */
+ 	uint32		nsubxacts_max;	/* current capacity of subxacts */
+-	TransactionId subxact_last; /* xid of the last sub-transaction */
++	LogicalRepXid subxact_last; /* xid of the last sub-transaction */
+ 	SubXactInfo *subxacts;		/* sub-xact offset in changes file */
+ } ApplySubXactData;
+ 
+-static ApplySubXactData subxact_data = {0, 0, InvalidTransactionId, NULL};
++static ApplySubXactData subxact_data = {0, 0, InvalidLogicalRepXid, NULL};
+ 
+-static inline void subxact_filename(char *path, Oid subid, TransactionId xid);
+-static inline void changes_filename(char *path, Oid subid, TransactionId xid);
++static inline void subxact_filename(char *path, Oid subid, LogicalRepXid xid);
++static inline void changes_filename(char *path, Oid subid, LogicalRepXid xid);
+ 
+ /*
+  * Information about subtransactions of a given toplevel transaction.
+  */
+-static void subxact_info_write(Oid subid, TransactionId xid);
+-static void subxact_info_read(Oid subid, TransactionId xid);
+-static void subxact_info_add(TransactionId xid);
++static void subxact_info_write(Oid subid, LogicalRepXid xid);
++static void subxact_info_read(Oid subid, LogicalRepXid xid);
++static void subxact_info_add(LogicalRepXid xid);
+ static inline void cleanup_subxact_info(void);
+ 
+ /*
+  * Serialize and deserialize changes for a toplevel transaction.
+  */
+-static void stream_open_file(Oid subid, TransactionId xid,
++static void stream_open_file(Oid subid, LogicalRepXid xid,
+ 							 bool first_segment);
+ static void stream_write_change(char action, StringInfo s);
+-static void stream_open_and_write_change(TransactionId xid, char action, StringInfo s);
++static void stream_open_and_write_change(LogicalRepXid xid, char action, StringInfo s);
+ static void stream_close_file(void);
+ 
+ static void send_feedback(XLogRecPtr recvpos, bool force, bool requestReply);
+@@ -403,7 +403,7 @@ static void apply_handle_tuple_routing(ApplyExecutionData *edata,
+ 									   CmdType operation);
+ 
+ /* Compute GID for two_phase transactions */
+-static void TwoPhaseTransactionGid(Oid subid, TransactionId xid, char *gid, int szgid);
++static void TwoPhaseTransactionGid(Oid subid, LogicalRepXid xid, char *gid, int szgid);
+ 
+ /* Functions for skipping changes */
+ static void maybe_start_skipping_changes(XLogRecPtr finish_lsn);
+@@ -411,10 +411,10 @@ static void stop_skipping_changes(void);
+ static void clear_subscription_skip_lsn(XLogRecPtr finish_lsn);
+ 
+ /* Functions for apply error callback */
+-static inline void set_apply_error_context_xact(TransactionId xid, XLogRecPtr lsn);
++static inline void set_apply_error_context_xact(LogicalRepXid xid, XLogRecPtr lsn);
+ static inline void reset_apply_error_context_info(void);
+ 
+-static TransApplyAction get_transaction_apply_action(TransactionId xid,
++static TransApplyAction get_transaction_apply_action(LogicalRepXid xid,
+ 													 ParallelApplyWorkerInfo **winfo);
+ 
+ static void replorigin_reset(int code, Datum arg);
+@@ -561,7 +561,7 @@ end_replication_step(void)
+ static bool
+ handle_streamed_transaction(LogicalRepMsgType action, StringInfo s)
+ {
+-	TransactionId current_xid;
++	LogicalRepXid current_xid;
+ 	ParallelApplyWorkerInfo *winfo;
+ 	TransApplyAction apply_action;
+ 	StringInfoData original_msg;
+@@ -572,7 +572,7 @@ handle_streamed_transaction(LogicalRepMsgType action, StringInfo s)
+ 	if (apply_action == TRANS_LEADER_APPLY)
+ 		return false;
+ 
+-	Assert(TransactionIdIsValid(stream_xid));
++	Assert(LogicalRepXidIsValid(stream_xid));
+ 
+ 	/*
+ 	 * The parallel apply worker needs the xid in this message to decide
+@@ -586,12 +586,7 @@ handle_streamed_transaction(LogicalRepMsgType action, StringInfo s)
+ 	 * We should have received XID of the subxact as the first part of the
+ 	 * message, so extract it.
+ 	 */
+-	current_xid = pq_getmsgint(s, 4);
+-
+-	if (!TransactionIdIsValid(current_xid))
+-		ereport(ERROR,
+-				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+-				 errmsg_internal("invalid transaction ID in streamed replication transaction")));
++	current_xid = logicalrep_read_xid(s);
+ 
+ 	switch (apply_action)
+ 	{
+@@ -996,7 +991,7 @@ apply_handle_begin(StringInfo s)
+ 	LogicalRepBeginData begin_data;
+ 
+ 	/* There must not be an active streaming transaction. */
+-	Assert(!TransactionIdIsValid(stream_xid));
++	Assert(!LogicalRepXidIsValid(stream_xid));
+ 
+ 	logicalrep_read_begin(s, &begin_data);
+ 	set_apply_error_context_xact(begin_data.xid, begin_data.final_lsn);
+@@ -1053,7 +1048,7 @@ apply_handle_begin_prepare(StringInfo s)
+ 				 errmsg_internal("tablesync worker received a BEGIN PREPARE message")));
+ 
+ 	/* There must not be an active streaming transaction. */
+-	Assert(!TransactionIdIsValid(stream_xid));
++	Assert(!LogicalRepXidIsValid(stream_xid));
+ 
+ 	logicalrep_read_begin_prepare(s, &begin_data);
+ 	set_apply_error_context_xact(begin_data.xid, begin_data.prepare_lsn);
+@@ -1429,7 +1424,7 @@ apply_handle_origin(StringInfo s)
+  * file.
+  */
+ void
+-stream_start_internal(TransactionId xid, bool first_segment)
++stream_start_internal(LogicalRepXid xid, bool first_segment)
+ {
+ 	begin_replication_step();
+ 
+@@ -1482,7 +1477,7 @@ apply_handle_stream_start(StringInfo s)
+ 				 errmsg_internal("duplicate STREAM START message")));
+ 
+ 	/* There must not be an active streaming transaction. */
+-	Assert(!TransactionIdIsValid(stream_xid));
++	Assert(!LogicalRepXidIsValid(stream_xid));
+ 
+ 	/* notify handle methods we're processing a remote transaction */
+ 	in_streamed_transaction = true;
+@@ -1490,11 +1485,6 @@ apply_handle_stream_start(StringInfo s)
+ 	/* extract XID of the top-level transaction */
+ 	stream_xid = logicalrep_read_stream_start(s, &first_segment);
+ 
+-	if (!TransactionIdIsValid(stream_xid))
+-		ereport(ERROR,
+-				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+-				 errmsg_internal("invalid transaction ID in streamed replication transaction")));
+-
+ 	set_apply_error_context_xact(stream_xid, InvalidXLogRecPtr);
+ 
+ 	/* Try to allocate a worker for the streaming transaction. */
+@@ -1603,7 +1593,7 @@ apply_handle_stream_start(StringInfo s)
+  * been called.
+  */
+ void
+-stream_stop_internal(TransactionId xid)
++stream_stop_internal(LogicalRepXid xid)
+ {
+ 	/*
+ 	 * Serialize information about subxacts for the toplevel transaction, then
+@@ -1710,7 +1700,7 @@ apply_handle_stream_stop(StringInfo s)
+ 	}
+ 
+ 	in_streamed_transaction = false;
+-	stream_xid = InvalidTransactionId;
++	stream_xid = InvalidLogicalRepXid;
+ 
+ 	/*
+ 	 * The parallel apply worker could be in a transaction in which case we
+@@ -1729,7 +1719,7 @@ apply_handle_stream_stop(StringInfo s)
+  * serialized to file.
+  */
+ static void
+-stream_abort_internal(TransactionId xid, TransactionId subxid)
++stream_abort_internal(LogicalRepXid xid, LogicalRepXid subxid)
+ {
+ 	/*
+ 	 * If the two XIDs are the same, it's in fact abort of toplevel xact, so
+@@ -1814,8 +1804,8 @@ stream_abort_internal(TransactionId xid, TransactionId subxid)
+ static void
+ apply_handle_stream_abort(StringInfo s)
+ {
+-	TransactionId xid;
+-	TransactionId subxid;
++	LogicalRepXid xid;
++	LogicalRepXid subxid;
+ 	LogicalRepStreamAbortData abort_data;
+ 	ParallelApplyWorkerInfo *winfo;
+ 	TransApplyAction apply_action;
+@@ -1969,7 +1959,7 @@ apply_handle_stream_abort(StringInfo s)
+  * Ensure that the passed location is fileset's end.
+  */
+ static void
+-ensure_last_message(FileSet *stream_fileset, TransactionId xid, int fileno,
++ensure_last_message(FileSet *stream_fileset, LogicalRepXid xid, int fileno,
+ 					off_t offset)
+ {
+ 	char		path[MAXPGPATH];
+@@ -2001,7 +1991,7 @@ ensure_last_message(FileSet *stream_fileset, TransactionId xid, int fileno,
+  * Common spoolfile processing.
+  */
+ void
+-apply_spooled_messages(FileSet *stream_fileset, TransactionId xid,
++apply_spooled_messages(FileSet *stream_fileset, LogicalRepXid xid,
+ 					   XLogRecPtr lsn)
+ {
+ 	int			nchanges;
+@@ -2133,7 +2123,7 @@ apply_spooled_messages(FileSet *stream_fileset, TransactionId xid,
+ static void
+ apply_handle_stream_commit(StringInfo s)
+ {
+-	TransactionId xid;
++	LogicalRepXid xid;
+ 	LogicalRepCommitData commit_data;
+ 	ParallelApplyWorkerInfo *winfo;
+ 	TransApplyAction apply_action;
+@@ -4050,13 +4040,13 @@ subscription_change_cb(Datum arg, int cacheid, uint32 hashvalue)
+  * XXX We should only store subxacts that were not aborted yet.
+  */
+ static void
+-subxact_info_write(Oid subid, TransactionId xid)
++subxact_info_write(Oid subid, LogicalRepXid xid)
+ {
+ 	char		path[MAXPGPATH];
+ 	Size		len;
+ 	BufFile    *fd;
+ 
+-	Assert(TransactionIdIsValid(xid));
++	Assert(LogicalRepXidIsValid(xid));
+ 
+ 	/* construct the subxact filename */
+ 	subxact_filename(path, subid, xid);
+@@ -4099,7 +4089,7 @@ subxact_info_write(Oid subid, TransactionId xid)
+  * used later.
+  */
+ static void
+-subxact_info_read(Oid subid, TransactionId xid)
++subxact_info_read(Oid subid, LogicalRepXid xid)
+ {
+ 	char		path[MAXPGPATH];
+ 	Size		len;
+@@ -4150,13 +4140,13 @@ subxact_info_read(Oid subid, TransactionId xid)
+  *	  Add information about a subxact (offset in the main file).
+  */
+ static void
+-subxact_info_add(TransactionId xid)
++subxact_info_add(LogicalRepXid xid)
+ {
+ 	SubXactInfo *subxacts = subxact_data.subxacts;
+ 	int64		i;
+ 
+ 	/* We must have a valid top level stream xid and a stream fd. */
+-	Assert(TransactionIdIsValid(stream_xid));
++	Assert(LogicalRepXidIsValid(stream_xid));
+ 	Assert(stream_fd != NULL);
+ 
+ 	/*
+@@ -4228,16 +4218,16 @@ subxact_info_add(TransactionId xid)
+ 
+ /* format filename for file containing the info about subxacts */
+ static inline void
+-subxact_filename(char *path, Oid subid, TransactionId xid)
++subxact_filename(char *path, Oid subid, LogicalRepXid xid)
+ {
+-	snprintf(path, MAXPGPATH, "%u-%u.subxacts", subid, xid);
++	snprintf(path, MAXPGPATH, "%u-" UINT64_FORMAT ".subxacts", subid, xid);
+ }
+ 
+ /* format filename for file containing serialized changes */
+ static inline void
+-changes_filename(char *path, Oid subid, TransactionId xid)
++changes_filename(char *path, Oid subid, LogicalRepXid xid)
+ {
+-	snprintf(path, MAXPGPATH, "%u-%u.changes", subid, xid);
++	snprintf(path, MAXPGPATH, "%u-" UINT64_FORMAT ".changes", subid, xid);
+ }
+ 
+ /*
+@@ -4249,7 +4239,7 @@ changes_filename(char *path, Oid subid, TransactionId xid)
+  * for any toplevel transaction.
+  */
+ void
+-stream_cleanup_files(Oid subid, TransactionId xid)
++stream_cleanup_files(Oid subid, LogicalRepXid xid)
+ {
+ 	char		path[MAXPGPATH];
+ 
+@@ -4273,13 +4263,13 @@ stream_cleanup_files(Oid subid, TransactionId xid)
+  * previously created file.
+  */
+ static void
+-stream_open_file(Oid subid, TransactionId xid, bool first_segment)
++stream_open_file(Oid subid, LogicalRepXid xid, bool first_segment)
+ {
+ 	char		path[MAXPGPATH];
+ 	MemoryContext oldcxt;
+ 
+ 	Assert(OidIsValid(subid));
+-	Assert(TransactionIdIsValid(xid));
++	Assert(LogicalRepXidIsValid(xid));
+ 	Assert(stream_fd == NULL);
+ 
+ 
+@@ -4333,7 +4323,7 @@ stream_close_file(void)
+  *
+  * The change is serialized in a simple format, with length (not including
+  * the length), action code (identifying the message type) and message
+- * contents (without the subxact TransactionId value).
++ * contents (without the subxact LogicalRepXid value).
+  */
+ static void
+ stream_write_change(char action, StringInfo s)
+@@ -4366,7 +4356,7 @@ stream_write_change(char action, StringInfo s)
+  * the end.
+  */
+ static void
+-stream_open_and_write_change(TransactionId xid, char action, StringInfo s)
++stream_open_and_write_change(LogicalRepXid xid, char action, StringInfo s)
+ {
+ 	Assert(!in_streamed_transaction);
+ 
+@@ -4393,11 +4383,8 @@ set_stream_options(WalRcvStreamOptions *options,
+ 	options->slotname = slotname;
+ 
+ 	server_version = walrcv_server_version(LogRepWorkerWalRcvConn);
+-	options->proto.logical.proto_version =
+-		server_version >= 160000 ? LOGICALREP_PROTO_STREAM_PARALLEL_VERSION_NUM :
+-		server_version >= 150000 ? LOGICALREP_PROTO_TWOPHASE_VERSION_NUM :
+-		server_version >= 140000 ? LOGICALREP_PROTO_STREAM_VERSION_NUM :
+-		LOGICALREP_PROTO_VERSION_NUM;
++	/* No version fallback: the remote identity is always eight bytes. */
++	options->proto.logical.proto_version = LOGICALREP_PROTO_VERSION_NUM;
+ 
+ 	options->proto.logical.publication_names = MySubscription->publications;
+ 	options->proto.logical.binary = MySubscription->binary;
+@@ -4438,7 +4425,7 @@ cleanup_subxact_info()
+ 		pfree(subxact_data.subxacts);
+ 
+ 	subxact_data.subxacts = NULL;
+-	subxact_data.subxact_last = InvalidTransactionId;
++	subxact_data.subxact_last = InvalidLogicalRepXid;
+ 	subxact_data.nsubxacts = 0;
+ 	subxact_data.nsubxacts_max = 0;
+ }
+@@ -4449,16 +4436,16 @@ cleanup_subxact_info()
+  * Return the GID in the supplied buffer.
+  */
+ static void
+-TwoPhaseTransactionGid(Oid subid, TransactionId xid, char *gid, int szgid)
++TwoPhaseTransactionGid(Oid subid, LogicalRepXid xid, char *gid, int szgid)
+ {
+ 	Assert(subid != InvalidRepOriginId);
+ 
+-	if (!TransactionIdIsValid(xid))
++	if (!LogicalRepXidIsValid(xid))
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+ 				 errmsg_internal("invalid two-phase transaction ID")));
+ 
+-	snprintf(gid, szgid, "pg_gid_%u_%u", subid, xid);
++	snprintf(gid, szgid, "pg_gid_%u_" UINT64_FORMAT, subid, xid);
+ }
+ 
+ /*
+@@ -4980,17 +4967,17 @@ apply_error_callback(void *arg)
+ 
+ 	if (errarg->rel == NULL)
+ 	{
+-		if (!TransactionIdIsValid(errarg->remote_xid))
++		if (!LogicalRepXidIsValid(errarg->remote_xid))
+ 			errcontext("processing remote data for replication origin \"%s\" during message type \"%s\"",
+ 					   errarg->origin_name,
+ 					   logicalrep_message_type(errarg->command));
+ 		else if (XLogRecPtrIsInvalid(errarg->finish_lsn))
+-			errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" in transaction %u",
++			errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" in transaction " UINT64_FORMAT,
+ 					   errarg->origin_name,
+ 					   logicalrep_message_type(errarg->command),
+ 					   errarg->remote_xid);
+ 		else
+-			errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" in transaction %u, finished at %X/%X",
++			errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" in transaction " UINT64_FORMAT ", finished at %X/%X",
+ 					   errarg->origin_name,
+ 					   logicalrep_message_type(errarg->command),
+ 					   errarg->remote_xid,
+@@ -5001,14 +4988,14 @@ apply_error_callback(void *arg)
+ 		if (errarg->remote_attnum < 0)
+ 		{
+ 			if (XLogRecPtrIsInvalid(errarg->finish_lsn))
+-				errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" for replication target relation \"%s.%s\" in transaction %u",
++				errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" for replication target relation \"%s.%s\" in transaction " UINT64_FORMAT,
+ 						   errarg->origin_name,
+ 						   logicalrep_message_type(errarg->command),
+ 						   errarg->rel->remoterel.nspname,
+ 						   errarg->rel->remoterel.relname,
+ 						   errarg->remote_xid);
+ 			else
+-				errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" for replication target relation \"%s.%s\" in transaction %u, finished at %X/%X",
++				errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" for replication target relation \"%s.%s\" in transaction " UINT64_FORMAT ", finished at %X/%X",
+ 						   errarg->origin_name,
+ 						   logicalrep_message_type(errarg->command),
+ 						   errarg->rel->remoterel.nspname,
+@@ -5019,7 +5006,7 @@ apply_error_callback(void *arg)
+ 		else
+ 		{
+ 			if (XLogRecPtrIsInvalid(errarg->finish_lsn))
+-				errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" for replication target relation \"%s.%s\" column \"%s\" in transaction %u",
++				errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" for replication target relation \"%s.%s\" column \"%s\" in transaction " UINT64_FORMAT,
+ 						   errarg->origin_name,
+ 						   logicalrep_message_type(errarg->command),
+ 						   errarg->rel->remoterel.nspname,
+@@ -5027,7 +5014,7 @@ apply_error_callback(void *arg)
+ 						   errarg->rel->remoterel.attnames[errarg->remote_attnum],
+ 						   errarg->remote_xid);
+ 			else
+-				errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" for replication target relation \"%s.%s\" column \"%s\" in transaction %u, finished at %X/%X",
++				errcontext("processing remote data for replication origin \"%s\" during message type \"%s\" for replication target relation \"%s.%s\" column \"%s\" in transaction " UINT64_FORMAT ", finished at %X/%X",
+ 						   errarg->origin_name,
+ 						   logicalrep_message_type(errarg->command),
+ 						   errarg->rel->remoterel.nspname,
+@@ -5041,7 +5028,7 @@ apply_error_callback(void *arg)
+ 
+ /* Set transaction information of apply error callback */
+ static inline void
+-set_apply_error_context_xact(TransactionId xid, XLogRecPtr lsn)
++set_apply_error_context_xact(LogicalRepXid xid, XLogRecPtr lsn)
+ {
+ 	apply_error_callback_arg.remote_xid = xid;
+ 	apply_error_callback_arg.finish_lsn = lsn;
+@@ -5054,7 +5041,7 @@ reset_apply_error_context_info(void)
+ 	apply_error_callback_arg.command = 0;
+ 	apply_error_callback_arg.rel = NULL;
+ 	apply_error_callback_arg.remote_attnum = -1;
+-	set_apply_error_context_xact(InvalidTransactionId, InvalidXLogRecPtr);
++	set_apply_error_context_xact(InvalidLogicalRepXid, InvalidXLogRecPtr);
+ }
+ 
+ /*
+@@ -5126,7 +5113,7 @@ set_apply_error_context_origin(char *originname)
+  * apply worker.
+  */
+ static TransApplyAction
+-get_transaction_apply_action(TransactionId xid, ParallelApplyWorkerInfo **winfo)
++get_transaction_apply_action(LogicalRepXid xid, ParallelApplyWorkerInfo **winfo)
+ {
+ 	*winfo = NULL;
+ 
+diff --git a/src/backend/replication/pgoutput/pgoutput.c b/src/backend/replication/pgoutput/pgoutput.c
+index 99518c6..5ea192a 100644
+--- a/src/backend/replication/pgoutput/pgoutput.c
++++ b/src/backend/replication/pgoutput/pgoutput.c
+@@ -91,7 +91,7 @@ static MemoryContext pubctx = NULL;
+ static List *LoadPublications(List *pubnames);
+ static void publication_invalidation_cb(Datum arg, int cacheid,
+ 										uint32 hashvalue);
+-static void send_relation_and_attrs(Relation relation, TransactionId xid,
++static void send_relation_and_attrs(Relation relation, LogicalRepXid xid,
+ 									LogicalDecodingContext *ctx,
+ 									Bitmapset *columns);
+ static void send_repl_origin(LogicalDecodingContext *ctx,
+@@ -471,18 +471,11 @@ pgoutput_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt,
+ 		/* Parse the params and ERROR if we see any we don't recognize */
+ 		parse_output_parameters(ctx->output_plugin_options, data);
+ 
+-		/* Check if we support requested protocol */
+-		if (data->protocol_version > LOGICALREP_PROTO_MAX_VERSION_NUM)
++		if (data->protocol_version != LOGICALREP_PROTO_VERSION_NUM)
+ 			ereport(ERROR,
+ 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+-					 errmsg("client sent proto_version=%d but server only supports protocol %d or lower",
+-							data->protocol_version, LOGICALREP_PROTO_MAX_VERSION_NUM)));
+-
+-		if (data->protocol_version < LOGICALREP_PROTO_MIN_VERSION_NUM)
+-			ereport(ERROR,
+-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+-					 errmsg("client sent proto_version=%d but server only supports protocol %d or higher",
+-							data->protocol_version, LOGICALREP_PROTO_MIN_VERSION_NUM)));
++					 errmsg("client sent proto_version=%u but this server requires protocol %u for 64-bit transaction IDs",
++							data->protocol_version, LOGICALREP_PROTO_VERSION_NUM)));
+ 
+ 		/*
+ 		 * Decide whether to enable streaming. It is disabled by default, in
+@@ -492,18 +485,6 @@ pgoutput_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt,
+ 		 */
+ 		if (data->streaming == LOGICALREP_STREAM_OFF)
+ 			ctx->streaming = false;
+-		else if (data->streaming == LOGICALREP_STREAM_ON &&
+-				 data->protocol_version < LOGICALREP_PROTO_STREAM_VERSION_NUM)
+-			ereport(ERROR,
+-					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+-					 errmsg("requested proto_version=%d does not support streaming, need %d or higher",
+-							data->protocol_version, LOGICALREP_PROTO_STREAM_VERSION_NUM)));
+-		else if (data->streaming == LOGICALREP_STREAM_PARALLEL &&
+-				 data->protocol_version < LOGICALREP_PROTO_STREAM_PARALLEL_VERSION_NUM)
+-			ereport(ERROR,
+-					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+-					 errmsg("requested proto_version=%d does not support parallel streaming, need %d or higher",
+-							data->protocol_version, LOGICALREP_PROTO_STREAM_PARALLEL_VERSION_NUM)));
+ 		else if (!ctx->streaming)
+ 			ereport(ERROR,
+ 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+@@ -518,11 +499,6 @@ pgoutput_startup(LogicalDecodingContext *ctx, OutputPluginOptions *opt,
+ 		 */
+ 		if (!data->two_phase)
+ 			ctx->twophase_opt_given = false;
+-		else if (data->protocol_version < LOGICALREP_PROTO_TWOPHASE_VERSION_NUM)
+-			ereport(ERROR,
+-					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+-					 errmsg("requested proto_version=%d does not support two-phase commit, need %d or higher",
+-							data->protocol_version, LOGICALREP_PROTO_TWOPHASE_VERSION_NUM)));
+ 		else if (!ctx->twophase)
+ 			ereport(ERROR,
+ 					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+@@ -697,6 +673,19 @@ pgoutput_rollback_prepared_txn(LogicalDecodingContext *ctx,
+ 	OutputPluginWrite(ctx, true);
+ }
+ 
++/*
++ * Streaming includes an XID in each change. Keep the previous conversion
++ * within the stream block only, never across transactions or epoch reuse.
++ */
++static LogicalRepXid
++pgoutput_stream_xid(PGOutputData *data, TransactionId xid)
++{
++	Assert(data->in_streaming);
++	if (XidFromFullTransactionId(data->stream_xid) != xid)
++		data->stream_xid = logicalrep_full_xid(xid);
++	return U64FromFullTransactionId(data->stream_xid);
++}
++
+ /*
+  * Write the current schema of the relation and its ancestor (if any) if not
+  * done yet.
+@@ -708,7 +697,7 @@ maybe_send_schema(LogicalDecodingContext *ctx,
+ {
+ 	PGOutputData *data = (PGOutputData *) ctx->output_plugin_private;
+ 	bool		schema_sent;
+-	TransactionId xid = InvalidTransactionId;
++	LogicalRepXid xid = InvalidLogicalRepXid;
+ 	TransactionId topxid = InvalidTransactionId;
+ 
+ 	/*
+@@ -716,16 +705,16 @@ maybe_send_schema(LogicalDecodingContext *ctx,
+ 	 * it's top-level transaction or not (we have already sent that XID in
+ 	 * start of the current streaming block).
+ 	 *
+-	 * If we're not in a streaming block, just use InvalidTransactionId and
++	 * If we're not in a streaming block, just use InvalidLogicalRepXid and
+ 	 * the write methods will not include it.
+ 	 */
+ 	if (data->in_streaming)
+-		xid = change->txn->xid;
++		xid = pgoutput_stream_xid(data, change->txn->xid);
+ 
+ 	if (rbtxn_is_subtxn(change->txn))
+ 		topxid = rbtxn_get_toptxn(change->txn)->xid;
+ 	else
+-		topxid = xid;
++		topxid = change->txn->xid;
+ 
+ 	/*
+ 	 * Do we need to send the schema? We do track streamed transactions
+@@ -773,7 +762,7 @@ maybe_send_schema(LogicalDecodingContext *ctx,
+  * Sends a relation
+  */
+ static void
+-send_relation_and_attrs(Relation relation, TransactionId xid,
++send_relation_and_attrs(Relation relation, LogicalRepXid xid,
+ 						LogicalDecodingContext *ctx,
+ 						Bitmapset *columns)
+ {
+@@ -1433,7 +1422,7 @@ pgoutput_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
+ 	PGOutputTxnData *txndata = (PGOutputTxnData *) txn->output_plugin_private;
+ 	MemoryContext old;
+ 	RelationSyncEntry *relentry;
+-	TransactionId xid = InvalidTransactionId;
++	LogicalRepXid xid = InvalidLogicalRepXid;
+ 	Relation	ancestor = NULL;
+ 	Relation	targetrel = relation;
+ 	ReorderBufferChangeType action = change->action;
+@@ -1450,7 +1439,7 @@ pgoutput_change(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
+ 	 * changes.
+ 	 */
+ 	if (data->in_streaming)
+-		xid = change->txn->xid;
++		xid = pgoutput_stream_xid(data, change->txn->xid);
+ 
+ 	relentry = get_rel_sync_entry(data, relation);
+ 
+@@ -1605,11 +1594,11 @@ pgoutput_truncate(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
+ 	int			i;
+ 	int			nrelids;
+ 	Oid		   *relids;
+-	TransactionId xid = InvalidTransactionId;
++	LogicalRepXid xid = InvalidLogicalRepXid;
+ 
+ 	/* Remember the xid for the change in streaming mode. See pgoutput_change. */
+ 	if (data->in_streaming)
+-		xid = change->txn->xid;
++		xid = pgoutput_stream_xid(data, change->txn->xid);
+ 
+ 	old = MemoryContextSwitchTo(data->context);
+ 
+@@ -1668,7 +1657,7 @@ pgoutput_message(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
+ 				 const char *message)
+ {
+ 	PGOutputData *data = (PGOutputData *) ctx->output_plugin_private;
+-	TransactionId xid = InvalidTransactionId;
++	LogicalRepXid xid = InvalidLogicalRepXid;
+ 
+ 	if (!data->messages)
+ 		return;
+@@ -1678,7 +1667,7 @@ pgoutput_message(LogicalDecodingContext *ctx, ReorderBufferTXN *txn,
+ 	 * pgoutput_change.
+ 	 */
+ 	if (data->in_streaming)
+-		xid = txn->xid;
++		xid = pgoutput_stream_xid(data, txn->xid);
+ 
+ 	/*
+ 	 * Output BEGIN if we haven't yet. Avoid for non-transactional messages.
+@@ -1797,7 +1786,9 @@ pgoutput_stream_start(struct LogicalDecodingContext *ctx,
+ 		send_replication_origin = false;
+ 
+ 	OutputPluginPrepareWrite(ctx, !send_replication_origin);
+-	logicalrep_write_stream_start(ctx->out, txn->xid, !rbtxn_is_streamed(txn));
++	data->stream_xid = logicalrep_full_xid(txn->xid);
++	logicalrep_write_stream_start(ctx->out, U64FromFullTransactionId(data->stream_xid),
++								  !rbtxn_is_streamed(txn));
+ 
+ 	send_repl_origin(ctx, txn->origin_id, InvalidXLogRecPtr,
+ 					 send_replication_origin);
+@@ -1826,6 +1817,7 @@ pgoutput_stream_stop(struct LogicalDecodingContext *ctx,
+ 
+ 	/* we've stopped streaming a transaction */
+ 	data->in_streaming = false;
++	data->stream_xid = InvalidFullTransactionId;
+ }
+ 
+ /*
+@@ -1853,7 +1845,10 @@ pgoutput_stream_abort(struct LogicalDecodingContext *ctx,
+ 	Assert(rbtxn_is_streamed(toptxn));
+ 
+ 	OutputPluginPrepareWrite(ctx, true);
+-	logicalrep_write_stream_abort(ctx->out, toptxn->xid, txn->xid, abort_lsn,
++	logicalrep_write_stream_abort(ctx->out,
++								  U64FromFullTransactionId(logicalrep_full_xid(toptxn->xid)),
++								  U64FromFullTransactionId(logicalrep_full_xid(txn->xid)),
++								  abort_lsn,
+ 								  txn->xact_time.abort_time, write_abort_info);
+ 
+ 	OutputPluginWrite(ctx, true);
+diff --git a/src/backend/storage/lmgr/lmgr.c b/src/backend/storage/lmgr/lmgr.c
+index 094522a..cea384f 100644
+--- a/src/backend/storage/lmgr/lmgr.c
++++ b/src/backend/storage/lmgr/lmgr.c
+@@ -1190,13 +1190,12 @@ UnlockSharedObjectForSession(Oid classid, Oid objid, uint16 objsubid,
+  * session-level locks.
+  */
+ void
+-LockApplyTransactionForSession(Oid suboid, TransactionId xid, uint16 objid,
++LockApplyTransactionForSession(Oid suboid, uint64 xid, uint16 objid,
+ 							   LOCKMODE lockmode)
+ {
+ 	LOCKTAG		tag;
+ 
+ 	SET_LOCKTAG_APPLY_TRANSACTION(tag,
+-								  MyDatabaseId,
+ 								  suboid,
+ 								  xid,
+ 								  objid);
+@@ -1208,13 +1207,12 @@ LockApplyTransactionForSession(Oid suboid, TransactionId xid, uint16 objid,
+  *		UnlockApplyTransactionForSession
+  */
+ void
+-UnlockApplyTransactionForSession(Oid suboid, TransactionId xid, uint16 objid,
++UnlockApplyTransactionForSession(Oid suboid, uint64 xid, uint16 objid,
+ 								 LOCKMODE lockmode)
+ {
+ 	LOCKTAG		tag;
+ 
+ 	SET_LOCKTAG_APPLY_TRANSACTION(tag,
+-								  MyDatabaseId,
+ 								  suboid,
+ 								  xid,
+ 								  objid);
+@@ -1308,10 +1306,9 @@ DescribeLockTag(StringInfo buf, const LOCKTAG *tag)
+ 			break;
+ 		case LOCKTAG_APPLY_TRANSACTION:
+ 			appendStringInfo(buf,
+-							 _("remote transaction %u of subscription %u of database %u"),
+-							 tag->locktag_field3,
+-							 tag->locktag_field2,
+-							 tag->locktag_field1);
++							 _("remote transaction " UINT64_FORMAT " of subscription %u"),
++							 ((uint64) tag->locktag_field1 << 32) | tag->locktag_field3,
++							 tag->locktag_field2);
+ 			break;
+ 		default:
+ 			appendStringInfo(buf,
+diff --git a/src/backend/utils/adt/lockfuncs.c b/src/backend/utils/adt/lockfuncs.c
+index e790f85..7588afa 100644
+--- a/src/backend/utils/adt/lockfuncs.c
++++ b/src/backend/utils/adt/lockfuncs.c
+@@ -326,15 +326,16 @@ pg_lock_status(PG_FUNCTION_ARGS)
+ 				nulls[9] = true;
+ 				break;
+ 			case LOCKTAG_APPLY_TRANSACTION:
+-				values[1] = ObjectIdGetDatum(instance->locktag.locktag_field1);
++				/* Until SQL xid widens, classid carries the remote XID epoch. */
++				values[7] = ObjectIdGetDatum(instance->locktag.locktag_field1);
+ 				values[8] = ObjectIdGetDatum(instance->locktag.locktag_field2);
+-				values[6] = ObjectIdGetDatum(instance->locktag.locktag_field3);
++				values[6] = TransactionIdGetDatum(instance->locktag.locktag_field3);
+ 				values[9] = Int16GetDatum(instance->locktag.locktag_field4);
++				nulls[1] = true;
+ 				nulls[2] = true;
+ 				nulls[3] = true;
+ 				nulls[4] = true;
+ 				nulls[5] = true;
+-				nulls[7] = true;
+ 				break;
+ 			case LOCKTAG_OBJECT:
+ 			case LOCKTAG_USERLOCK:
+diff --git a/src/include/replication/logicalproto.h b/src/include/replication/logicalproto.h
+index c409638..b76ddb3 100644
+--- a/src/include/replication/logicalproto.h
++++ b/src/include/replication/logicalproto.h
+@@ -19,30 +19,20 @@
+ #include "utils/rel.h"
+ 
+ /*
+- * Protocol capabilities
+- *
+- * LOGICALREP_PROTO_VERSION_NUM is our native protocol.
+- * LOGICALREP_PROTO_MAX_VERSION_NUM is the greatest version we can support.
+- * LOGICALREP_PROTO_MIN_VERSION_NUM is the oldest version we
+- * have backwards compatibility for. The client requests protocol version at
+- * connect time.
+- *
+- * LOGICALREP_PROTO_STREAM_VERSION_NUM is the minimum protocol version with
+- * support for streaming large transactions. Introduced in PG14.
+- *
+- * LOGICALREP_PROTO_TWOPHASE_VERSION_NUM is the minimum protocol version with
+- * support for two-phase commit decoding (at prepare time). Introduced in PG15.
+- *
+- * LOGICALREP_PROTO_STREAM_PARALLEL_VERSION_NUM is the minimum protocol version
+- * where we support applying large streaming transactions in parallel.
+- * Introduced in PG16.
++ * Private protocol, including streaming, parallel apply and two-phase.
++ * A stock pgoutput must reject it before the subscriber decodes anything.
++ * Every transaction and subtransaction ID is an unsigned network-order
++ * 64-bit value. Relation/type OIDs and lengths remain 32-bit.
+  */
+-#define LOGICALREP_PROTO_MIN_VERSION_NUM 1
+-#define LOGICALREP_PROTO_VERSION_NUM 1
+-#define LOGICALREP_PROTO_STREAM_VERSION_NUM 2
+-#define LOGICALREP_PROTO_TWOPHASE_VERSION_NUM 3
+-#define LOGICALREP_PROTO_STREAM_PARALLEL_VERSION_NUM 4
+-#define LOGICALREP_PROTO_MAX_VERSION_NUM LOGICALREP_PROTO_STREAM_PARALLEL_VERSION_NUM
++#define LOGICALREP_PROTO_VERSION_NUM 170501
++
++typedef uint64 LogicalRepXid;
++
++#define InvalidLogicalRepXid ((LogicalRepXid) 0)
++#define LogicalRepXidIsValid(xid) ((xid) >= FirstNormalTransactionId)
++
++extern FullTransactionId logicalrep_full_xid(TransactionId xid);
++extern LogicalRepXid logicalrep_read_xid(StringInfo in);
+ 
+ /*
+  * Logical message types
+@@ -128,7 +118,7 @@ typedef struct LogicalRepBeginData
+ {
+ 	XLogRecPtr	final_lsn;
+ 	TimestampTz committime;
+-	TransactionId xid;
++	LogicalRepXid xid;
+ } LogicalRepBeginData;
+ 
+ typedef struct LogicalRepCommitData
+@@ -146,7 +136,7 @@ typedef struct LogicalRepPreparedTxnData
+ 	XLogRecPtr	prepare_lsn;
+ 	XLogRecPtr	end_lsn;
+ 	TimestampTz prepare_time;
+-	TransactionId xid;
++	LogicalRepXid xid;
+ 	char		gid[GIDSIZE];
+ } LogicalRepPreparedTxnData;
+ 
+@@ -158,7 +148,7 @@ typedef struct LogicalRepCommitPreparedTxnData
+ 	XLogRecPtr	commit_lsn;
+ 	XLogRecPtr	end_lsn;
+ 	TimestampTz commit_time;
+-	TransactionId xid;
++	LogicalRepXid xid;
+ 	char		gid[GIDSIZE];
+ } LogicalRepCommitPreparedTxnData;
+ 
+@@ -176,7 +166,7 @@ typedef struct LogicalRepRollbackPreparedTxnData
+ 	XLogRecPtr	rollback_end_lsn;
+ 	TimestampTz prepare_time;
+ 	TimestampTz rollback_time;
+-	TransactionId xid;
++	LogicalRepXid xid;
+ 	char		gid[GIDSIZE];
+ } LogicalRepRollbackPreparedTxnData;
+ 
+@@ -185,8 +175,8 @@ typedef struct LogicalRepRollbackPreparedTxnData
+  */
+ typedef struct LogicalRepStreamAbortData
+ {
+-	TransactionId xid;
+-	TransactionId subxid;
++	LogicalRepXid xid;
++	LogicalRepXid subxid;
+ 	XLogRecPtr	abort_lsn;
+ 	TimestampTz abort_time;
+ } LogicalRepStreamAbortData;
+@@ -222,47 +212,47 @@ extern void logicalrep_read_stream_prepare(StringInfo in,
+ extern void logicalrep_write_origin(StringInfo out, const char *origin,
+ 									XLogRecPtr origin_lsn);
+ extern char *logicalrep_read_origin(StringInfo in, XLogRecPtr *origin_lsn);
+-extern void logicalrep_write_insert(StringInfo out, TransactionId xid,
++extern void logicalrep_write_insert(StringInfo out, LogicalRepXid xid,
+ 									Relation rel,
+ 									TupleTableSlot *newslot,
+ 									bool binary, Bitmapset *columns);
+ extern LogicalRepRelId logicalrep_read_insert(StringInfo in, LogicalRepTupleData *newtup);
+-extern void logicalrep_write_update(StringInfo out, TransactionId xid,
++extern void logicalrep_write_update(StringInfo out, LogicalRepXid xid,
+ 									Relation rel,
+ 									TupleTableSlot *oldslot,
+ 									TupleTableSlot *newslot, bool binary, Bitmapset *columns);
+ extern LogicalRepRelId logicalrep_read_update(StringInfo in,
+ 											  bool *has_oldtuple, LogicalRepTupleData *oldtup,
+ 											  LogicalRepTupleData *newtup);
+-extern void logicalrep_write_delete(StringInfo out, TransactionId xid,
++extern void logicalrep_write_delete(StringInfo out, LogicalRepXid xid,
+ 									Relation rel, TupleTableSlot *oldslot,
+ 									bool binary, Bitmapset *columns);
+ extern LogicalRepRelId logicalrep_read_delete(StringInfo in,
+ 											  LogicalRepTupleData *oldtup);
+-extern void logicalrep_write_truncate(StringInfo out, TransactionId xid,
++extern void logicalrep_write_truncate(StringInfo out, LogicalRepXid xid,
+ 									  int nrelids, Oid relids[],
+ 									  bool cascade, bool restart_seqs);
+ extern List *logicalrep_read_truncate(StringInfo in,
+ 									  bool *cascade, bool *restart_seqs);
+-extern void logicalrep_write_message(StringInfo out, TransactionId xid, XLogRecPtr lsn,
++extern void logicalrep_write_message(StringInfo out, LogicalRepXid xid, XLogRecPtr lsn,
+ 									 bool transactional, const char *prefix, Size sz, const char *message);
+-extern void logicalrep_write_rel(StringInfo out, TransactionId xid,
++extern void logicalrep_write_rel(StringInfo out, LogicalRepXid xid,
+ 								 Relation rel, Bitmapset *columns);
+ extern LogicalRepRelation *logicalrep_read_rel(StringInfo in);
+-extern void logicalrep_write_typ(StringInfo out, TransactionId xid,
++extern void logicalrep_write_typ(StringInfo out, LogicalRepXid xid,
+ 								 Oid typoid);
+ extern void logicalrep_read_typ(StringInfo in, LogicalRepTyp *ltyp);
+-extern void logicalrep_write_stream_start(StringInfo out, TransactionId xid,
++extern void logicalrep_write_stream_start(StringInfo out, LogicalRepXid xid,
+ 										  bool first_segment);
+-extern TransactionId logicalrep_read_stream_start(StringInfo in,
++extern LogicalRepXid logicalrep_read_stream_start(StringInfo in,
+ 												  bool *first_segment);
+ extern void logicalrep_write_stream_stop(StringInfo out);
+ extern void logicalrep_write_stream_commit(StringInfo out, ReorderBufferTXN *txn,
+ 										   XLogRecPtr commit_lsn);
+-extern TransactionId logicalrep_read_stream_commit(StringInfo in,
++extern LogicalRepXid logicalrep_read_stream_commit(StringInfo in,
+ 												   LogicalRepCommitData *commit_data);
+-extern void logicalrep_write_stream_abort(StringInfo out, TransactionId xid,
+-										  TransactionId subxid,
++extern void logicalrep_write_stream_abort(StringInfo out, LogicalRepXid xid,
++										  LogicalRepXid subxid,
+ 										  XLogRecPtr abort_lsn,
+ 										  TimestampTz abort_time,
+ 										  bool write_abort_info);
+diff --git a/src/include/replication/pgoutput.h b/src/include/replication/pgoutput.h
+index 89f94e1..5418188 100644
+--- a/src/include/replication/pgoutput.h
++++ b/src/include/replication/pgoutput.h
+@@ -13,6 +13,7 @@
+ #ifndef PGOUTPUT_H
+ #define PGOUTPUT_H
+ 
++#include "access/transam.h"
+ #include "nodes/pg_list.h"
+ 
+ typedef struct PGOutputData
+@@ -24,6 +25,8 @@ typedef struct PGOutputData
+ 	bool		in_streaming;	/* true if we are streaming a chunk of
+ 								 * transaction */
+ 
++	FullTransactionId stream_xid; /* last XID in this streaming block */
++
+ 	/* client-supplied info: */
+ 	uint32		protocol_version;
+ 	List	   *publication_names;
+diff --git a/src/include/replication/worker_internal.h b/src/include/replication/worker_internal.h
+index 515aefd..b866bbe 100644
+--- a/src/include/replication/worker_internal.h
++++ b/src/include/replication/worker_internal.h
+@@ -139,7 +139,7 @@ typedef struct ParallelApplyWorkerShared
+ {
+ 	slock_t		mutex;
+ 
+-	TransactionId xid;
++	LogicalRepXid xid;
+ 
+ 	/*
+ 	 * State used to ensure commit ordering.
+@@ -262,18 +262,18 @@ extern void process_syncing_tables(XLogRecPtr current_lsn);
+ extern void invalidate_syncing_table_states(Datum arg, int cacheid,
+ 											uint32 hashvalue);
+ 
+-extern void stream_start_internal(TransactionId xid, bool first_segment);
+-extern void stream_stop_internal(TransactionId xid);
++extern void stream_start_internal(LogicalRepXid xid, bool first_segment);
++extern void stream_stop_internal(LogicalRepXid xid);
+ 
+ /* Common streaming function to apply all the spooled messages */
+-extern void apply_spooled_messages(FileSet *stream_fileset, TransactionId xid,
++extern void apply_spooled_messages(FileSet *stream_fileset, LogicalRepXid xid,
+ 								   XLogRecPtr lsn);
+ 
+ extern void apply_dispatch(StringInfo s);
+ 
+ extern void maybe_reread_subscription(void);
+ 
+-extern void stream_cleanup_files(Oid subid, TransactionId xid);
++extern void stream_cleanup_files(Oid subid, LogicalRepXid xid);
+ 
+ extern void set_stream_options(WalRcvStreamOptions *options,
+ 							   char *slotname,
+@@ -294,8 +294,8 @@ extern void apply_error_callback(void *arg);
+ extern void set_apply_error_context_origin(char *originname);
+ 
+ /* Parallel apply worker setup and interactions */
+-extern void pa_allocate_worker(TransactionId xid);
+-extern ParallelApplyWorkerInfo *pa_find_worker(TransactionId xid);
++extern void pa_allocate_worker(LogicalRepXid xid);
++extern ParallelApplyWorkerInfo *pa_find_worker(LogicalRepXid xid);
+ extern void pa_detach_all_error_mq(void);
+ 
+ extern bool pa_send_data(ParallelApplyWorkerInfo *winfo, Size nbytes,
+@@ -307,18 +307,18 @@ extern void pa_set_xact_state(ParallelApplyWorkerShared *wshared,
+ 							  ParallelTransState xact_state);
+ extern void pa_set_stream_apply_worker(ParallelApplyWorkerInfo *winfo);
+ 
+-extern void pa_start_subtrans(TransactionId current_xid,
+-							  TransactionId top_xid);
++extern void pa_start_subtrans(LogicalRepXid current_xid,
++							  LogicalRepXid top_xid);
+ extern void pa_reset_subtrans(void);
+ extern void pa_stream_abort(LogicalRepStreamAbortData *abort_data);
+ extern void pa_set_fileset_state(ParallelApplyWorkerShared *wshared,
+ 								 PartialFileSetState fileset_state);
+ 
+-extern void pa_lock_stream(TransactionId xid, LOCKMODE lockmode);
+-extern void pa_unlock_stream(TransactionId xid, LOCKMODE lockmode);
++extern void pa_lock_stream(LogicalRepXid xid, LOCKMODE lockmode);
++extern void pa_unlock_stream(LogicalRepXid xid, LOCKMODE lockmode);
+ 
+-extern void pa_lock_transaction(TransactionId xid, LOCKMODE lockmode);
+-extern void pa_unlock_transaction(TransactionId xid, LOCKMODE lockmode);
++extern void pa_lock_transaction(LogicalRepXid xid, LOCKMODE lockmode);
++extern void pa_unlock_transaction(LogicalRepXid xid, LOCKMODE lockmode);
+ 
+ extern void pa_decr_and_wait_stream_block(void);
+ 
+diff --git a/src/include/storage/lmgr.h b/src/include/storage/lmgr.h
+index ce15125..b488e92 100644
+--- a/src/include/storage/lmgr.h
++++ b/src/include/storage/lmgr.h
+@@ -113,9 +113,9 @@ extern void LockSharedObjectForSession(Oid classid, Oid objid, uint16 objsubid,
+ extern void UnlockSharedObjectForSession(Oid classid, Oid objid, uint16 objsubid,
+ 										 LOCKMODE lockmode);
+ 
+-extern void LockApplyTransactionForSession(Oid suboid, TransactionId xid, uint16 objid,
++extern void LockApplyTransactionForSession(Oid suboid, uint64 xid, uint16 objid,
+ 										   LOCKMODE lockmode);
+-extern void UnlockApplyTransactionForSession(Oid suboid, TransactionId xid, uint16 objid,
++extern void UnlockApplyTransactionForSession(Oid suboid, uint64 xid, uint16 objid,
+ 											 LOCKMODE lockmode);
+ 
+ /* Describe a locktag for error messages */
+diff --git a/src/include/storage/lock.h b/src/include/storage/lock.h
+index cc1f6e7..7ea20a1 100644
+--- a/src/include/storage/lock.h
++++ b/src/include/storage/lock.h
+@@ -276,13 +276,13 @@ typedef struct LOCKTAG
+ 	 (locktag).locktag_lockmethodid = USER_LOCKMETHOD)
+ 
+ /*
+- * ID info for a remote transaction on a logical replication subscriber is: DB
+- * OID + SUBSCRIPTION OID + TRANSACTION ID + OBJID
++ * pg_subscription is a shared catalog, so its OID is already unique
++ * cluster-wide. Reuse the database word for the high half of the remote XID.
+  */
+-#define SET_LOCKTAG_APPLY_TRANSACTION(locktag,dboid,suboid,xid,objid) \
+-	((locktag).locktag_field1 = (dboid), \
++#define SET_LOCKTAG_APPLY_TRANSACTION(locktag,suboid,xid,objid) \
++	((locktag).locktag_field1 = (uint32) ((xid) >> 32), \
+ 	 (locktag).locktag_field2 = (suboid), \
+-	 (locktag).locktag_field3 = (xid), \
++	 (locktag).locktag_field3 = (uint32) (xid), \
+ 	 (locktag).locktag_field4 = (objid), \
+ 	 (locktag).locktag_type = LOCKTAG_APPLY_TRANSACTION, \
+ 	 (locktag).locktag_lockmethodid = DEFAULT_LOCKMETHOD)
+diff --git a/src/test/logicalrep_xid.c b/src/test/logicalrep_xid.c
+new file mode 100644
+index 0000000..9e2afa4
+--- /dev/null
++++ b/src/test/logicalrep_xid.c
+@@ -0,0 +1,67 @@
++/* Test-only helpers loaded by logicalrep_xid.sh. */
++#include "postgres.h"
++
++#include "access/transam.h"
++#include "fmgr.h"
++#include "libpq/pqformat.h"
++#include "replication/logicalproto.h"
++#include "storage/lmgr.h"
++
++PG_MODULE_MAGIC;
++
++PG_FUNCTION_INFO_V1(test_logical_xid);
++Datum
++test_logical_xid(PG_FUNCTION_ARGS)
++{
++	const LogicalRepXid values[] = {
++		PG_UINT32_MAX, UINT64CONST(4294967296), UINT64CONST(4294967297),
++		UINT64CONST(4294967298), PG_UINT64_MAX
++	};
++	StringInfoData buf;
++
++	if (PG_GETARG_BOOL(0))
++	{
++		UnlockApplyTransactionForSession(42, 11, 1, AccessExclusiveLock);
++		UnlockApplyTransactionForSession(42, UINT64CONST(4294967307), 1, AccessExclusiveLock);
++		PG_RETURN_VOID();
++	}
++	initStringInfo(&buf);
++	for (int i = 0; i < lengthof(values); ++i)
++	{
++		LogicalRepXid xid = values[i];
++		uint64		wire = pg_hton64(xid);
++		LogicalRepStreamAbortData abort_data;
++		bool		first;
++
++		resetStringInfo(&buf);
++		logicalrep_write_stream_start(&buf, xid, true);
++		if (buf.len != 10 || memcmp(buf.data + 1, &wire, sizeof(wire)) ||
++			pq_getmsgbyte(&buf) != LOGICAL_REP_MSG_STREAM_START ||
++			logicalrep_read_stream_start(&buf, &first) != xid || !first)
++			elog(ERROR, "bad STREAM START frame");
++		pq_getmsgend(&buf);
++
++		resetStringInfo(&buf);
++		logicalrep_write_stream_abort(&buf, xid, PG_UINT64_MAX, 44, 55, true);
++		if (buf.len != 33 || pq_getmsgbyte(&buf) != LOGICAL_REP_MSG_STREAM_ABORT)
++			elog(ERROR, "bad STREAM ABORT frame");
++		logicalrep_read_stream_abort(&buf, &abort_data, true);
++		pq_getmsgend(&buf);
++		if (abort_data.xid != xid || abort_data.subxid != PG_UINT64_MAX ||
++			abort_data.abort_lsn != 44 || abort_data.abort_time != 55)
++			elog(ERROR, "truncated STREAM ABORT fields");
++	}
++	/* Same low word, different epoch. Release both after inspecting pg_locks. */
++	LockApplyTransactionForSession(42, 11, 1, AccessExclusiveLock);
++	LockApplyTransactionForSession(42, UINT64CONST(4294967307), 1, AccessExclusiveLock);
++	PG_RETURN_VOID();
++}
++
++PG_FUNCTION_INFO_V1(test_logical_future_xid);
++Datum
++test_logical_future_xid(PG_FUNCTION_ARGS)
++{
++	/* A not-yet-issued XID must not be expanded into a guessed epoch. */
++	(void) logicalrep_full_xid(ReadNextTransactionId());
++	PG_RETURN_VOID();
++}
+diff --git a/src/test/logicalrep_xid.sh b/src/test/logicalrep_xid.sh
+new file mode 100755
+index 0000000..82f5f5c
+--- /dev/null
++++ b/src/test/logicalrep_xid.sh
+@@ -0,0 +1,108 @@
++#!/usr/bin/env bash
++# Native PG17 pgoutput test. Use a non-root account and the patched PG_CONFIG.
++set -euo pipefail
++pg_config=${PG_CONFIG:-pg_config}
++bindir=$("$pg_config" --bindir)
++testdir=$(cd "$(dirname "$0")" && pwd)
++tmp=$(mktemp -d)
++export PGDATABASE=postgres LC_ALL=C PGPORT=5432
++pub="$tmp/pub"
++sub="$tmp/sub"
++cleanup() {
++    for node in "$sub" "$pub"; do
++        if [[ -f "$node/data/postmaster.pid" ]]; then
++            "$bindir/pg_ctl" -D "$node/data" -m immediate -w stop >/dev/null || return
++        fi
++    done
++    rm -rf "$tmp"
++}
++trap cleanup EXIT
++trap 'echo "failed at line $LINENO" >&2; tail -n 25 "$tmp"/*/server.log >&2 || true' ERR
++sql() {
++    "$bindir/psql" -X -qAt -h "$1" -v ON_ERROR_STOP=1 -c "$2"
++}
++wait_for() {
++    for i in {1..200}; do
++        if [[ "$(sql "$sub" "$1")" == t ]]; then
++            return 0
++        fi
++        sleep 0.1
++    done
++    echo "Timed out: $1" >&2
++    return 1
++}
++
++"${CC:-cc}" -Wall -Werror -fPIC -shared -I"$("$pg_config" --includedir-server)" \
++    "$testdir/logicalrep_xid.c" -o "$tmp/test_wire.so"
++for node in "$pub" "$sub"; do
++    mkdir "$node"
++    "$bindir/initdb" -D "$node/data" -A trust --no-locale -E UTF8 >/dev/null
++    if [[ "$node" == "$pub" ]]; then
++        # Set only the disposable, newly initialized publisher to epoch 1.
++        "$bindir/pg_resetwal" -e 1 "$node/data" >/dev/null
++    fi
++    cat >> "$node/data/postgresql.conf" <<CONFIG
++listen_addresses = ''
++unix_socket_directories = '$node'
++wal_level = logical
++shared_preload_libraries = 'neon_rmgr'
++max_prepared_transactions = 10
++logical_decoding_work_mem = '64kB'
++log_min_messages = debug1
++CONFIG
++    "$bindir/pg_ctl" -D "$node/data" -l "$node/server.log" -w start >/dev/null
++    sql "$node" "CREATE TABLE wire (id int PRIMARY KEY, payload text)"
++done
++sql "$pub" "CREATE FUNCTION test_wire(boolean) RETURNS void AS '$tmp/test_wire.so', 'test_logical_xid' LANGUAGE C;
++    CREATE FUNCTION test_future() RETURNS void AS '$tmp/test_wire.so', 'test_logical_future_xid' LANGUAGE C;
++    CREATE PUBLICATION wirepub FOR TABLE wire"
++locks=$(sql "$pub" "SELECT test_wire(false);
++    SELECT string_agg(classid::text, ',' ORDER BY classid) FROM pg_locks
++    WHERE locktype = 'applytransaction' AND database IS NULL AND objid = 42
++    AND transactionid::text = '11' AND pid = pg_backend_pid(); SELECT test_wire(true)" | tail -n +2)
++[[ "$locks" == 0,1 ]]
++if sql "$pub" "SELECT test_future()" 2>"$tmp/future"; then exit 1; fi
++grep 'cannot determine epoch' "$tmp/future"
++sql "$pub" "SELECT pg_create_logical_replication_slot('probe', 'pgoutput')"
++for v in 1 2 3 4 170502; do
++    if sql "$pub" "SELECT * FROM pg_logical_slot_peek_binary_changes(
++        'probe', NULL, NULL, 'proto_version', '$v', 'publication_names', 'wirepub')" 2>"$tmp/reject"; then
++        exit 1
++    fi
++    grep 'requires protocol 170501' "$tmp/reject"
++done
++
++xid=$(sql "$pub" "BEGIN; INSERT INTO wire VALUES (1, 'initial'); SELECT pg_current_xact_id(); COMMIT")
++[[ "$xid" -gt 4294967295 ]]
++frame=$(sql "$pub" "SELECT encode(substring(data from 18 for 8), 'hex')
++    FROM pg_logical_slot_peek_binary_changes('probe', NULL, NULL, 'proto_version', '170501',
++        'publication_names', 'wirepub') WHERE get_byte(data, 0) = 66 AND length(data) = 25")
++[[ "$frame" == "$(printf '%016x' "$xid")" ]]
++echo "BEGIN XID $xid encoded as $frame"
++sql "$pub" "SELECT pg_drop_replication_slot('probe')"
++
++sql "$sub" "CREATE SUBSCRIPTION wiresub CONNECTION 'host=$pub port=5432 dbname=postgres user=$(id -un)'
++    PUBLICATION wirepub WITH (streaming = parallel, two_phase = on)"
++wait_for "SELECT subtwophasestate = 'e' FROM pg_subscription WHERE subname = 'wiresub'"
++wait_for "SELECT count(*) = 1 FROM wire"
++sql "$pub" "BEGIN; INSERT INTO wire SELECT i, md5(i::text) FROM generate_series(2, 5000) i;
++    SAVEPOINT s; INSERT INTO wire SELECT i, md5(i::text) FROM generate_series(5001, 10000) i;
++    ROLLBACK TO s; UPDATE wire SET payload='ok' WHERE id=1; COMMIT"
++wait_for "SELECT count(*) = 5000 AND max(id)=5000 AND min(payload) FILTER (WHERE id=1)='ok' FROM wire"
++prepared=$(sql "$pub" "BEGIN; INSERT INTO wire VALUES (5001, 'prepared');
++    SELECT pg_current_xact_id(); PREPARE TRANSACTION 'wire_prepared'")
++wait_for "SELECT EXISTS (SELECT FROM pg_prepared_xacts WHERE gid = 'pg_gid_' ||
++    (SELECT oid FROM pg_subscription WHERE subname='wiresub') || '_$prepared')"
++sql "$pub" "COMMIT PREPARED 'wire_prepared'"
++wait_for "SELECT count(*) = 5001 FROM wire"
++sql "$pub" "BEGIN; DELETE FROM wire WHERE id=1; PREPARE TRANSACTION 'wire_rollback'"
++wait_for "SELECT count(*) = 1 FROM pg_prepared_xacts"
++sql "$pub" "ROLLBACK PREPARED 'wire_rollback'"
++wait_for "SELECT NOT EXISTS (SELECT FROM pg_prepared_xacts) AND EXISTS (SELECT FROM wire WHERE id=1)"
++sql "$pub" "DELETE FROM wire WHERE id=1"
++wait_for "SELECT count(*) = 5000 FROM wire"
++sql "$pub" "TRUNCATE wire"
++wait_for "SELECT count(*) = 0 FROM wire"
++grep -q 'defining savepoint pg_sp_.*_429496' "$sub/server.log"
++sql "$sub" "DROP SUBSCRIPTION wiresub"
++echo "Native logical replication, streaming rollback, two-phase and lock isolation passed"
+diff --git a/src/test/subscription/t/020_messages.pl b/src/test/subscription/t/020_messages.pl
+index 9736cb9..9301913 100644
+--- a/src/test/subscription/t/020_messages.pl
++++ b/src/test/subscription/t/020_messages.pl
+@@ -55,7 +55,7 @@ my $result = $node_publisher->safe_psql(
+ 	'postgres', qq(
+ 		SELECT get_byte(data, 0)
+ 		FROM pg_logical_slot_peek_binary_changes('tap_sub', NULL, NULL,
+-			'proto_version', '1',
++			'proto_version', '170501',
+ 			'publication_names', 'tap_pub',
+ 			'messages', 'true')
+ ));
+@@ -70,7 +70,7 @@ $result = $node_publisher->safe_psql(
+ 	'postgres', qq(
+ 		SELECT get_byte(data, 1), encode(substr(data, 11, 8), 'escape')
+ 		FROM pg_logical_slot_peek_binary_changes('tap_sub', NULL, NULL,
+-			'proto_version', '1',
++			'proto_version', '170501',
+ 			'publication_names', 'tap_pub',
+ 			'messages', 'true')
+ 		OFFSET 1 LIMIT 1
+@@ -83,7 +83,7 @@ $result = $node_publisher->safe_psql(
+ 	'postgres', qq(
+ 		SELECT get_byte(data, 0)
+ 		FROM pg_logical_slot_get_binary_changes('tap_sub', NULL, NULL,
+-			'proto_version', '1',
++			'proto_version', '170501',
+ 			'publication_names', 'tap_pub')
+ ));
+ 
+@@ -104,7 +104,7 @@ $result = $node_publisher->safe_psql(
+ 	'postgres', qq(
+ 		SELECT get_byte(data, 0), get_byte(data, 1)
+ 		FROM pg_logical_slot_get_binary_changes('tap_sub', NULL, NULL,
+-			'proto_version', '1',
++			'proto_version', '170501',
+ 			'publication_names', 'tap_pub',
+ 			'messages', 'true')
+ 		WHERE lsn = '$message_lsn' AND xid = 0
+@@ -134,7 +134,7 @@ $result = $node_publisher->safe_psql(
+ 	'postgres', qq(
+ 		SELECT get_byte(data, 0), get_byte(data, 1)
+ 		FROM pg_logical_slot_peek_binary_changes('tap_sub', NULL, NULL,
+-			'proto_version', '1',
++			'proto_version', '170501',
+ 			'publication_names', 'tap_pub',
+ 			'messages', 'true')
+ ));
+diff --git a/src/test/subscription/t/031_column_list.pl b/src/test/subscription/t/031_column_list.pl
+index 9a97fa5..95faa80 100644
+--- a/src/test/subscription/t/031_column_list.pl
++++ b/src/test/subscription/t/031_column_list.pl
+@@ -1194,7 +1194,7 @@ $result = $node_publisher->safe_psql(
+ 	'postgres', qq(
+ 		SELECT substr(data, 7, 2) = int2send(2::smallint)
+ 		FROM pg_logical_slot_peek_binary_changes('test_slot', NULL, NULL,
+-			'proto_version', '1',
++			'proto_version', '170501',
+ 			'publication_names', 'pub_check_oldtuple')
+ 		WHERE get_byte(data, 0) = 85 OR get_byte(data, 0) = 68
+ ));
