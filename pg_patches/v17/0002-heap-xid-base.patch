@@ -1,0 +1,550 @@
+diff --git a/src/include/access/heapxidbase.h b/src/include/access/heapxidbase.h
+new file mode 100644
+index 0000000..bd93515
+--- /dev/null
++++ b/src/include/access/heapxidbase.h
+@@ -0,0 +1,319 @@
++/*-------------------------------------------------------------------------
++ *
++ * heapxidbase.h
++ *    Checked conversion between logical XIDs and heap-local short XIDs.
++ *
++ * src/include/access/heapxidbase.h
++ *
++ *-------------------------------------------------------------------------
++ */
++#ifndef HEAPXIDBASE_H
++#define HEAPXIDBASE_H
++
++#include "access/htup_details.h"
++
++typedef uint32 ShortTransactionId;
++
++/* Passed by value when a tuple leaves its source page. */
++typedef struct HeapXidBaseData
++{
++	uint64		xid_base;
++	uint64		multi_base;		/* reserved, MultiXactIds are absolute uint32 */
++} HeapXidBaseData;
++
++#define HeapXidSpecialSize	MAXALIGN(sizeof(HeapXidBaseData))
++
++StaticAssertDecl(HeapXidSpecialSize == 16, "unexpected heap special size");
++StaticAssertDecl(sizeof(HeapTupleFields) == 3 * sizeof(ShortTransactionId),
++				 "on-page transaction fields must remain 32-bit");
++
++typedef struct HeapXidRange
++{
++	uint64		min;
++	uint64		max;			/* zero if no normal XID was found */
++} HeapXidRange;
++
++typedef enum HeapXidBaseResult
++{
++	HEAP_XID_BASE_OK,
++	HEAP_XID_BASE_NEEDS_FREEZE,
++	HEAP_XID_BASE_INVALID_PAGE,
++	HEAP_XID_BASE_MISMATCH
++} HeapXidBaseResult;
++
++/*
++ * The special values 0..2 are absolute. A normal XID must have a displacement
++ * of at least 3. Subtract only after the lower bound check: neither endpoint
++ * of the window can be computed by unchecked addition near UINT64_MAX.
++ */
++static inline bool
++HeapXidFits(uint64 base, uint64 xid)
++{
++	return base <= PG_UINT64_MAX - FirstNormalTransactionId &&
++		(xid < FirstNormalTransactionId ||
++		 (xid >= base && xid - base >= FirstNormalTransactionId &&
++		  xid - base <= PG_UINT32_MAX));
++}
++
++static inline bool
++HeapXidEncode(uint64 base, uint64 xid, ShortTransactionId *result)
++{
++	if (!HeapXidFits(base, xid))
++		return false;
++	*result = (ShortTransactionId) (xid < FirstNormalTransactionId ? xid : xid - base);
++	return true;
++}
++
++static inline bool
++HeapXidDecode(uint64 base, ShortTransactionId raw, uint64 *result)
++{
++	if (base > PG_UINT64_MAX - FirstNormalTransactionId ||
++		base > PG_UINT64_MAX - raw)
++		return false;
++	*result = raw < FirstNormalTransactionId ? raw : base + raw;
++	return true;
++}
++
++static inline bool
++HeapXmaxEncode(HeapXidBaseData bases, bool multi, uint64 xmax, ShortTransactionId *result)
++{
++	if (bases.multi_base != 0)
++		return false;
++	if (!multi)
++		return HeapXidEncode(bases.xid_base, xmax, result);
++	if (xmax > PG_UINT32_MAX)
++		return false;
++	*result = (ShortTransactionId) xmax;
++	return true;
++}
++
++static inline bool
++HeapXmaxDecode(HeapXidBaseData bases, bool multi, ShortTransactionId raw, uint64 *result)
++{
++	if (bases.multi_base != 0)
++		return false;
++	if (!multi)
++		return HeapXidDecode(bases.xid_base, raw, result);
++	*result = raw;
++	return true;
++}
++
++static inline void
++HeapXidRangeAdd(HeapXidRange *range, uint64 xid)
++{
++	if (xid < FirstNormalTransactionId)
++		return;
++	if (range->max == 0 || xid < range->min)
++		range->min = xid;
++	range->max = Max(range->max, xid);
++}
++
++/* Input must be one aligned BLCKSZ heap page. Check bounds before dereferencing. */
++static inline bool
++HeapPageHasXidSpecial(Page page)
++{
++	PageHeader	header = (PageHeader) page;
++
++	return page != NULL && MAXALIGN(page) == (uintptr_t) page &&
++		PageGetPageSize(page) == BLCKSZ &&
++		PageGetPageLayoutVersion(page) == PG_PAGE_LAYOUT_VERSION &&
++		header->pd_special == BLCKSZ - HeapXidSpecialSize &&
++		header->pd_upper <= header->pd_special &&
++		header->pd_upper == MAXALIGN(header->pd_upper) &&
++		header->pd_lower <= header->pd_upper &&
++		header->pd_lower >= SizeOfPageHeaderData &&
++		(header->pd_lower - SizeOfPageHeaderData) % sizeof(ItemIdData) == 0 &&
++		PageGetMaxOffsetNumber(page) <= MaxHeapTuplesPerPage;
++}
++
++/* Call after PageInit(page, BLCKSZ, HeapXidSpecialSize). */
++static inline bool
++HeapPageInitXidBase(Page page, uint64 base)
++{
++	HeapXidBaseData bases = {base, 0};
++
++	if (!HeapPageHasXidSpecial(page) || !PageIsEmpty(page) ||
++		((PageHeader) page)->pd_upper != ((PageHeader) page)->pd_special ||
++		base > PG_UINT64_MAX - FirstNormalTransactionId)
++		return false;
++	memcpy(PageGetSpecialPointer(page), &bases, sizeof(bases));
++	return true;
++}
++
++static inline bool
++HeapPageGetXidBase(Page page, HeapXidBaseData *result)
++{
++	HeapXidBaseData bases;
++
++	if (!HeapPageHasXidSpecial(page))
++		return false;
++	memcpy(&bases, PageGetSpecialPointer(page), sizeof(bases));
++	if (bases.multi_base != 0 || bases.xid_base > PG_UINT64_MAX - FirstNormalTransactionId)
++		return false;
++	*result = bases;
++	return true;
++}
++
++static inline bool
++HeapXidRangeAddRaw(HeapXidRange *range, uint64 base, ShortTransactionId raw)
++{
++	uint64		xid;
++
++	if (!HeapXidDecode(base, raw, &xid))
++		return false;
++	HeapXidRangeAdd(range, xid);
++	return true;
++}
++
++/*
++ * Preflight every tuple before changing any byte. Even overlapping line
++ * pointers must be rejected, or a second visit could shift a tuple twice.
++ * Invalid hint bits can differ on redo, so they cannot suppress conversion.
++ * A WAL-frozen xmin, in contrast, can be replaced with FrozenTransactionId.
++ */
++static inline bool
++HeapPageXidRange(Page page, HeapXidRange *result)
++{
++	HeapXidBaseData bases;
++	HeapXidRange range = {0, 0};
++	bits8		occupied[BLCKSZ / (MAXIMUM_ALIGNOF * 8)] = {0};
++	OffsetNumber maxoff;
++	OffsetNumber off;
++
++	if (!HeapPageGetXidBase(page, &bases))
++		return false;
++	maxoff = PageGetMaxOffsetNumber(page);
++	for (off = FirstOffsetNumber; off <= maxoff; off++)
++	{
++		ItemId		item = PageGetItemId(page, off);
++		Size		start = ItemIdGetOffset(item);
++		Size		len = ItemIdGetLength(item);
++		HeapTupleHeader tup;
++		HeapTupleFields *fields;
++
++		if (!ItemIdIsNormal(item))
++		{
++			if (ItemIdHasStorage(item))
++				return false;
++			continue;
++		}
++		if (start < ((PageHeader) page)->pd_upper || start != MAXALIGN(start) ||
++			len < SizeofHeapTupleHeader || start + len > ((PageHeader) page)->pd_special)
++			return false;
++		for (Size pos = start; pos < start + len; pos += MAXIMUM_ALIGNOF)
++		{
++			Size		slot = pos / MAXIMUM_ALIGNOF;
++			bits8		bit = 1 << (slot % 8);
++
++			if (occupied[slot / 8] & bit)
++				return false;
++			occupied[slot / 8] |= bit;
++		}
++		tup = (HeapTupleHeader) PageGetItem(page, item);
++		if (tup->t_hoff < SizeofHeapTupleHeader || tup->t_hoff > len ||
++			tup->t_hoff != MAXALIGN(tup->t_hoff))
++			return false;
++
++		fields = &tup->t_choice.t_heap;
++		if (!HeapTupleHeaderXminFrozen(tup) &&
++			!HeapXidRangeAddRaw(&range, bases.xid_base, fields->t_xmin))
++			return false;
++		if (!(tup->t_infomask & HEAP_XMAX_IS_MULTI) &&
++			!HeapXidRangeAddRaw(&range, bases.xid_base, fields->t_xmax))
++			return false;
++		if ((tup->t_infomask & HEAP_MOVED) &&
++			!HeapXidRangeAddRaw(&range, bases.xid_base, fields->t_field3.t_xvac))
++			return false;
++	}
++	*result = range;
++	return true;
++}
++
++/* Select the most forward space possible, without moving an already fitting base. */
++static inline HeapXidBaseResult
++HeapPagePlanXidBase(Page page, uint64 incoming, uint64 *result)
++{
++	HeapXidBaseData bases;
++	HeapXidRange range;
++
++	if (!HeapPageGetXidBase(page, &bases))
++		return HEAP_XID_BASE_INVALID_PAGE;
++	if (HeapXidFits(bases.xid_base, incoming))
++	{
++		*result = bases.xid_base;
++		return HEAP_XID_BASE_OK;
++	}
++	if (!HeapPageXidRange(page, &range))
++		return HEAP_XID_BASE_INVALID_PAGE;
++	HeapXidRangeAdd(&range, incoming);
++	if (range.max - range.min > PG_UINT32_MAX - FirstNormalTransactionId)
++		return HEAP_XID_BASE_NEEDS_FREEZE;
++	*result = range.min - FirstNormalTransactionId;
++	return HEAP_XID_BASE_OK;
++}
++
++/* Internal to HeapPageRebaseXids, after validating the entire page and range. */
++static inline ShortTransactionId
++HeapXidRebasePrevalidated(ShortTransactionId raw, uint64 old_base, uint64 new_base)
++{
++	if (raw < FirstNormalTransactionId)
++		return raw;
++	Assert(old_base <= PG_UINT64_MAX - raw);
++	Assert(HeapXidFits(new_base, old_base + raw));
++	return (ShortTransactionId) (old_base + raw - new_base);
++}
++
++/*
++ * The caller holds the exclusive buffer lock continuously through preflight,
++ * update and WAL. Redo must gate on the page LSN before invoking this helper
++ * with the absolute old and new bases from WAL. Applying it twice is harmless.
++ * No allocation, I/O, or fallible operation follows the first modification.
++ */
++static inline HeapXidBaseResult
++HeapPageRebaseXids(Page page, uint64 old_base, uint64 new_base)
++{
++	HeapXidBaseData bases;
++	HeapXidRange range;
++	OffsetNumber maxoff;
++	OffsetNumber off;
++
++	if (!HeapPageGetXidBase(page, &bases))
++		return HEAP_XID_BASE_INVALID_PAGE;
++	if (old_base > PG_UINT64_MAX - FirstNormalTransactionId ||
++		new_base > PG_UINT64_MAX - FirstNormalTransactionId ||
++		(bases.xid_base != old_base && bases.xid_base != new_base))
++		return HEAP_XID_BASE_MISMATCH;
++	if (!HeapPageXidRange(page, &range))
++		return HEAP_XID_BASE_INVALID_PAGE;
++	if (bases.xid_base == new_base)
++		return HEAP_XID_BASE_OK;
++	if (!HeapXidFits(new_base, range.min) || !HeapXidFits(new_base, range.max))
++		return HEAP_XID_BASE_NEEDS_FREEZE;
++
++	maxoff = PageGetMaxOffsetNumber(page);
++	for (off = FirstOffsetNumber; off <= maxoff; off++)
++	{
++		ItemId		item = PageGetItemId(page, off);
++		HeapTupleHeader tup;
++		HeapTupleFields *fields;
++
++		if (!ItemIdIsNormal(item))
++			continue;
++		tup = (HeapTupleHeader) PageGetItem(page, item);
++		fields = &tup->t_choice.t_heap;
++		fields->t_xmin = HeapTupleHeaderXminFrozen(tup) ? FrozenTransactionId :
++			HeapXidRebasePrevalidated(fields->t_xmin, old_base, new_base);
++		if (!(tup->t_infomask & HEAP_XMAX_IS_MULTI))
++			fields->t_xmax = HeapXidRebasePrevalidated(fields->t_xmax, old_base, new_base);
++		if (tup->t_infomask & HEAP_MOVED)
++			fields->t_field3.t_xvac = HeapXidRebasePrevalidated(fields->t_field3.t_xvac,
++																old_base, new_base);
++	}
++	/* This prune hint is relative to the old base and need not survive redo. */
++	((PageHeader) page)->pd_prune_xid = InvalidTransactionId;
++	bases.xid_base = new_base;
++	memcpy(PageGetSpecialPointer(page), &bases, sizeof(bases));
++	return HEAP_XID_BASE_OK;
++}
++
++#endif							/* HEAPXIDBASE_H */
+diff --git a/src/test/heapxidbase.c b/src/test/heapxidbase.c
+new file mode 100644
+index 0000000..7cd796a
+--- /dev/null
++++ b/src/test/heapxidbase.c
+@@ -0,0 +1,219 @@
++/*-------------------------------------------------------------------------
++ *
++ * Standalone tests for the heap short-XID format. Use the matching PG headers:
++ * cc -I"$(pg_config --includedir-server)" src/test/heapxidbase.c -o /tmp/heapxidbase
++ *
++ *-------------------------------------------------------------------------
++ */
++#undef NDEBUG
++#define FRONTEND 1				/* use libc assertions in the server headers */
++#include "postgres.h"
++
++#include <assert.h>
++
++#include "access/heapxidbase.h"
++
++#define ABOVE32 UINT64CONST(4294967296)
++
++/* Keep the test completely independent of buffers, WAL, and backend globals. */
++static Page
++init_page(PGAlignedBlock *block, uint64 base)
++{
++	Page		page = (Page) block->data;
++	PageHeader	header = (PageHeader) page;
++
++	memset(page, 0, BLCKSZ);
++	PageSetPageSizeAndVersion(page, BLCKSZ, PG_PAGE_LAYOUT_VERSION);
++	header->pd_special = BLCKSZ - HeapXidSpecialSize;
++	header->pd_lower = SizeOfPageHeaderData;
++	header->pd_upper = header->pd_special;
++	assert(HeapPageInitXidBase(page, base));
++	return page;
++}
++
++static HeapTupleHeader
++add_tuple(Page page, ShortTransactionId xmin, ShortTransactionId xmax, uint16 flags)
++{
++	PageHeader	header = (PageHeader) page;
++	ItemId		item = PageGetItemId(page, PageGetMaxOffsetNumber(page) + 1);
++	HeapTupleHeader tup;
++
++	header->pd_lower += sizeof(ItemIdData);
++	header->pd_upper -= MinHeapTupleSize;
++	assert(header->pd_upper >= header->pd_lower);
++	ItemIdSetNormal(item, header->pd_upper, MinHeapTupleSize);
++	tup = (HeapTupleHeader) PageGetItem(page, item);
++	tup->t_hoff = MinHeapTupleSize;
++	tup->t_infomask = flags;
++	tup->t_choice.t_heap.t_xmin = xmin;
++	tup->t_choice.t_heap.t_xmax = xmax;
++	tup->t_choice.t_heap.t_field3.t_cid = PG_UINT32_MAX;
++	return tup;
++}
++
++static void
++test_encoding(void)
++{
++	ShortTransactionId raw;
++	uint64		xid;
++	HeapXidBaseData bases = {ABOVE32, 0};
++
++	for (uint64 i = 0; i < FirstNormalTransactionId; i++)
++	{
++		assert(HeapXidEncode(ABOVE32, i, &raw) && raw == i);
++		assert(HeapXidDecode(ABOVE32, raw, &xid) && xid == i);
++		assert(!HeapXidEncode(ABOVE32, ABOVE32 + i, &raw));
++	}
++	assert(!HeapXidEncode(ABOVE32, ABOVE32 - 1, &raw));
++	assert(HeapXidEncode(ABOVE32, ABOVE32 + 3, &raw) && raw == 3);
++	assert(HeapXidEncode(1, ABOVE32, &raw) && raw == PG_UINT32_MAX);
++	assert(!HeapXidEncode(1, ABOVE32 + 1, &raw) && raw == PG_UINT32_MAX);
++	assert(HeapXidDecode(1, raw, &xid) && xid == ABOVE32);
++	assert(HeapXidEncode(PG_UINT64_MAX - 3, PG_UINT64_MAX, &raw) && raw == 3);
++	assert(HeapXidDecode(PG_UINT64_MAX - 3, raw, &xid) && xid == PG_UINT64_MAX);
++	assert(!HeapXidDecode(PG_UINT64_MAX - 3, raw + 1, &xid));
++	assert(!HeapXidEncode(PG_UINT64_MAX - 2, PG_UINT64_MAX, &raw));
++
++	assert(HeapXmaxEncode(bases, true, PG_UINT32_MAX, &raw));
++	assert(HeapXmaxDecode(bases, true, raw, &xid) && xid == PG_UINT32_MAX);
++	assert(!HeapXmaxEncode(bases, true, ABOVE32, &raw));
++	assert(HeapXmaxEncode(bases, false, ABOVE32 + 4, &raw) && raw == 4);
++	assert(HeapXmaxDecode(bases, false, raw, &xid) && xid == ABOVE32 + 4);
++	bases.multi_base = 1;
++	assert(!HeapXmaxEncode(bases, true, 1, &raw));
++	assert(!HeapXmaxDecode(bases, true, 1, &xid));
++}
++
++static void
++test_rebase(void)
++{
++	PGAlignedBlock block;
++	PGAlignedBlock copy;
++	Page		page = init_page(&block, ABOVE32);
++	HeapTupleHeader a = add_tuple(page, 10, 30, HEAP_XMAX_INVALID);
++	HeapTupleHeader b = add_tuple(page, 3, PG_UINT32_MAX, HEAP_XMIN_FROZEN | HEAP_XMAX_IS_MULTI);
++	HeapTupleHeader c = add_tuple(page, 1, 0, HEAP_MOVED_OFF);
++	HeapXidBaseData bases;
++	HeapXidRange range;
++	HeapTupleFields detached;
++	uint64		next;
++	uint64		xid;
++
++	((PageHeader) page)->pd_prune_xid = 10;
++	c->t_choice.t_heap.t_field3.t_xvac = 20;
++	((PageHeader) page)->pd_lower += 3 * sizeof(ItemIdData);
++	ItemIdSetRedirect(PageGetItemId(page, 4), 1);
++	ItemIdSetDead(PageGetItemId(page, 5));
++	ItemIdSetUnused(PageGetItemId(page, 6));
++
++	assert(HeapPageXidRange(page, &range));
++	assert(range.min == ABOVE32 + 10 && range.max == ABOVE32 + 30);
++	assert(HeapPagePlanXidBase(page, ABOVE32 + 10, &next) == HEAP_XID_BASE_OK);
++	assert(next == ABOVE32);
++	assert(HeapPagePlanXidBase(page, ABOVE32 * 2, &next) == HEAP_XID_BASE_OK);
++	assert(next == ABOVE32 + 7);
++	assert(HeapPageRebaseXids(page, ABOVE32, next) == HEAP_XID_BASE_OK);
++	assert(HeapPageGetXidBase(page, &bases) && bases.xid_base == next);
++	assert(HeapXidDecode(next, a->t_choice.t_heap.t_xmin, &xid) && xid == ABOVE32 + 10);
++	assert(HeapXidDecode(next, a->t_choice.t_heap.t_xmax, &xid) && xid == ABOVE32 + 30);
++	assert(a->t_choice.t_heap.t_field3.t_cid == PG_UINT32_MAX);
++	assert(b->t_choice.t_heap.t_xmin == FrozenTransactionId);
++	assert(b->t_choice.t_heap.t_xmax == PG_UINT32_MAX);
++	assert(c->t_choice.t_heap.t_xmin == 1 && c->t_choice.t_heap.t_xmax == 0);
++	assert(c->t_choice.t_heap.t_field3.t_xvac == 13);
++	assert(((PageHeader) page)->pd_prune_xid == InvalidTransactionId);
++
++	/* Absolute bases make repeated application a byte-for-byte no-op. */
++	memcpy(copy.data, page, BLCKSZ);
++	assert(HeapPageRebaseXids(page, ABOVE32, next) == HEAP_XID_BASE_OK);
++	assert(HeapPageRebaseXids(page, ABOVE32, next - 1) == HEAP_XID_BASE_MISMATCH);
++	assert(HeapPageRebaseXids(page, next, next + 1) == HEAP_XID_BASE_NEEDS_FREEZE);
++	assert(memcmp(copy.data, page, BLCKSZ) == 0);
++
++	/*
++	 * Move backwards, retaining a copy of the old context for a detached
++	 * tuple.
++	 */
++	detached = a->t_choice.t_heap;
++	assert(HeapPagePlanXidBase(page, ABOVE32 - 1, &next) == HEAP_XID_BASE_OK);
++	assert(next == ABOVE32 - 4);
++	assert(HeapPageRebaseXids(page, bases.xid_base, next) == HEAP_XID_BASE_OK);
++	assert(HeapXidDecode(bases.xid_base, detached.t_xmin, &xid) && xid == ABOVE32 + 10);
++	assert(HeapXidDecode(next, a->t_choice.t_heap.t_xmin, &xid) && xid == ABOVE32 + 10);
++}
++
++static void
++test_boundaries(void)
++{
++	PGAlignedBlock block;
++	PGAlignedBlock copy;
++	Page		page = init_page(&block, 0);
++	uint64		next;
++
++	assert(HeapPagePlanXidBase(page, PG_UINT64_MAX, &next) == HEAP_XID_BASE_OK);
++	assert(next == PG_UINT64_MAX - 3);
++	assert(HeapPageRebaseXids(page, 0, next) == HEAP_XID_BASE_OK);
++	assert(HeapPageRebaseXids(page, next, 0) == HEAP_XID_BASE_OK);
++	add_tuple(page, 4, 0, HEAP_XMAX_INVALID);
++	assert(HeapPagePlanXidBase(page, ABOVE32, &next) == HEAP_XID_BASE_OK);
++	assert(next == 1);
++	assert(HeapPagePlanXidBase(page, ABOVE32 + 1, &next) == HEAP_XID_BASE_NEEDS_FREEZE);
++	assert(!HeapPageInitXidBase(page, 0));
++	add_tuple(page, 3, 0, 0);
++	memcpy(copy.data, page, BLCKSZ);
++	assert(HeapPageRebaseXids(page, 0, 1) == HEAP_XID_BASE_NEEDS_FREEZE);
++	assert(HeapPageRebaseXids(page, 0, PG_UINT64_MAX) == HEAP_XID_BASE_MISMATCH);
++	assert(memcmp(copy.data, page, BLCKSZ) == 0);
++}
++
++static void
++check_corrupt(Page page, uint64 base)
++{
++	PGAlignedBlock copy;
++
++	memcpy(copy.data, page, BLCKSZ);
++	assert(HeapPageRebaseXids(page, base, 1) == HEAP_XID_BASE_INVALID_PAGE);
++	assert(memcmp(copy.data, page, BLCKSZ) == 0);
++}
++
++static void
++test_corruption(void)
++{
++	PGAlignedBlock block;
++	Page		page = init_page(&block, 0);
++	PageHeader	header = (PageHeader) page;
++	ItemId		last;
++	HeapTupleHeader tup;
++	HeapXidBaseData bad = {0, 1};
++
++	add_tuple(page, 20, 0, 0);
++	tup = add_tuple(page, 30, 0, 0);
++	last = PageGetItemId(page, 2);
++	last->lp_off = header->pd_special;
++	check_corrupt(page, 0);
++	last->lp_off = ItemIdGetOffset(PageGetItemId(page, 1));
++	check_corrupt(page, 0);
++	last->lp_off = header->pd_upper;
++	tup->t_hoff = 0;
++	check_corrupt(page, 0);
++	tup->t_hoff = MinHeapTupleSize;
++	memcpy(PageGetSpecialPointer(page), &bad, sizeof(bad));
++	check_corrupt(page, 0);
++	header->pd_special = BLCKSZ;
++	check_corrupt(page, 0);
++
++	page = init_page(&block, PG_UINT64_MAX - 3);
++	add_tuple(page, 3, 0, 0);
++	add_tuple(page, 4, 0, 0);
++	check_corrupt(page, PG_UINT64_MAX - 3);
++}
++
++int
++main(void)
++{
++	test_encoding();
++	test_rebase();
++	test_boundaries();
++	test_corruption();
++	return 0;
++}

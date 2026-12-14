@@ -1,0 +1,505 @@
+diff --git a/src/backend/access/heap/Makefile b/src/backend/access/heap/Makefile
+index af0bd18..52f0fd1 100644
+--- a/src/backend/access/heap/Makefile
++++ b/src/backend/access/heap/Makefile
+@@ -17,6 +17,7 @@ OBJS = \
+ 	heapam_handler.o \
+ 	heapam_visibility.o \
+ 	heaptoast.o \
++	heapxidbase.o \
+ 	hio.o \
+ 	pruneheap.o \
+ 	rewriteheap.o \
+diff --git a/src/backend/access/heap/heapxidbase.c b/src/backend/access/heap/heapxidbase.c
+new file mode 100644
+index 0000000..b62f5e8
+--- /dev/null
++++ b/src/backend/access/heap/heapxidbase.c
+@@ -0,0 +1,132 @@
++/*-------------------------------------------------------------------------
++ *
++ * heapxidbase.c
++ *    WAL for rebasing the short XIDs on one heap page.
++ *
++ * src/backend/access/heap/heapxidbase.c
++ *
++ *-------------------------------------------------------------------------
++ */
++#include "postgres.h"
++
++#include "access/heapam_xlog.h"
++#include "access/heapxidbase.h"
++#include "access/xlog.h"
++#include "access/xloginsert.h"
++#include "access/xlogutils.h"
++#include "catalog/pg_am_d.h"
++#include "miscadmin.h"
++#include "storage/bufmgr.h"
++#include "utils/rel.h"
++
++/*
++ * The caller pins a heap buffer and takes a cleanup lock. An exclusive
++ * content lock alone cannot protect readers using pinned tuple pointers
++ * after releasing their content lock. No regular heap paths call this yet.
++ *
++ * A retry with the same target never dirties the page or emits another WAL
++ * record. Range failures leave the page untouched so callers can retry after
++ * pruning or freezing. Neither of those operations belongs in this record.
++ */
++HeapXidBaseResult
++HeapBufferRebaseXids(Relation relation, Buffer buffer,
++					 uint64 old_base, uint64 new_base)
++{
++	RelFileLocator locator;
++	ForkNumber	forknum;
++	BlockNumber blkno;
++	HeapXidBaseData bases;
++	HeapXidBaseResult result;
++	Page		page;
++
++	if (!BufferIsValid(buffer) || !RelationIsValid(relation) ||
++		relation->rd_rel->relam != HEAP_TABLE_AM_OID)
++		return HEAP_XID_BASE_INVALID_PAGE;
++	if ((!BufferIsLocal(buffer) && !BufferIsExclusiveLocked(buffer)) ||
++		!IsBufferCleanupOK(buffer))
++		return HEAP_XID_BASE_BUSY;
++
++	BufferGetTag(buffer, &locator, &forknum, &blkno);
++	if (forknum != MAIN_FORKNUM || BufferIsLocal(buffer) != RelationUsesLocalBuffers(relation) ||
++		!RelFileLocatorEquals(relation->rd_locator, locator))
++		return HEAP_XID_BASE_INVALID_PAGE;
++	page = BufferGetPage(buffer);
++	if (!HeapPageGetXidBase(page, &bases))
++		return HEAP_XID_BASE_INVALID_PAGE;
++
++	START_CRIT_SECTION();
++	result = HeapPageRebaseXids(page, old_base, new_base);
++	if (result == HEAP_XID_BASE_OK && bases.xid_base != new_base)
++	{
++		MarkBufferDirty(buffer);
++		if (RelationNeedsWAL(relation))
++		{
++			xl_heap_xid_base xlrec = {old_base, new_base};
++			XLogRecPtr	lsn;
++
++			XLogBeginInsert();
++			XLogRegisterData((char *) &xlrec, sizeof(xlrec));
++			XLogRegisterBuffer(0, buffer, REGBUF_STANDARD);
++			lsn = XLogInsert(RM_HEAP_XID_BASE_ID, XLOG_HEAP_XID_BASE_REBASE);
++			PageSetLSN(page, lsn);
++		}
++	}
++	END_CRIT_SECTION();
++	return result;
++}
++
++/*
++ * The record carries no logical tuple changes. No snapshot conflict horizon
++ * is needed, but pinned standby tuples must be protected by a cleanup lock.
++ */
++void
++heap_xid_base_redo(XLogReaderState *record)
++{
++	xl_heap_xid_base xlrec;
++	ForkNumber	forknum;
++	Buffer		buffer;
++	XLogRedoAction action;
++
++	if ((XLogRecGetInfo(record) & ~XLR_INFO_MASK) != XLOG_HEAP_XID_BASE_REBASE ||
++		XLogRecGetDataLen(record) != sizeof(xlrec) ||
++		XLogRecMaxBlockId(record) != 0 || !XLogRecHasBlockRef(record, 0) ||
++		XLogRecHasBlockData(record, 0))
++		elog(PANIC, "invalid heap XID rebase record");
++
++	memcpy(&xlrec, XLogRecGetData(record), sizeof(xlrec));
++	XLogRecGetBlockTag(record, 0, NULL, &forknum, NULL);
++	if (forknum != MAIN_FORKNUM || xlrec.old_base == xlrec.new_base ||
++		xlrec.old_base > PG_UINT64_MAX - FirstNormalTransactionId ||
++		xlrec.new_base > PG_UINT64_MAX - FirstNormalTransactionId)
++		elog(PANIC, "invalid heap XID rebase parameters");
++
++	action = XLogReadBufferForRedoExtended(record, 0, RBM_NORMAL, true, &buffer);
++	if (action == BLK_NEEDS_REDO || action == BLK_RESTORED)
++	{
++		Page		page = BufferGetPage(buffer);
++		HeapXidBaseData bases;
++		uint64		expected = action == BLK_RESTORED ? xlrec.new_base : xlrec.old_base;
++
++		/* A restored full-page image already contains the new bases. */
++		if (!HeapPageGetXidBase(page, &bases) || bases.xid_base != expected)
++			elog(PANIC, "heap XID rebase expected page base " UINT64_FORMAT,
++				 expected);
++		if (action == BLK_RESTORED)
++		{
++			HeapXidRange range;
++
++			if (!HeapPageXidRange(page, &range))
++				elog(PANIC, "invalid heap XID rebase full-page image");
++		}
++		else
++		{
++			if (HeapPageRebaseXids(page, xlrec.old_base, xlrec.new_base) != HEAP_XID_BASE_OK)
++				elog(PANIC, "could not redo heap XID rebase");
++			PageSetLSN(page, record->EndRecPtr);
++			MarkBufferDirty(buffer);
++		}
++	}
++	/* BLK_DONE can also denote a page filtered out by Neon WAL redo. */
++	if (BufferIsValid(buffer))
++		UnlockReleaseBuffer(buffer);
++}
+diff --git a/src/backend/access/heap/meson.build b/src/backend/access/heap/meson.build
+index e00d5b4..8942dce 100644
+--- a/src/backend/access/heap/meson.build
++++ b/src/backend/access/heap/meson.build
+@@ -5,6 +5,7 @@ backend_sources += files(
+   'heapam_handler.c',
+   'heapam_visibility.c',
+   'heaptoast.c',
++  'heapxidbase.c',
+   'hio.c',
+   'pruneheap.c',
+   'rewriteheap.c',
+diff --git a/src/backend/access/rmgrdesc/Makefile b/src/backend/access/rmgrdesc/Makefile
+index cd95eec..b498cf8 100644
+--- a/src/backend/access/rmgrdesc/Makefile
++++ b/src/backend/access/rmgrdesc/Makefile
+@@ -18,6 +18,7 @@ OBJS = \
+ 	gistdesc.o \
+ 	hashdesc.o \
+ 	heapdesc.o \
++	heapxidbasedesc.o \
+ 	logicalmsgdesc.o \
+ 	mxactdesc.o \
+ 	nbtdesc.o \
+diff --git a/src/backend/access/rmgrdesc/heapxidbasedesc.c b/src/backend/access/rmgrdesc/heapxidbasedesc.c
+new file mode 100644
+index 0000000..f2586ca
+--- /dev/null
++++ b/src/backend/access/rmgrdesc/heapxidbasedesc.c
+@@ -0,0 +1,36 @@
++/*-------------------------------------------------------------------------
++ *
++ * heapxidbasedesc.c
++ *    WAL descriptions shared by PostgreSQL and pg_waldump.
++ *
++ * src/backend/access/rmgrdesc/heapxidbasedesc.c
++ *
++ *-------------------------------------------------------------------------
++ */
++#include "postgres.h"
++
++#include "access/heapam_xlog.h"
++
++void
++heap_xid_base_desc(StringInfo buf, XLogReaderState *record)
++{
++	xl_heap_xid_base xlrec;
++
++	if ((XLogRecGetInfo(record) & ~XLR_INFO_MASK) != XLOG_HEAP_XID_BASE_REBASE ||
++		XLogRecGetDataLen(record) != sizeof(xlrec))
++	{
++		appendStringInfoString(buf, "invalid heap XID rebase record");
++		return;
++	}
++	memcpy(&xlrec, XLogRecGetData(record), sizeof(xlrec));
++	appendStringInfo(buf, "old_base " UINT64_FORMAT ", new_base " UINT64_FORMAT,
++					 xlrec.old_base, xlrec.new_base);
++}
++
++const char *
++heap_xid_base_identify(uint8 info)
++{
++	if ((info & ~XLR_INFO_MASK) == XLOG_HEAP_XID_BASE_REBASE)
++		return "REBASE";
++	return NULL;
++}
+diff --git a/src/backend/access/rmgrdesc/meson.build b/src/backend/access/rmgrdesc/meson.build
+index e8b7a65..a8897e4 100644
+--- a/src/backend/access/rmgrdesc/meson.build
++++ b/src/backend/access/rmgrdesc/meson.build
+@@ -11,6 +11,7 @@ rmgr_desc_sources = files(
+   'gistdesc.c',
+   'hashdesc.c',
+   'heapdesc.c',
++  'heapxidbasedesc.c',
+   'logicalmsgdesc.c',
+   'mxactdesc.c',
+   'nbtdesc.c',
+diff --git a/src/include/access/heapam_xlog.h b/src/include/access/heapam_xlog.h
+index 8e9958b..e20bb7b 100644
+--- a/src/include/access/heapam_xlog.h
++++ b/src/include/access/heapam_xlog.h
+@@ -478,6 +478,21 @@ typedef struct xl_heap_rewrite_mapping
+ extern void HeapTupleHeaderAdvanceConflictHorizon(HeapTupleHeader tuple,
+ 												  TransactionId *snapshotConflictHorizon);
+ 
++/* Physical heap XID rebase. Block 0 references one heap main-fork page. */
++#define XLOG_HEAP_XID_BASE_REBASE 0x00
++
++typedef struct xl_heap_xid_base
++{
++	uint64		old_base;
++	uint64		new_base;
++} xl_heap_xid_base;
++
++StaticAssertDecl(sizeof(xl_heap_xid_base) == 16, "unexpected heap rebase WAL size");
++
++extern void heap_xid_base_redo(XLogReaderState *record);
++extern void heap_xid_base_desc(StringInfo buf, XLogReaderState *record);
++extern const char *heap_xid_base_identify(uint8 info);
++
+ extern void heap_redo(XLogReaderState *record);
+ extern void heap_desc(StringInfo buf, XLogReaderState *record);
+ extern const char *heap_identify(uint8 info);
+diff --git a/src/include/access/heapxidbase.h b/src/include/access/heapxidbase.h
+index bd93515..9dd7acf 100644
+--- a/src/include/access/heapxidbase.h
++++ b/src/include/access/heapxidbase.h
+@@ -11,6 +11,8 @@
+ #define HEAPXIDBASE_H
+ 
+ #include "access/htup_details.h"
++#include "storage/buf.h"
++#include "utils/relcache.h"
+ 
+ typedef uint32 ShortTransactionId;
+ 
+@@ -38,7 +40,8 @@ typedef enum HeapXidBaseResult
+ 	HEAP_XID_BASE_OK,
+ 	HEAP_XID_BASE_NEEDS_FREEZE,
+ 	HEAP_XID_BASE_INVALID_PAGE,
+-	HEAP_XID_BASE_MISMATCH
++	HEAP_XID_BASE_MISMATCH,
++	HEAP_XID_BASE_BUSY
+ } HeapXidBaseResult;
+ 
+ /*
+@@ -264,7 +267,7 @@ HeapXidRebasePrevalidated(ShortTransactionId raw, uint64 old_base, uint64 new_ba
+ }
+ 
+ /*
+- * The caller holds the exclusive buffer lock continuously through preflight,
++ * The caller holds the buffer cleanup lock continuously through preflight,
+  * update and WAL. Redo must gate on the page LSN before invoking this helper
+  * with the absolute old and new bases from WAL. Applying it twice is harmless.
+  * No allocation, I/O, or fallible operation follows the first modification.
+@@ -316,4 +319,8 @@ HeapPageRebaseXids(Page page, uint64 old_base, uint64 new_base)
+ 	return HEAP_XID_BASE_OK;
+ }
+ 
++/* Pin and hold the cleanup lock for the duration of this call. */
++extern HeapXidBaseResult HeapBufferRebaseXids(Relation relation, Buffer buffer,
++											  uint64 old_base, uint64 new_base);
++
+ #endif							/* HEAPXIDBASE_H */
+diff --git a/src/include/access/rmgrlist.h b/src/include/access/rmgrlist.h
+index 78e6b90..e347ee1 100644
+--- a/src/include/access/rmgrlist.h
++++ b/src/include/access/rmgrlist.h
+@@ -47,3 +47,4 @@ PG_RMGR(RM_COMMIT_TS_ID, "CommitTs", commit_ts_redo, commit_ts_desc, commit_ts_i
+ PG_RMGR(RM_REPLORIGIN_ID, "ReplicationOrigin", replorigin_redo, replorigin_desc, replorigin_identify, NULL, NULL, NULL, NULL)
+ PG_RMGR(RM_GENERIC_ID, "Generic", generic_redo, generic_desc, generic_identify, NULL, NULL, generic_mask, NULL)
+ PG_RMGR(RM_LOGICALMSG_ID, "LogicalMessage", logicalmsg_redo, logicalmsg_desc, logicalmsg_identify, NULL, NULL, NULL, logicalmsg_decode)
++PG_RMGR(RM_HEAP_XID_BASE_ID, "HeapXidBase", heap_xid_base_redo, heap_xid_base_desc, heap_xid_base_identify, NULL, NULL, heap_mask, NULL)
+diff --git a/src/test/heapxidbase_wal.c b/src/test/heapxidbase_wal.c
+new file mode 100644
+index 0000000..866716d
+--- /dev/null
++++ b/src/test/heapxidbase_wal.c
+@@ -0,0 +1,124 @@
++/* Test-only module for heapxidbase_wal.sh. Never installed by the server. */
++#include "postgres.h"
++
++#include "access/heapxidbase.h"
++#include "access/table.h"
++#include "access/xloginsert.h"
++#include "fmgr.h"
++#include "miscadmin.h"
++#include "storage/bufmgr.h"
++#include "utils/builtins.h"
++#include "utils/rel.h"
++
++PG_MODULE_MAGIC;
++
++#define INITIAL_BASE UINT64CONST(4294967296)
++
++static void
++init_test_page(Relation rel)
++{
++	PGAlignedBlock image;
++	Page		page = (Page) image.data;
++	Buffer		buffer;
++
++	if (RelationGetNumberOfBlocks(rel) != 0 || !RelationNeedsWAL(rel))
++		elog(ERROR, "expected an empty WAL-logged test relation");
++	PageInit(page, BLCKSZ, HeapXidSpecialSize);
++	if (!HeapPageInitXidBase(page, INITIAL_BASE))
++		elog(ERROR, "could not initialize heap XID base");
++	for (int i = 1; i <= 2; i++)
++	{
++		HeapTupleHeaderData tuple = {0};
++
++		tuple.t_hoff = MinHeapTupleSize;
++		ItemPointerSet(&tuple.t_ctid, 0, i);
++		tuple.t_choice.t_heap.t_xmin = 10;
++		tuple.t_choice.t_heap.t_xmax = i == 1 ? 30 : PG_UINT32_MAX;
++		if (i == 2)
++			tuple.t_infomask = HEAP_XMIN_FROZEN | HEAP_XMAX_IS_MULTI |
++				HEAP_XMAX_EXCL_LOCK | HEAP_XMAX_LOCK_ONLY;
++		if (PageAddItem(page, (Item) &tuple, MinHeapTupleSize,
++						InvalidOffsetNumber, false, true) != i)
++			elog(ERROR, "could not create test tuple");
++	}
++	buffer = ReadBuffer(rel, P_NEW);
++	LockBufferForCleanup(buffer);
++	START_CRIT_SECTION();
++	memcpy(BufferGetPage(buffer), page, BLCKSZ);
++	MarkBufferDirty(buffer);
++	log_newpage_buffer(buffer, true);
++	END_CRIT_SECTION();
++	UnlockReleaseBuffer(buffer);
++}
++
++/*
++ * Zero initializes a synthetic test page, a positive argument rebases it
++ * and -1 checks it. The table must never be read by the ordinary heap AM.
++ */
++PG_FUNCTION_INFO_V1(test_heap_xid_base);
++Datum
++test_heap_xid_base(PG_FUNCTION_ARGS)
++{
++	Relation	rel = table_open(PG_GETARG_OID(0), AccessExclusiveLock);
++	int64		target = PG_GETARG_INT64(1);
++	Buffer		buffer;
++	Page		page;
++	HeapXidBaseData bases;
++	HeapXidRange range;
++	char	   *state;
++
++	if (target == 0)
++		init_test_page(rel);
++	buffer = ReadBuffer(rel, 0);
++	if (HeapBufferRebaseXids(rel, buffer, INITIAL_BASE, INITIAL_BASE + 1) != HEAP_XID_BASE_BUSY)
++		elog(ERROR, "unlocked buffer accepted for rebase");
++	LockBufferForCleanup(buffer);
++	page = BufferGetPage(buffer);
++	if (target == -2)
++	{
++		if (HeapBufferRebaseXids(rel, buffer, 0, 1) != HEAP_XID_BASE_INVALID_PAGE)
++			elog(ERROR, "ordinary heap page accepted for rebase");
++		UnlockReleaseBuffer(buffer);
++		table_close(rel, NoLock);
++		PG_RETURN_TEXT_P(cstring_to_text("ordinary"));
++	}
++	if (!HeapPageGetXidBase(page, &bases))
++		elog(ERROR, "invalid test page");
++	if (target > 0)
++	{
++		uint64		old = bases.xid_base;
++		XLogRecPtr	lsn = PageGetLSN(page);
++
++		IncrBufferRefCount(buffer);
++		if (HeapBufferRebaseXids(rel, buffer, old, target) != HEAP_XID_BASE_BUSY)
++			elog(ERROR, "multiple buffer pins accepted for rebase");
++		ReleaseBuffer(buffer);
++		if (HeapBufferRebaseXids(rel, buffer, 0, target) != HEAP_XID_BASE_MISMATCH ||
++			HeapBufferRebaseXids(rel, buffer, old, INITIAL_BASE + 8) != HEAP_XID_BASE_NEEDS_FREEZE ||
++			PageGetLSN(page) != lsn)
++			elog(ERROR, "unexpected rebase preflight result");
++		if (HeapBufferRebaseXids(rel, buffer, old, target) != HEAP_XID_BASE_OK ||
++			PageGetLSN(page) <= lsn)
++			elog(ERROR, "expected a logged rebase");
++		lsn = PageGetLSN(page);
++		if (HeapBufferRebaseXids(rel, buffer, old, target) != HEAP_XID_BASE_OK ||
++			PageGetLSN(page) != lsn)
++			elog(ERROR, "duplicate rebase changed page LSN");
++	}
++	if (!HeapPageGetXidBase(page, &bases) || !HeapPageXidRange(page, &range) ||
++		range.min != INITIAL_BASE + 10 || range.max != INITIAL_BASE + 30 ||
++		PageGetMaxOffsetNumber(page) != 2)
++		elog(ERROR, "logical XID range changed after rebase");
++	if (target != 0)
++	{
++		HeapTupleHeader tup = (HeapTupleHeader) PageGetItem(page, PageGetItemId(page, 2));
++
++		if (!HeapTupleHeaderXminFrozen(tup) || tup->t_choice.t_heap.t_xmin != FrozenTransactionId ||
++			!(tup->t_infomask & HEAP_XMAX_IS_MULTI) || tup->t_choice.t_heap.t_xmax != PG_UINT32_MAX)
++			elog(ERROR, "rebase damaged frozen xmin or MultiXactId");
++	}
++	state = psprintf(UINT64_FORMAT " %X/%X", bases.xid_base, LSN_FORMAT_ARGS(PageGetLSN(page)));
++	UnlockReleaseBuffer(buffer);
++	table_close(rel, NoLock);
++	PG_RETURN_TEXT_P(cstring_to_text(state));
++}
+diff --git a/src/test/heapxidbase_wal.sh b/src/test/heapxidbase_wal.sh
+new file mode 100755
+index 0000000..0573c9a
+--- /dev/null
++++ b/src/test/heapxidbase_wal.sh
+@@ -0,0 +1,65 @@
++#!/usr/bin/env bash
++# Run as a non-root user with PG_CONFIG pointing at the patched PG17 build.
++set -euo pipefail
++
++pg_config=${PG_CONFIG:-pg_config}
++bindir=$("$pg_config" --bindir)
++testdir=$(cd "$(dirname "$0")" && pwd)
++tmp=$(mktemp -d)
++export PGHOST="$tmp" PGDATABASE=postgres LC_ALL=C
++db="$tmp/data"
++
++cleanup() {
++    if [[ -f "$db/postmaster.pid" ]]; then
++        "$bindir/pg_ctl" -D "$db" -m immediate -w stop >/dev/null || return
++    fi
++    rm -rf "$tmp"
++}
++trap cleanup EXIT
++trap 'if [[ -f "$tmp/server.log" ]]; then tail -50 "$tmp/server.log" >&2; fi' ERR
++
++sql() {
++    "$bindir/psql" -X -qAt -v ON_ERROR_STOP=1 -c "$1"
++}
++start_server() {
++    "$bindir/pg_ctl" -D "$db" -l "$tmp/server.log" -w start >/dev/null
++}
++
++"${CC:-cc}" -Wall -Werror -fPIC -shared -I"$("$pg_config" --includedir-server)" \
++    "$testdir/heapxidbase_wal.c" -o "$tmp/test_heap_xid_base.so"
++"$bindir/initdb" -D "$db" -A trust --no-locale -E UTF8 -k >/dev/null
++cat >> "$db/postgresql.conf" <<CONFIG
++listen_addresses = ''
++unix_socket_directories = '$tmp'
++autovacuum = off
++bgwriter_lru_maxpages = 0
++full_page_writes = on
++CONFIG
++start_server
++sql "CREATE FUNCTION test_base(regclass, bigint) RETURNS text
++     AS '$tmp/test_heap_xid_base.so', 'test_heap_xid_base' LANGUAGE C STRICT;
++     CREATE TABLE ordinary AS SELECT 42 AS id;
++     CREATE TABLE special ();
++     SELECT test_base('ordinary', -2);
++     SELECT test_base('special', 0);"
++sql "CHECKPOINT"
++first=$(sql "SELECT pg_current_wal_insert_lsn()")
++sql "SELECT test_base('special', 4294967297)"
++sql "SET wal_consistency_checking = 'HeapXidBase'; SELECT test_base('special', 4294967298)"
++before=$(sql "SELECT test_base('special', 4294967299)")
++last=$(sql "SELECT pg_current_wal_insert_lsn()")
++sql "SELECT pg_switch_wal()" >/dev/null
++"$bindir/pg_waldump" -p "$db/pg_wal" -r HeapXidBase -s "$first" -e "$last" > "$tmp/dump"
++cat "$tmp/dump"
++[[ $(wc -l < "$tmp/dump") -eq 3 ]]
++grep -Eq 'REBASE old_base 4294967296, new_base 4294967297.* FPW$' "$tmp/dump"
++grep -Eq 'REBASE old_base 4294967297, new_base 4294967298.* FPW for WAL verification' "$tmp/dump"
++grep -Eq 'REBASE old_base 4294967298, new_base 4294967299' "$tmp/dump"
++[[ "$(tail -1 "$tmp/dump")" != *FPW* ]]
++
++"$bindir/pg_ctl" -D "$db" -m immediate -w stop >/dev/null
++start_server
++after=$(sql "SELECT test_base('special', -1)")
++[[ "$after" == "$before" && "$after" == "4294967299 "* ]]
++[[ "$(sql 'SELECT id FROM ordinary')" == 42 ]]
++echo "Recovered heap XID base and page LSN: $after"

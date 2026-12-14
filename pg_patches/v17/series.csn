@@ -1,2 +1,4 @@
 # Experimental, fresh clusters only. Applied independently of series.
 0001-commit-csnlog.patch
+0002-heap-xid-base.patch
+0003-heap-xid-base-wal.patch
