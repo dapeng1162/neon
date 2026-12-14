@@ -12,6 +12,147 @@ from pathlib import Path
 import psycopg2
 
 
+def check_index_visibility(connect, scalar, wait_for_replication, stop, tp, ap, reindex):
+    """A later safe reader can still need a row excluded by index validation."""
+    table = "ap_reindex" if reindex else "ap_cic"
+    index = f"{table}_idx"
+    tp.execute(f"CREATE TABLE {table} (id int)")
+    tp.execute(f"INSERT INTO {table} VALUES (1), (2)")
+    if reindex:
+        tp.execute(f"CREATE INDEX {index} ON {table} (id)")
+        command = f"REINDEX INDEX CONCURRENTLY {index}"
+    else:
+        command = f"CREATE INDEX CONCURRENTLY {index} ON {table} (id)"
+
+    older, first, later = (connect("template1") for _ in range(3))
+    first.execute(f"CREATE TABLE {table}_sync (id int)")
+    ddl = connect()
+    ddl.execute("SET statement_timeout = '30s'")
+    ddl_pid = ddl.connection.get_backend_pid()
+    ap_pid = ap.connection.get_backend_pid()
+
+    def scan(indexed):
+        ap.execute("SET LOCAL enable_bitmapscan=off")
+        ap.execute("SET LOCAL enable_indexonlyscan=off")
+        ap.execute("SET LOCAL enable_indexscan=" + ("on" if indexed else "off"))
+        ap.execute("SET LOCAL enable_seqscan=" + ("off" if indexed else "on"))
+        sql = f"SELECT id FROM {table} WHERE id >= 1 ORDER BY id"
+        ap.execute(f"EXPLAIN (COSTS OFF) {sql}")
+        plan = " ".join(row[0] for row in ap.fetchall())
+        expected = f"Index Scan using {index}" if indexed else "Seq Scan"
+        assert expected in plan, plan
+        ap.execute(sql)
+        return [row[0] for row in ap.fetchall()]
+
+    def begin_ap():
+        ap.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        ap.execute("SET LOCAL csn_read_safe=on")
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        blocked = []
+
+        def block_commit(cur):
+            cur.execute("BEGIN")
+            cur.execute("SET LOCAL synchronous_commit=on")
+            cur.execute(f"INSERT INTO {table}_sync VALUES (1)")
+            pid = cur.connection.get_backend_pid()
+            pending = pool.submit(cur.execute, "COMMIT")
+            blocked.append((pid, pending))
+            wait_for_replication(pid)
+
+        def release():
+            pid, pending = blocked[0]
+            tp.execute(f"SELECT pg_cancel_backend({pid})")
+            pending.result(timeout=10)
+            blocked.pop(0)
+
+        def build():
+            job = pool.submit(ddl.execute, command)
+            for _ in range(500):
+                if job.done():
+                    job.result()
+                    return job
+                if scalar(
+                    tp,
+                    "SELECT wait_event = 'CsnIndexVisibility' AND backend_xmin IS NULL "
+                    f"FROM pg_stat_activity WHERE pid={ddl_pid}",
+                ):
+                    return job
+                time.sleep(0.01)
+            raise AssertionError(f"{command} did not wait for its validation CSN")
+
+        try:
+            # Force a reference xmin older than the xmin of a later AP snapshot.
+            older.execute("BEGIN")
+            pin = int(scalar(older, "SELECT pg_current_xact_id()"))
+            block_commit(first)
+            tp.execute(f"DELETE FROM {table} WHERE id=1")
+            job = build()
+            if not reindex and not job.done():
+                # Cancellation must unwind the wait and leave a droppable invalid index.
+                tp.execute(f"SELECT pg_cancel_backend({ddl_pid})")
+                try:
+                    job.result(timeout=5)
+                except psycopg2.errors.QueryCanceled:
+                    pass
+                else:
+                    raise AssertionError("CSN index wait ignored cancellation")
+                tp.execute(f"DROP INDEX {index}")
+                job = build()
+
+            older.execute("ROLLBACK")
+            begin_ap()
+            rows = scan(False)
+            assert rows == [1, 2], rows
+            if job.done():
+                job.result()
+                return f"{command} became valid too early: seq={rows} index={scan(True)}"
+            ap_xmin = scalar(
+                tp, f"SELECT backend_xmin::text FROM pg_stat_activity WHERE pid={ap_pid}"
+            )
+            assert int(ap_xmin) > pin
+
+            # A new hole and TP writes after validation cannot move the fixed fence.
+            block_commit(later)
+            tp.execute(f"INSERT INTO {table} VALUES (3)")
+            assert scalar(tp, f"SELECT array_agg(id ORDER BY id) FROM {table}") == [2, 3]
+            assert not job.done()
+            release()
+            for _ in range(500):
+                if scalar(
+                    tp,
+                    "SELECT EXISTS (SELECT FROM pg_stat_progress_create_index "
+                    f"WHERE pid={ddl_pid} AND current_locker_pid={ap_pid} "
+                    "AND phase='waiting for old snapshots')",
+                ):
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError(f"{command} missed the late AP snapshot")
+            assert not job.done()
+            assert scan(False) == [1, 2]
+            ap.execute("COMMIT")
+            job.result(timeout=5)
+            assert not blocked[0][1].done()
+            release()
+            begin_ap()
+            assert scan(True) == scan(False) == [2, 3]
+            ap.execute("COMMIT")
+        finally:
+            try:
+                if (
+                    ap.connection.get_transaction_status()
+                    != psycopg2.extensions.TRANSACTION_STATUS_IDLE
+                ):
+                    ap.execute("ROLLBACK")
+                while blocked:
+                    release()
+            finally:
+                # SyncRep ignores statement_timeout. Never hang in pool shutdown on error.
+                if blocked:
+                    stop("immediate")
+
+
 def check(bindir: Path, root: Path) -> None:
     data = root / "data"
     log = root / "postgres.log"
@@ -39,8 +180,9 @@ autovacuum = off
     start()
     try:
         with ExitStack() as stack:
-            def connect():
-                db = psycopg2.connect(host=str(root), dbname="postgres", connect_timeout=5)
+
+            def connect(dbname="postgres"):
+                db = psycopg2.connect(host=str(root), dbname=dbname, connect_timeout=5)
                 stack.callback(db.close)
                 db.autocommit = True
                 cursor = db.cursor()
@@ -53,12 +195,19 @@ autovacuum = off
 
             def wait_for_replication(pid: int) -> None:
                 for _ in range(500):
-                    if scalar(tp, f"SELECT wait_event = 'SyncRep' FROM pg_stat_activity WHERE pid={pid}"):
+                    if scalar(
+                        tp, f"SELECT wait_event = 'SyncRep' FROM pg_stat_activity WHERE pid={pid}"
+                    ):
                         return
                     time.sleep(0.01)
                 raise AssertionError("commit did not reach SyncRep")
 
             tp, slow, ap, observer = (connect() for _ in range(4))
+            results = [
+                check_index_visibility(connect, scalar, wait_for_replication, stop, tp, ap, reindex)
+                for reindex in (False, True)
+            ]
+            assert not any(results), results
             ap.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE")
             ap.execute("SET LOCAL csn_read_safe=on")
             ap.execute("SAVEPOINT before_snapshot")

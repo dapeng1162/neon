@@ -1,0 +1,169 @@
+diff --git a/src/backend/commands/indexcmds.c b/src/backend/commands/indexcmds.c
+index f7fe1fa..7b313f7 100644
+--- a/src/backend/commands/indexcmds.c
++++ b/src/backend/commands/indexcmds.c
+@@ -16,6 +16,7 @@
+ #include "postgres.h"
+ 
+ #include "access/amapi.h"
++#include "access/csnlog.h"
+ #include "access/heapam.h"
+ #include "access/htup_details.h"
+ #include "access/reloptions.h"
+@@ -55,6 +56,7 @@
+ #include "partitioning/partdesc.h"
+ #include "pgstat.h"
+ #include "rewrite/rewriteManip.h"
++#include "storage/latch.h"
+ #include "storage/lmgr.h"
+ #include "storage/proc.h"
+ #include "storage/procarray.h"
+@@ -72,6 +74,7 @@
+ #include "utils/regproc.h"
+ #include "utils/snapmgr.h"
+ #include "utils/syscache.h"
++#include "utils/wait_event.h"
+ 
+ 
+ /* non-export function prototypes */
+@@ -393,6 +396,66 @@ CompareOpclassOptions(const Datum *opts1, const Datum *opts2, int natts)
+ 	return true;
+ }
+ 
++/*
++ * Keep both limits across the transaction boundary after validate_index().
++ * The validation snapshot can see a delete committed beyond a CSN hole.
++ * A subsequent safe reader can miss that delete even if the backend that
++ * held down our xmin has exited.  Its xmin must still be no greater than
++ * the deleting XID, which is strictly below the validation snapshot's xmax.
++ * With no hole, the ordinary PostgreSQL xmin limit remains sufficient.
++ */
++typedef struct IndexSnapshotLimits
++{
++	TransactionId xminLimit;
++	XLogRecPtr	csnRead;
++} IndexSnapshotLimits;
++
++static IndexSnapshotLimits
++GetIndexSnapshotLimits(Snapshot snapshot)
++{
++	IndexSnapshotLimits limits;
++
++	limits.xminLimit = snapshot->xmin;
++	limits.csnRead = snapshot->csnRead;
++	if (snapshot->csnSafe < snapshot->csnRead &&
++		TransactionIdPrecedes(snapshot->xmin, snapshot->xmax))
++	{
++		limits.xminLimit = snapshot->xmax;
++		TransactionIdRetreat(limits.xminLimit);
++	}
++	return limits;
++}
++
++/*
++ * A commit in another database can hold back safe readers in this database
++ * without appearing in WaitForOlderSnapshots().  First close that window
++ * for new readers, then enumerate existing snapshot holders.  Do not chase
++ * newer commits, and never retain a snapshot or ProcArrayLock while waiting.
++ */
++static void
++WaitForIndexSnapshots(IndexSnapshotLimits limits)
++{
++	Assert(!TransactionIdIsValid(MyProc->xmin));
++
++	for (;;)
++	{
++		XLogRecPtr	safe;
++
++		CHECK_FOR_INTERRUPTS();
++		LWLockAcquire(ProcArrayLock, LW_SHARED);
++		safe = CsnSafe(NULL, NULL);
++		LWLockRelease(ProcArrayLock);
++		if (safe >= limits.csnRead)
++			break;
++
++		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
++						 10L, WAIT_EVENT_CSN_INDEX_VISIBILITY);
++		ResetLatch(MyLatch);
++	}
++
++	WaitForOlderSnapshots(limits.xminLimit, true);
++}
++
+ /*
+  * WaitForOlderSnapshots
+  *
+@@ -578,7 +641,7 @@ DefineIndex(Oid tableId,
+ 	bits16		constr_flags;
+ 	int			numberOfAttributes;
+ 	int			numberOfKeyAttributes;
+-	TransactionId limitXmin;
++	IndexSnapshotLimits limits;
+ 	ObjectAddress address;
+ 	LockRelId	heaprelid;
+ 	LOCKTAG		heaplocktag;
+@@ -1715,10 +1778,9 @@ DefineIndex(Oid tableId,
+ 	 * Drop the reference snapshot.  We must do this before waiting out other
+ 	 * snapshot holders, else we will deadlock against other processes also
+ 	 * doing CREATE INDEX CONCURRENTLY, which would see our snapshot as one
+-	 * they must wait for.  But first, save the snapshot's xmin to use as
+-	 * limitXmin for GetCurrentVirtualXIDs().
++	 * they must wait for.  Save the visibility limits before releasing it.
+ 	 */
+-	limitXmin = snapshot->xmin;
++	limits = GetIndexSnapshotLimits(snapshot);
+ 
+ 	PopActiveSnapshot();
+ 	UnregisterSnapshot(snapshot);
+@@ -1749,7 +1811,7 @@ DefineIndex(Oid tableId,
+ 	 */
+ 	pgstat_progress_update_param(PROGRESS_CREATEIDX_PHASE,
+ 								 PROGRESS_CREATEIDX_PHASE_WAIT_3);
+-	WaitForOlderSnapshots(limitXmin, true);
++	WaitForIndexSnapshots(limits);
+ 
+ 	/*
+ 	 * Index can now be marked valid -- update its pg_index entry
+@@ -3985,7 +4047,7 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
+ 	foreach(lc, newIndexIds)
+ 	{
+ 		ReindexIndexInfo *newidx = lfirst(lc);
+-		TransactionId limitXmin;
++		IndexSnapshotLimits limits;
+ 		Snapshot	snapshot;
+ 
+ 		StartTransactionCommand();
+@@ -4022,10 +4084,9 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
+ 		validate_index(newidx->tableId, newidx->indexId, snapshot);
+ 
+ 		/*
+-		 * We can now do away with our active snapshot, we still need to save
+-		 * the xmin limit to wait for older snapshots.
++		 * Save the visibility limits before releasing the active snapshot.
+ 		 */
+-		limitXmin = snapshot->xmin;
++		limits = GetIndexSnapshotLimits(snapshot);
+ 
+ 		PopActiveSnapshot();
+ 		UnregisterSnapshot(snapshot);
+@@ -4049,7 +4110,7 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
+ 		 */
+ 		pgstat_progress_update_param(PROGRESS_CREATEIDX_PHASE,
+ 									 PROGRESS_CREATEIDX_PHASE_WAIT_3);
+-		WaitForOlderSnapshots(limitXmin, true);
++		WaitForIndexSnapshots(limits);
+ 
+ 		CommitTransactionCommand();
+ 	}
+diff --git a/src/backend/utils/activity/wait_event_names.txt b/src/backend/utils/activity/wait_event_names.txt
+index d22c55d..ab8c7de 100644
+--- a/src/backend/utils/activity/wait_event_names.txt
++++ b/src/backend/utils/activity/wait_event_names.txt
+@@ -160,6 +160,7 @@ WAL_SUMMARY_READY	"Waiting for a new WAL summary to be generated."
+ XACT_GROUP_UPDATE	"Waiting for the group leader to update transaction status at transaction end."
+ 
+ ABI_compatibility:
++CSN_INDEX_VISIBILITY	"Waiting for the safe commit sequence number to reach the reference snapshot of a concurrent index build."
+ 
+ #
+ # Wait Events - Timeout

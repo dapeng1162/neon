@@ -7,3 +7,4 @@
 0006-native-xid64-heap.patch
 0007-slru-install-and-resetwal.patch
 0008-remote-clog-truncation.patch
+0009-concurrent-index-snapshot.patch
