@@ -80,7 +80,7 @@ bgwriter_lru_maxpages = 0
     try:
         with ExitStack() as stack:
             tp = start()
-            for ext in ("pageinspect", "amcheck", "pg_visibility", "pgrowlocks"):
+            for ext in ("pageinspect", "amcheck", "pg_visibility", "pgrowlocks", "pg_walinspect"):
                 tp.execute(f"CREATE EXTENSION {ext}")
             tp.execute("CREATE TABLE prepared (i int)")
             tp.execute("CREATE TABLE reused (i int primary key)")
@@ -113,6 +113,8 @@ bgwriter_lru_maxpages = 0
             tp.execute("CHECKPOINT")
             assert (data / "pg_twophase" / f"{int(xid):016X}").is_file()
             stop()
+            for args in (("-n", "-x", str(2**54)), ("-e", "123456789")):
+                assert "nonempty pg_twophase" in reset(*args, reject=True)
             tp = start()
             assert scalar(tp, "SELECT transaction::text FROM pg_prepared_xacts") == xid
             assert scalar(tp, f"SELECT count(*) FROM pg_locks WHERE transactionid='{xid}'") == 1
@@ -194,7 +196,39 @@ bgwriter_lru_maxpages = 0
             assert int(frozen) > high
             dump = run("pg_dump", "--binary-upgrade", "--schema-only", "--table=spill")
             assert f"relfrozenxid = '{frozen}'" in dump
-            print(f"Native XID, recovered 2PC, COPY, rebase, MXID, VACUUM, CLUSTER and pg_dump passed at XID {updated}")
+            # Exercise the unsigned half of the ID space, including the actual
+            # COMMIT end LSN reported by the server's WAL reader.
+            stop()
+            sign_bit = 2**63 + 4097
+            reset("-x", str(sign_bit))
+            tp = start()
+            first = scalar(tp, "SELECT pg_current_wal_insert_lsn()")
+            tp.execute("BEGIN")
+            top = scalar(tp, "INSERT INTO prepared VALUES (2) RETURNING xmin::text")
+            assert int(top) == sign_bit
+            assert scalar(tp, "SELECT pg_current_xact_id()::xid::text") == top
+            tp.execute("SAVEPOINT write")
+            sub = scalar(tp, "INSERT INTO prepared VALUES (3) RETURNING xmin::text")
+            assert int(sub) > int(top)
+            tp.execute("COMMIT")
+            end = scalar(tp, f"SELECT pg_xact_csn('{top}')")
+            assert scalar(tp, f"SELECT pg_xact_csn('{sub}')") == end
+            tp.execute(f"""
+                SELECT end_lsn FROM pg_get_wal_records_info('{first}', pg_current_wal_flush_lsn())
+                WHERE xid = '{top}' AND record_type = 'COMMIT'
+            """)
+            assert tp.fetchall() == [(end,)]
+            assert scalar(tp, f"SELECT pg_xact_status('{sub}')") == "committed"
+            stop("immediate")
+            tp = start()
+            assert scalar(tp, f"SELECT pg_xact_csn('{top}')") == end
+            assert scalar(tp, f"SELECT pg_xact_csn('{sub}')") == end
+            tp.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            tp.execute("SET LOCAL csn_read_safe=on")
+            assert scalar(tp, "SELECT array_agg(i ORDER BY i) FROM prepared") == [1, 2, 3]
+            tp.execute("COMMIT")
+            print(f"Native XID, 2PC, COPY, rebase, MXID, VACUUM, CLUSTER and pg_dump passed at XID {updated}")
+            print(f"Full unsigned XID {top} and child {sub} recovered at COMMIT end {end}")
     except BaseException:
         print(log.read_text()[-3000:])
         raise

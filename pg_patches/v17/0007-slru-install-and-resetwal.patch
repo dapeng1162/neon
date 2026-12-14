@@ -1,0 +1,202 @@
+diff --git a/src/backend/access/transam/slru.c b/src/backend/access/transam/slru.c
+index 1aec3ec..bd8ac38 100644
+--- a/src/backend/access/transam/slru.c
++++ b/src/backend/access/transam/slru.c
+@@ -736,70 +736,108 @@ SimpleLruWritePage(SlruCtl ctl, int slotno)
+ 
+ 
+ /*
+- * NEON: we do not want to include large pg_xact/multixact files in basebackup and prefer
+- * to download them on demand to reduce startup time.
+- * If SLRU segment is not found, we try to download it from page server
++ * A lazy download can race a different bank reading another page of the
++ * same segment. Never expose an incomplete file or overwrite an earlier
++ * install. The pageserver includes all still-writable segments in the
++ * basebackup. Only immutable historical segments arrive here.
+  */
++static bool
++SlruInstallDownload(const char *path, const char *buffer, int len)
++{
++	char		temp[MAXPGPATH + 32];
++	int			fd;
++	bool		ok = true;
++
++	snprintf(temp, sizeof(temp), "%s.tmp.%d", path, MyProcPid);
++	/* A previous process with the same PID might have crashed. */
++	unlink(temp);
++	fd = OpenTransientFile(temp, O_WRONLY | O_CREAT | O_EXCL | PG_BINARY);
++	if (fd < 0)
++	{
++		slru_errcause = SLRU_OPEN_FAILED;
++		slru_errno = errno;
++		return false;
++	}
++
++	errno = 0;
++	pgstat_report_wait_start(WAIT_EVENT_SLRU_WRITE);
++	if (pg_pwrite(fd, buffer, len, 0) != len)
++	{
++		slru_errcause = SLRU_WRITE_FAILED;
++		slru_errno = errno ? errno : ENOSPC;
++		ok = false;
++	}
++	pgstat_report_wait_end();
++	if (ok && pg_fsync(fd) != 0)
++	{
++		slru_errcause = SLRU_FSYNC_FAILED;
++		slru_errno = errno;
++		ok = false;
++	}
++	if (CloseTransientFile(fd) != 0 && ok)
++	{
++		slru_errcause = SLRU_CLOSE_FAILED;
++		slru_errno = errno;
++		ok = false;
++	}
++	if (ok && link(temp, path) < 0 && errno != EEXIST)
++	{
++		slru_errcause = SLRU_WRITE_FAILED;
++		slru_errno = errno;
++		ok = false;
++	}
++	unlink(temp);
++	return ok;
++}
++
++/* Distinguish a local I/O failure from a segment absent at recovery. */
++#define SLRU_DOWNLOAD_ERROR (-2)
++
+ static int
+-SimpleLruDownloadSegment(SlruCtl ctl, int64 pageno, char const* path)
++SimpleLruDownloadSegment(SlruCtl ctl, int64 pageno, const char *path)
+ {
+ 	SlruShared	shared = ctl->shared;
+-	int64		segno;
+-	int fd = -1;
+-	int n_blocks;
+-	char* buffer;
+-
++	int64		segno = pageno / SLRU_PAGES_PER_SEGMENT;
++	int			fd;
++	int			nblocks;
++	char	   *buffer = NULL;
+ 	static SMgrRelationData dummy_smgr_rel = {0};
+ 
+-	/* If page is greater than latest written page, then do not try to download segment from server */
+ 	if (ctl->PagePrecedes(pg_atomic_read_u64(&shared->latest_page_number), pageno))
+ 		return -1;
+ 
+ 	if (!dummy_smgr_rel.smgr)
+ 	{
+ 		RelFileLocator rlocator = {0};
++
+ 		dummy_smgr_rel.smgr = smgr(INVALID_PROC_NUMBER, rlocator);
+ 	}
+-	segno = pageno / SLRU_PAGES_PER_SEGMENT;
+-
+-	if (neon_use_communicator_worker) {
+-		buffer = NULL;
+-	} else {
++	if (!neon_use_communicator_worker)
+ 		buffer = palloc(BLCKSZ * SLRU_PAGES_PER_SEGMENT);
+-	}
+ 
+-	n_blocks = smgr_read_slru_segment(&dummy_smgr_rel, path, segno, buffer);
+-	if (n_blocks > 0)
++	nblocks = smgr_read_slru_segment(&dummy_smgr_rel, path, segno, buffer);
++	if (buffer != NULL)
+ 	{
+-		fd = OpenTransientFile(path, O_RDWR | O_CREAT | PG_BINARY);
+-		if (fd < 0)
+-		{
+-			slru_errcause = SLRU_OPEN_FAILED;
+-			slru_errno = errno;
+-			pfree(buffer);
+-			return -1;
+-		}
++		bool		ok = nblocks <= 0 ||
++			SlruInstallDownload(path, buffer, nblocks * BLCKSZ);
+ 
+-		if (!neon_use_communicator_worker) {
+-			errno = 0;
+-			pgstat_report_wait_start(WAIT_EVENT_SLRU_WRITE);
+-			if (pg_pwrite(fd, buffer, n_blocks*BLCKSZ, 0) != n_blocks*BLCKSZ)
+-			{
+-				pgstat_report_wait_end();
+-				/* if write didn't set errno, assume problem is no disk space */
+-				if (errno == 0)
+-					errno = ENOSPC;
+-				slru_errcause = SLRU_WRITE_FAILED;
+-				slru_errno = errno;
++		pfree(buffer);
++		if (!ok)
++			return SLRU_DOWNLOAD_ERROR;
++	}
++	if (nblocks <= 0)
++	{
++		errno = ENOENT;
++		return -1;
++	}
+ 
+-				CloseTransientFile(fd);
+-				pfree(buffer);
+-				return -1;
+-			}
+-			pgstat_report_wait_end();
+-		}
++	fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
++	if (fd < 0)
++	{
++		slru_errcause = SLRU_OPEN_FAILED;
++		slru_errno = errno;
++		return SLRU_DOWNLOAD_ERROR;
+ 	}
+-	pfree(buffer);
+ 	return fd;
+ }
+ 
+@@ -832,6 +870,8 @@ SimpleLruDoesPhysicalPageExist(SlruCtl ctl, int64 pageno)
+ 		if (errno == ENOENT)
+ 		{
+ 			fd = SimpleLruDownloadSegment(ctl, pageno, path);
++			if (fd == SLRU_DOWNLOAD_ERROR)
++				SlruReportIOError(ctl, pageno, InvalidTransactionId);
+ 			if (fd < 0)
+ 				return false;
+ 		}
+@@ -902,6 +942,8 @@ SlruPhysicalReadPage(SlruCtl ctl, int64 pageno, int slotno)
+ 			return false;
+ 		}
+ 		fd = SimpleLruDownloadSegment(ctl, pageno, path);
++		if (fd == SLRU_DOWNLOAD_ERROR)
++			return false;
+ 		if (fd < 0)
+ 		{
+ 			if (!InRecovery)
+diff --git a/src/bin/pg_resetwal/pg_resetwal.c b/src/bin/pg_resetwal/pg_resetwal.c
+index c98f18a..d09bd57 100644
+--- a/src/bin/pg_resetwal/pg_resetwal.c
++++ b/src/bin/pg_resetwal/pg_resetwal.c
+@@ -476,6 +476,22 @@ main(int argc, char *argv[])
+ 			pg_fatal("transaction ID (-x) must be greater than or equal to " UINT64_FORMAT, FirstNormalTransactionId);
+ 		if (value < originalNext)
+ 			pg_fatal("cannot reuse earlier transaction IDs");
++
++		/*
++		 * StartupSUBTRANS initializes every page between the oldest
++		 * prepared XID and nextXid.  Inserting an artificial hole here
++		 * could turn a tiny cluster into petabytes of startup writes.
++		 * Check before touching any segment, including in dry-run mode.
++		 */
++		if (value > originalNext)
++		{
++			int			state = pg_check_dir("pg_twophase");
++
++			if (state < 0)
++				pg_fatal("could not read directory \"%s\": %m", "pg_twophase");
++			if (state > 1)
++				pg_fatal("cannot advance next transaction ID with a nonempty pg_twophase directory");
++		}
+ 	}
+ 
+ 	if (set_oldest_commit_ts_xid != 0)

@@ -5,3 +5,5 @@
 0004-logical-replication-xid64.patch
 0005-sql-xid64.patch
 0006-native-xid64-heap.patch
+0007-slru-install-and-resetwal.patch
+0008-remote-clog-truncation.patch

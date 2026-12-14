@@ -1,0 +1,79 @@
+diff --git a/src/backend/access/transam/clog.c b/src/backend/access/transam/clog.c
+index 85471bc..870bd09 100644
+--- a/src/backend/access/transam/clog.c
++++ b/src/backend/access/transam/clog.c
+@@ -70,12 +70,9 @@
+ 	Min(SLRU_MAX_ALLOWED_BUFFERS, \
+ 		(((MaxTransactionId / 2) + (CLOG_XACTS_PER_PAGE - 1)) / CLOG_XACTS_PER_PAGE))
+ 
+ 
+-/*
+- * Although we return an int64 the actual value can't currently exceed
+- * 0xFFFFFFFF/CLOG_XACTS_PER_PAGE.
+- */
++/* Even the highest 64-bit XID maps to a page number that fits in int64. */
+ static inline int64
+ TransactionIdToPage(TransactionId xid)
+ {
+ 	return xid / (int64) CLOG_XACTS_PER_PAGE;
+@@ -989,25 +986,39 @@ ExtendCLOG(TransactionId newestXact)
+  * just as well be removed later, but doing so prevents a long-running hot
+  * standby server from acquiring an unreasonably bloated CLOG directory.
+  *
+  * Since CLOG segments hold a large number of transactions, the opportunity to
+- * actually remove a segment is fairly rare, and so it seems best not to do
+- * the XLOG flush unless we have confirmed that there is a removable segment.
++ * actually remove a segment is fairly rare.  Avoid a WAL flush while the
++ * horizon stays in the same segment and there are no stale local files.
+  */
+ void
+ TruncateCLOG(TransactionId oldestXact, Oid oldestxid_datoid)
+ {
+ 	int64		cutoffPage;
++	TransactionId previousOldest;
+ 
+ 	/*
+ 	 * The cutoff point is the start of the segment containing oldestXact. We
+ 	 * pass the *page* containing oldestXact to SimpleLruTruncate.
+ 	 */
+ 	cutoffPage = TransactionIdToPage(oldestXact);
+ 
+-	/* Check to see if there's any files that could be removed */
+-	if (!SlruScanDirectory(XactCtl, SlruScanDirCbReportPresence, &cutoffPage))
+-		return;					/* nothing to remove */
++	/*
++	 * A Neon compute may not have downloaded any immutable segments.
++	 * Crossing a CLOG segment boundary must still tell the pageserver to
++	 * retire the old CLOG and CSNLOG segments.  The caller serializes
++	 * truncations with WrapLimitsVacuumLock.  Use XactTruncationLock only
++	 * for the sample, never across directory I/O or the WAL flush.
++	 */
++	LWLockAcquire(XactTruncationLock, LW_SHARED);
++	previousOldest = TransamVariables->oldestClogXid;
++	LWLockRelease(XactTruncationLock);
++
++	/* Also clean up local files left behind by an interrupted truncation. */
++	if (TransactionIdToPage(previousOldest) / SLRU_PAGES_PER_SEGMENT >=
++		cutoffPage / SLRU_PAGES_PER_SEGMENT &&
++		!SlruScanDirectory(XactCtl, SlruScanDirCbReportPresence, &cutoffPage))
++		return;
+ 
+ 	/*
+ 	 * Advance oldestClogXid before truncating clog, so concurrent xact status
+ 	 * lookups can ensure they don't attempt to access truncated-away clog.
+@@ -1119,9 +1130,14 @@ clog_redo(XLogReaderState *record)
+ 	else if (info == CLOG_TRUNCATE)
+ 	{
+ 		xl_clog_truncate xlrec = {0};
+ 
+-		memcpy(&xlrec, XLogRecGetData(record), sizeof(xl_clog_truncate));
++		if (XLogRecGetDataLen(record) != sizeof(xlrec))
++			elog(PANIC, "invalid CLOG truncation length");
++		memcpy(&xlrec, XLogRecGetData(record), sizeof(xlrec));
++		if (!TransactionIdIsNormal(xlrec.oldestXact) ||
++			xlrec.pageno != TransactionIdToPage(xlrec.oldestXact))
++			elog(PANIC, "inconsistent CLOG truncation horizon");
+ 
+ 		AdvanceOldestClogXid(xlrec.oldestXact);
+ 
+ 		SimpleLruTruncate(XactCtl, xlrec.pageno);
