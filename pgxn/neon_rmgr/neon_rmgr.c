@@ -16,6 +16,40 @@
 #include "storage/bufpage.h"
 #include "storage/freespace.h"
 #include "neon_rmgr.h"
+#ifdef NEON_XID64
+#include "access/heapxidbase.h"
+#endif
+
+/* INIT records and the primary must pick the same base, even on page reuse. */
+static inline void
+neon_heap_page_init(Page page, TransactionId xid)
+{
+#ifdef NEON_XID64
+	HeapPageInit(page, xid);
+#else
+	PageInit(page, BLCKSZ, 0);
+#endif
+}
+
+static inline void
+neon_heap_set_xmin(Page page, HeapTupleHeader tuple, TransactionId xid)
+{
+#ifdef NEON_XID64
+	HeapTupleHeaderSetXmin(tuple, xid, HeapPageXidBase(page));
+#else
+	HeapTupleHeaderSetXmin(tuple, xid);
+#endif
+}
+
+static inline void
+neon_heap_set_xmax(Page page, HeapTupleHeader tuple, TransactionId xmax)
+{
+#ifdef NEON_XID64
+	HeapTupleHeaderSetXmax(tuple, xmax, HeapPageXidBase(page), tuple->t_infomask);
+#else
+	HeapTupleHeaderSetXmax(tuple, xmax);
+#endif
+}
 
 PG_MODULE_MAGIC;
 void		_PG_init(void);
@@ -253,7 +287,7 @@ redo_neon_heap_insert(XLogReaderState *record)
 	{
 		buffer = XLogInitBufferForRedo(record, 0);
 		page = BufferGetPage(buffer);
-		PageInit(page, BufferGetPageSize(buffer), 0);
+		neon_heap_page_init(page, XLogRecGetXid(record));
 		action = BLK_NEEDS_REDO;
 	}
 	else
@@ -285,7 +319,7 @@ redo_neon_heap_insert(XLogReaderState *record)
 		htup->t_infomask2 = xlhdr.t_infomask2;
 		htup->t_infomask = xlhdr.t_infomask;
 		htup->t_hoff = xlhdr.t_hoff;
-		HeapTupleHeaderSetXmin(htup, XLogRecGetXid(record));
+		neon_heap_set_xmin(page, htup, XLogRecGetXid(record));
 		htup->t_choice.t_heap.t_field3.t_cid = xlhdr.t_cid;
 		htup->t_ctid = target_tid;
 
@@ -372,9 +406,9 @@ redo_neon_heap_delete(XLogReaderState *record)
 		fix_infomask_from_infobits(xlrec->infobits_set,
 								   &htup->t_infomask, &htup->t_infomask2);
 		if (!(xlrec->flags & XLH_DELETE_IS_SUPER))
-			HeapTupleHeaderSetXmax(htup, xlrec->xmax);
+			neon_heap_set_xmax(page, htup, xlrec->xmax);
 		else
-			HeapTupleHeaderSetXmin(htup, InvalidTransactionId);
+			neon_heap_set_xmin(page, htup, InvalidTransactionId);
 		htup->t_choice.t_heap.t_field3.t_cid = xlrec->t_cid;
 
 		/* Mark the page as a candidate for pruning */
@@ -491,7 +525,7 @@ redo_neon_heap_update(XLogReaderState *record, bool hot_update)
 			HeapTupleHeaderClearHotUpdated(htup);
 		fix_infomask_from_infobits(xlrec->old_infobits_set, &htup->t_infomask,
 								   &htup->t_infomask2);
-		HeapTupleHeaderSetXmax(htup, xlrec->old_xmax);
+		neon_heap_set_xmax(page, htup, xlrec->old_xmax);
 		htup->t_choice.t_heap.t_field3.t_cid = xlrec->t_cid;
 		/* Set forward chain link in t_ctid */
 		htup->t_ctid = newtid;
@@ -518,7 +552,7 @@ redo_neon_heap_update(XLogReaderState *record, bool hot_update)
 	{
 		nbuffer = XLogInitBufferForRedo(record, 0);
 		page = (Page) BufferGetPage(nbuffer);
-		PageInit(page, BufferGetPageSize(nbuffer), 0);
+		neon_heap_page_init(page, XLogRecGetXid(record));
 		newaction = BLK_NEEDS_REDO;
 	}
 	else
@@ -624,9 +658,9 @@ redo_neon_heap_update(XLogReaderState *record, bool hot_update)
 		htup->t_infomask = xlhdr.t_infomask;
 		htup->t_hoff = xlhdr.t_hoff;
 
-		HeapTupleHeaderSetXmin(htup, XLogRecGetXid(record));
+		neon_heap_set_xmin(page, htup, XLogRecGetXid(record));
 		htup->t_choice.t_heap.t_field3.t_cid = xlhdr.t_cid;
-		HeapTupleHeaderSetXmax(htup, xlrec->new_xmax);
+		neon_heap_set_xmax(page, htup, xlrec->new_xmax);
 		/* Make sure there is no forward chain link in t_ctid */
 		htup->t_ctid = newtid;
 
@@ -729,7 +763,7 @@ redo_neon_heap_lock(XLogReaderState *record)
 						   BufferGetBlockNumber(buffer),
 						   offnum);
 		}
-		HeapTupleHeaderSetXmax(htup, xlrec->xmax);
+		neon_heap_set_xmax(page, htup, xlrec->xmax);
 		htup->t_choice.t_heap.t_field3.t_cid = xlrec->t_cid;
 		PageSetLSN(page, lsn);
 		MarkBufferDirty(buffer);
@@ -790,7 +824,7 @@ redo_neon_heap_multi_insert(XLogReaderState *record)
 	{
 		buffer = XLogInitBufferForRedo(record, 0);
 		page = BufferGetPage(buffer);
-		PageInit(page, BufferGetPageSize(buffer), 0);
+		neon_heap_page_init(page, XLogRecGetXid(record));
 		action = BLK_NEEDS_REDO;
 	}
 	else
@@ -841,7 +875,7 @@ redo_neon_heap_multi_insert(XLogReaderState *record)
 			htup->t_infomask2 = xlhdr->t_infomask2;
 			htup->t_infomask = xlhdr->t_infomask;
 			htup->t_hoff = xlhdr->t_hoff;
-			HeapTupleHeaderSetXmin(htup, XLogRecGetXid(record));
+			neon_heap_set_xmin(page, htup, XLogRecGetXid(record));
 			htup->t_choice.t_heap.t_field3.t_cid = xlrec->t_cid;
 			ItemPointerSetBlockNumber(&htup->t_ctid, blkno);
 			ItemPointerSetOffsetNumber(&htup->t_ctid, offnum);

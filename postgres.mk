@@ -78,6 +78,7 @@ endif
 # Requires a non-root build user and the project's psycopg2 dependency.
 postgres-check-csn-v17: postgres-check-csn-unit-v17
 	python3 "$(ROOT_PROJECT_DIR)pg_patches/v17/tests/csn.py" "$(CSN_BIN)"
+	python3 "$(ROOT_PROJECT_DIR)pg_patches/v17/tests/xid64.py" "$(CSN_BIN)"
 	PG_CONFIG="$(CSN_BIN)/pg_config" "$(CSN_SRC)/test/heapxidbase_wal.sh"
 	PG_CONFIG="$(CSN_BIN)/pg_config" "$(CSN_SRC)/test/logicalrep_xid.sh"
 	$(MAKE) -C "$(CSN_BUILD)/v17" MAKELEVEL=0 check
@@ -185,6 +186,10 @@ postgres-install-%: postgres-configure-% \
 	$(MAKE) -C $(BUILD_DIR)/$*/contrib/pageinspect install
 	$(MAKE) -C $(BUILD_DIR)/$*/contrib/pg_trgm install
 	$(MAKE) -C $(BUILD_DIR)/$*/contrib/amcheck install
+ifeq ($(PG_V17_SERIES),series.csn)
+	$(if $(filter v17,$*),$(MAKE) -C $(BUILD_DIR)/$*/contrib/pgrowlocks install)
+	$(if $(filter v17,$*),$(MAKE) -C $(BUILD_DIR)/$*/contrib/pg_walinspect install)
+endif
 	$(MAKE) -C $(BUILD_DIR)/$*/contrib/test_decoding install
 
 .PHONY: FORCE

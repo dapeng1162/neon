@@ -19,6 +19,10 @@ StaticAssertDecl(sizeof(((Form_pg_class) NULL)->relfrozenxid) == 8, "relfrozenxi
 StaticAssertDecl(sizeof(((Form_pg_database) NULL)->datfrozenxid) == 8, "datfrozenxid");
 StaticAssertDecl(sizeof(MultiXactId) == 4, "MultiXactId");
 StaticAssertDecl(sizeof(ShortTransactionId) == 4, "short XID");
+StaticAssertDecl(sizeof(TransactionId) == 8, "native XID");
+StaticAssertDecl(sizeof(((HeapTupleFields *) NULL)->t_xmin) == 4, "heap xmin");
+StaticAssertDecl(sizeof(((HeapTupleFields *) NULL)->t_xmax) == 4, "heap xmax");
+StaticAssertDecl(sizeof(HeapPageXidData) == 16, "heap XID base and marker");
 
 int __wrap_main(void);
 
@@ -32,9 +36,10 @@ __wrap_main(void)
 	};
 
 	MemoryContextInit();
-	/* A recent local short XID may be in the previous epoch. */
-	if (SqlXidAt(FullTransactionIdFromU64(UINT64CONST(4294967300)), 3) !=
-		UINT64CONST(4294967299) ||
+	/* Full IDs with identical low words must never be expanded or narrowed. */
+	if (SqlXidAt(FullTransactionIdFromU64(UINT64CONST(4294967300)), 3) != 3 ||
+		SqlXidAt(FullTransactionIdFromU64(UINT64CONST(4294967300)),
+				 UINT64CONST(4294967299)) != UINT64CONST(4294967299) ||
 		SqlXidAt(FullTransactionIdFromU64(UINT64CONST(4294967300)), PG_UINT32_MAX) !=
 		PG_UINT32_MAX ||
 		SqlXidAt(FullTransactionIdFromU64(UINT64CONST(4294967300)), FrozenTransactionId) !=

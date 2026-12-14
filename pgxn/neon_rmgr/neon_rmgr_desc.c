@@ -64,8 +64,8 @@ neon_rm_desc(StringInfo buf, XLogReaderState *record)
 	{
 		xl_neon_heap_delete *xlrec = (xl_neon_heap_delete *) rec;
 
-		appendStringInfo(buf, "xmax: %u, off: %u, ",
-						 xlrec->xmax, xlrec->offnum);
+		appendStringInfo(buf, "xmax: " UINT64_FORMAT ", off: %u, ",
+						 (uint64) xlrec->xmax, xlrec->offnum);
 		infobits_desc(buf, xlrec->infobits_set, "infobits");
 		appendStringInfo(buf, ", flags: 0x%02X", xlrec->flags);
 	}
@@ -73,28 +73,28 @@ neon_rm_desc(StringInfo buf, XLogReaderState *record)
 	{
 		xl_neon_heap_update *xlrec = (xl_neon_heap_update *) rec;
 
-		appendStringInfo(buf, "old_xmax: %u, old_off: %u, ",
-						 xlrec->old_xmax, xlrec->old_offnum);
+		appendStringInfo(buf, "old_xmax: " UINT64_FORMAT ", old_off: %u, ",
+						 (uint64) xlrec->old_xmax, xlrec->old_offnum);
 		infobits_desc(buf, xlrec->old_infobits_set, "old_infobits");
-		appendStringInfo(buf, ", flags: 0x%02X, new_xmax: %u, new_off: %u",
-						 xlrec->flags, xlrec->new_xmax, xlrec->new_offnum);
+		appendStringInfo(buf, ", flags: 0x%02X, new_xmax: " UINT64_FORMAT ", new_off: %u",
+						 xlrec->flags, (uint64) xlrec->new_xmax, xlrec->new_offnum);
 	}
 	else if (info == XLOG_NEON_HEAP_HOT_UPDATE)
 	{
 		xl_neon_heap_update *xlrec = (xl_neon_heap_update *) rec;
 
-		appendStringInfo(buf, "old_xmax: %u, old_off: %u, ",
-						 xlrec->old_xmax, xlrec->old_offnum);
+		appendStringInfo(buf, "old_xmax: " UINT64_FORMAT ", old_off: %u, ",
+						 (uint64) xlrec->old_xmax, xlrec->old_offnum);
 		infobits_desc(buf, xlrec->old_infobits_set, "old_infobits");
-		appendStringInfo(buf, ", flags: 0x%02X, new_xmax: %u, new_off: %u",
-						 xlrec->flags, xlrec->new_xmax, xlrec->new_offnum);
+		appendStringInfo(buf, ", flags: 0x%02X, new_xmax: " UINT64_FORMAT ", new_off: %u",
+						 xlrec->flags, (uint64) xlrec->new_xmax, xlrec->new_offnum);
 	}
 	else if (info == XLOG_NEON_HEAP_LOCK)
 	{
 		xl_neon_heap_lock *xlrec = (xl_neon_heap_lock *) rec;
 
-		appendStringInfo(buf, "xmax: %u, off: %u, ",
-						 xlrec->xmax, xlrec->offnum);
+		appendStringInfo(buf, "xmax: " UINT64_FORMAT ", off: %u, ",
+						 (uint64) xlrec->xmax, xlrec->offnum);
 		infobits_desc(buf, xlrec->infobits_set, "infobits");
 		appendStringInfo(buf, ", flags: 0x%02X", xlrec->flags);
 	}

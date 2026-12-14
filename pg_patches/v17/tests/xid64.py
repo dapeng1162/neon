@@ -1,0 +1,213 @@
+"""Exercise native PG17 full XIDs, short heap XIDs and recovery on a disposable cluster."""
+
+import argparse
+import io
+import os
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+
+import psycopg2
+
+
+def scalar(cur, sql: str):
+    cur.execute(sql)
+    return cur.fetchone()[0]
+
+
+def eventually(cur, sql: str) -> None:
+    for _ in range(500):
+        if scalar(cur, sql):
+            return
+        time.sleep(0.02)
+    raise AssertionError(sql)
+
+
+def check(bindir: Path, root: Path) -> None:
+    data, log = root / "primary", root / "postgres.log"
+    env = dict(os.environ, PGHOST=str(root), PGDATABASE="postgres", PGPORT="5432", LC_ALL="C")
+
+    def run(name: str, *args: str, reject=False):
+        result = subprocess.run(
+            [bindir / name, *args], capture_output=True, text=True, timeout=90, env=env
+        )
+        assert (result.returncode != 0) == reject, (args, result.stdout, result.stderr)
+        return result.stderr if reject else result.stdout
+
+    def reset(*args, reject=False):
+        return run("pg_resetwal", *args, str(data), reject=reject)
+
+    def start():
+        run("pg_ctl", "-D", str(data), "-l", str(log), "-w", "start")
+        return connect()
+
+    def stop(mode="fast"):
+        run("pg_ctl", "-D", str(data), "-m", mode, "-w", "stop")
+
+    def connect():
+        db = psycopg2.connect(host=str(root), dbname="postgres", port=5432, connect_timeout=5)
+        stack.callback(db.close)
+        db.autocommit = True
+        cur = db.cursor()
+        cur.execute("SET statement_timeout = '30s'")
+        return cur
+
+    def items(name: str):
+        return f"heap_page_items(get_raw_page('{name}', 0))"
+
+    def validate(cur, table):
+        cur.execute(f"SELECT * FROM verify_heapam('{table}', check_toast => true)")
+        assert (problems := cur.fetchall()) == [], problems
+
+    run("initdb", "-D", str(data), "-A", "trust", "--no-locale", "-E", "UTF8", "-k")
+    with (data / "postgresql.conf").open("a") as config:
+        config.write(f"""
+listen_addresses = ''
+unix_socket_directories = '{root}'
+port = 5432
+shared_preload_libraries = 'neon_rmgr'
+max_prepared_transactions = 10
+track_commit_timestamp = on
+wal_level = logical
+wal_writer_delay = 20
+autovacuum = off
+full_page_writes = off
+bgwriter_lru_maxpages = 0
+""")
+    try:
+        with ExitStack() as stack:
+            tp = start()
+            for ext in ("pageinspect", "amcheck", "pg_visibility", "pgrowlocks"):
+                tp.execute(f"CREATE EXTENSION {ext}")
+            tp.execute("CREATE TABLE prepared (i int)")
+            tp.execute("CREATE TABLE reused (i int primary key)")
+            tp.execute("INSERT INTO reused VALUES (0)")
+            tp.execute("DELETE FROM reused")
+            tp.execute("VACUUM (TRUNCATE OFF, INDEX_CLEANUP ON) reused")
+            assert scalar(tp, f"SELECT array_agg(lp_flags) FROM {items('reused')}") == [0]
+            tp.execute("CREATE TABLE anchored (i int primary key, v int)")
+            tp.execute("INSERT INTO anchored VALUES (1, 10), (2, 20)")
+            tp.execute("CREATE TABLE frozen (i int primary key)")
+            tp.execute("INSERT INTO frozen VALUES (1)")
+            tp.execute("VACUUM FREEZE frozen")
+            stop()
+
+            # Validate both input forms. A low word of 0, 1 or 2 is not special.
+            for flags in [
+                ("-e", "4294967296"), ("-x", " -1"), ("-c", "4,-5"),
+                ("-e", "1", "-x", "4294967296"), ("-x", "18446744073709551616"),
+            ]:
+                assert "error:" in reset("-n", *flags, reject=True)
+            for low in range(3):
+                assert str(2**32 + low) in reset("-n", "-e", "1", "-x", str(low))
+            reset("-x", "0", "-e", "1")
+            assert "cannot reuse" in reset("-n", "-x", "4294967295", reject=True)
+            tp = start()
+            tp.execute("BEGIN")
+            xid = scalar(tp, "INSERT INTO prepared VALUES (1) RETURNING xmin::text")
+            assert int(xid) == 2**32, xid
+            tp.execute("PREPARE TRANSACTION 'zero_low_word'")
+            tp.execute("CHECKPOINT")
+            assert (data / "pg_twophase" / f"{int(xid):016X}").is_file()
+            stop()
+            tp = start()
+            assert scalar(tp, "SELECT transaction::text FROM pg_prepared_xacts") == xid
+            assert scalar(tp, f"SELECT count(*) FROM pg_locks WHERE transactionid='{xid}'") == 1
+            index = connect()
+            pid = index.connection.get_backend_pid()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                building = pool.submit(index.execute, "CREATE INDEX CONCURRENTLY pin ON prepared(i)")
+                try:
+                    eventually(tp, f"SELECT EXISTS (SELECT FROM pg_locks WHERE pid={pid} "
+                                   f"AND NOT granted AND transactionid='{xid}')")
+                    assert not building.done()
+                finally:
+                    tp.execute("COMMIT PREPARED 'zero_low_word'")
+                building.result(timeout=20)
+            assert scalar(tp, "SELECT xmin::text FROM prepared") == xid
+            assert scalar(tp, f"SELECT pg_xact_csn('{xid}') IS NOT NULL")
+            assert scalar(tp, f"SELECT pg_xact_commit_timestamp('{xid}') IS NOT NULL")
+            stop()
+
+            # A >32-bit gap forces a real rebase, a singleton updater MultiXact,
+            # and a WILL_INIT multi-insert onto a reused page with one LP_UNUSED.
+            high = 2**54 + 32768 - 2
+            reset("-x", str(high))
+            tp = start()
+            tp.execute("CHECKPOINT")
+            first = scalar(tp, "SELECT pg_current_wal_insert_lsn()")
+            tp.copy_expert("COPY reused FROM STDIN", io.StringIO("10\n11\n"))
+            assert scalar(tp, "SELECT array_agg(ctid::text ORDER BY i) FROM reused") == [
+                "(0,1)", "(0,2)"
+            ]
+            assert int(scalar(tp, "SELECT xmin::text FROM reused LIMIT 1")) == high
+            assert int(scalar(tp, "INSERT INTO frozen VALUES (2) RETURNING xmin::text")) == high + 1
+            assert scalar(tp, "SELECT array_agg(i ORDER BY i) FROM frozen") == [1, 2]
+            rr = connect()
+            rr.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            vals = "SELECT array_agg(v ORDER BY i) FROM anchored"
+            assert scalar(rr, vals) == [10, 20]
+            updated = scalar(tp, "UPDATE anchored SET v=11 WHERE i=1 RETURNING xmin::text")
+            assert int(updated) == high + 2, updated
+            old_mxid = scalar(tp, f"SELECT t_xmax::text FROM {items('anchored')} WHERE lp=1")
+            assert scalar(tp, f"SELECT xid::text FROM pg_get_multixact_members('{old_mxid}')") == updated
+            for _ in range(2):
+                tp.execute("VACUUM FREEZE anchored")
+                assert scalar(rr, vals) == [10, 20]
+                assert scalar(tp, vals) == [11, 20]
+                mxid = scalar(tp, f"SELECT t_xmax::text FROM {items('anchored')} WHERE lp=1")
+                cutoff = scalar(tp, "SELECT relminmxid::text FROM pg_class WHERE oid='anchored'::regclass")
+                assert int(mxid) >= int(cutoff) and int(mxid) > int(old_mxid), (mxid, cutoff)
+                assert scalar(tp, f"SELECT xid::text FROM pg_get_multixact_members('{mxid}')") == updated
+            rr.execute("COMMIT")
+            end = scalar(tp, f"SELECT pg_xact_csn('{updated}')")
+            eventually(tp, f"SELECT pg_published_csn() >= '{end}'::pg_lsn")
+            last = scalar(tp, "SELECT pg_current_wal_insert_lsn()")
+            tp.execute("SELECT pg_switch_wal()")
+            wal = run("pg_waldump", "-p", str(data / "pg_wal"), "-r", "HeapXidBase",
+                      "-s", first, "-e", last)
+            assert "REBASE old_base 0" in wal and "FPW" not in wal, wal
+            stop("immediate")
+            tp = start()
+            assert scalar(tp, "SELECT array_agg(i ORDER BY i) FROM reused") == [10, 11]
+            assert int(scalar(tp, "SELECT xmin::text FROM reused LIMIT 1")) == high
+            assert scalar(tp, "SELECT array_agg(i ORDER BY i) FROM frozen") == [1, 2]
+            assert scalar(tp, vals) == [11, 20]
+            assert scalar(tp, f"SELECT pg_xact_csn('{updated}')") == end
+            assert scalar(tp, "SELECT pg_csn_hole_seconds()") == 0
+            for table in ("reused", "frozen", "anchored", "prepared"):
+                validate(tp, table)
+            tp.execute("VACUUM FREEZE anchored")
+            tp.execute("CREATE TABLE spill (i int PRIMARY KEY, t text)")
+            tp.execute("INSERT INTO spill SELECT i, md5(i::text) FROM generate_series(10000,1,-1) i")
+            tp.execute("SET maintenance_work_mem='1MB'")
+            tp.execute("SET enable_indexscan=off")
+            tp.execute("CLUSTER spill USING spill_pkey")
+            tp.execute("UPDATE spill SET t=t || '!' WHERE i%2=0")
+            tp.execute("VACUUM (FREEZE, ANALYZE) spill")
+            assert scalar(tp, "SELECT bool_and(t=md5(i::text) || CASE WHEN i%2=0 THEN '!' ELSE '' END) FROM spill")
+            validate(tp, "spill")
+            frozen = scalar(tp, "SELECT relfrozenxid::text FROM pg_class WHERE oid='spill'::regclass")
+            assert int(frozen) > high
+            dump = run("pg_dump", "--binary-upgrade", "--schema-only", "--table=spill")
+            assert f"relfrozenxid = '{frozen}'" in dump
+            print(f"Native XID, recovered 2PC, COPY, rebase, MXID, VACUUM, CLUSTER and pg_dump passed at XID {updated}")
+    except BaseException:
+        print(log.read_text()[-3000:])
+        raise
+    finally:
+        if (data / "postmaster.pid").exists():
+            stop("immediate")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bindir", type=Path)
+    args = parser.parse_args()
+    if not __debug__ or os.geteuid() == 0:
+        parser.error("run without -O as a non-root user")
+    with tempfile.TemporaryDirectory(prefix="xid64-") as temp:
+        check(args.bindir.resolve(), Path(temp))
