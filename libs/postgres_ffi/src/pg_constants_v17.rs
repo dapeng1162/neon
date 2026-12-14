@@ -4,6 +4,11 @@ pub const MY_PGVERSION: PgMajorVersion = PgMajorVersion::PG17;
 
 pub const XACT_XINFO_HAS_DROPPED_STATS: u32 = 1u32 << 8;
 
+// Experimental ABI only (see has_wide_xids).
+pub const CLOG_CSN_ZERO: u8 = 0x20;
+pub const CLOG_CSN_PUBLISH: u8 = 0x30;
+pub const CSN_XACTS_PER_PAGE: u64 = crate::BLCKSZ as u64 / 8;
+
 pub const XLOG_DBASE_CREATE_FILE_COPY: u8 = 0x00;
 pub const XLOG_DBASE_CREATE_WAL_LOG: u8 = 0x10;
 pub const XLOG_DBASE_DROP: u8 = 0x20;
@@ -44,16 +49,15 @@ pub const PGDATA_SUBDIRS: [&str; 23] = [
 ];
 
 pub fn bkpimg_is_compressed(bimg_info: u8) -> bool {
-    const ANY_COMPRESS_FLAG: u8 = BKPIMAGE_COMPRESS_PGLZ | BKPIMAGE_COMPRESS_LZ4 | BKPIMAGE_COMPRESS_ZSTD;
+    const ANY_COMPRESS_FLAG: u8 =
+        BKPIMAGE_COMPRESS_PGLZ | BKPIMAGE_COMPRESS_LZ4 | BKPIMAGE_COMPRESS_ZSTD;
 
     (bimg_info & ANY_COMPRESS_FLAG) != 0
 }
 
-
 pub const XLOG_HEAP2_PRUNE_ON_ACCESS: u8 = 0x10;
 pub const XLOG_HEAP2_PRUNE_VACUUM_SCAN: u8 = 0x20;
 pub const XLOG_HEAP2_PRUNE_VACUUM_CLEANUP: u8 = 0x30;
-
 
 pub const XLOG_OVERWRITE_CONTRECORD: u8 = 0xD0;
 pub const XLOG_CHECKPOINT_REDO: u8 = 0xE0;

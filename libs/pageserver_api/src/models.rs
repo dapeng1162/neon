@@ -1605,6 +1605,9 @@ pub struct TimelineInfo {
     /// the timestamp (in microseconds) of the last received message
     pub last_received_msg_ts: Option<u128>,
     pub pg_version: PgMajorVersion,
+    /// Dedicated PG17 WAL ABI. Absent on all legacy timelines.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pg17_xid64: bool,
 
     pub state: TimelineState,
 

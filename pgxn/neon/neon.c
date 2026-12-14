@@ -35,6 +35,7 @@
 #include "extension_server.h"
 #include "file_cache.h"
 #include "neon.h"
+#include "neon_pgversioncompat.h"
 #include "neon_ddl_handler.h"
 #include "neon_lwlsncache.h"
 #include "neon_perf_counters.h"
@@ -204,6 +205,11 @@ RestoreRunningXactsFromClog(CheckPoint *checkpoint, TransactionId **xids, int *n
 	from = TransactionIdPrecedes(checkpoint->oldestXid, checkpoint->oldestActiveXid)
 		? checkpoint->oldestActiveXid : checkpoint->oldestXid;
 	till = XidFromFullTransactionId(checkpoint->nextXid);
+#ifdef NEON_XID64
+	if (from > till)
+		elog(ERROR, "invalid in-progress XID range " UINT64_FORMAT ".." UINT64_FORMAT,
+			 from, till);
+#endif
 
 	/*
 	 * To avoid "too many KnownAssignedXids" error later during replay, we
@@ -245,7 +251,7 @@ RestoreRunningXactsFromClog(CheckPoint *checkpoint, TransactionId **xids, int *n
 	/*
 	 * Scan the CLOG, collecting in-progress XIDs into 'restored_xids'.
 	 */
-	elog(DEBUG1, "scanning CLOG between %u and %u for in-progress XIDs", from, till);
+	elog(DEBUG1, "scanning CLOG between " NEON_XID_FORMAT " and " NEON_XID_FORMAT " for in-progress XIDs", from, till);
 	restored_xids = (TransactionId *) palloc(max_xcnt * sizeof(TransactionId));
 	n_restored_xids = 0;
 	next_prepared_idx = 0;
@@ -274,23 +280,23 @@ RestoreRunningXactsFromClog(CheckPoint *checkpoint, TransactionId **xids, int *n
 			/* sanity check */
 			if (xidstatus != TRANSACTION_STATUS_IN_PROGRESS)
 			{
-				elog(LOG, "prepared transaction %u has unexpected status %X, cannot restore running-xacts from CLOG",
+				elog(LOG, "prepared transaction " NEON_XID_FORMAT " has unexpected status %X, cannot restore running-xacts from CLOG",
 					 xid, xidstatus);
 				Assert(false);
 				goto fail;
 			}
 
-			elog(DEBUG1, "XID %u: was next prepared xact (%d / %d)", xid, next_prepared_idx, n_prepared_xids);
+			elog(DEBUG1, "XID " NEON_XID_FORMAT ": was next prepared xact (%d / %d)", xid, next_prepared_idx, n_prepared_xids);
 			next_prepared_idx++;
 		}
 		else if (xidstatus == TRANSACTION_STATUS_COMMITTED)
 		{
-			elog(DEBUG1, "XID %u: was committed", xid);
+			elog(DEBUG1, "XID " NEON_XID_FORMAT ": was committed", xid);
 			goto skip;
 		}
 		else if (xidstatus == TRANSACTION_STATUS_ABORTED)
 		{
-			elog(DEBUG1, "XID %u: was aborted", xid);
+			elog(DEBUG1, "XID " NEON_XID_FORMAT ": was aborted", xid);
 			goto skip;
 		}
 		else if (xidstatus == TRANSACTION_STATUS_IN_PROGRESS)
@@ -324,18 +330,18 @@ RestoreRunningXactsFromClog(CheckPoint *checkpoint, TransactionId **xids, int *n
 					if (bsearch(&parent, prepared_xids, next_prepared_idx,
 								sizeof(TransactionId), xidLogicalComparator) == NULL)
 					{
-						elog(LOG, "sub-XID %u has unexpected parent %u, cannot restore running-xacts from CLOG",
+						elog(LOG, "sub-XID " NEON_XID_FORMAT " has unexpected parent " NEON_XID_FORMAT ", cannot restore running-xacts from CLOG",
 							 xid, parent);
 						Assert(false);
 						goto fail;
 					}
-					elog(DEBUG1, "XID %u: was a subtransaction of prepared xid %u", xid, parent);
+					elog(DEBUG1, "XID " NEON_XID_FORMAT ": was a subtransaction of prepared xid " NEON_XID_FORMAT "", xid, parent);
 					goto skip;
 				}
 			}
 
 			/* include it in the array */
-			elog(DEBUG1, "XID %u: is in progress", xid);
+			elog(DEBUG1, "XID " NEON_XID_FORMAT ": is in progress", xid);
 		}
 		else
 		{
@@ -343,7 +349,7 @@ RestoreRunningXactsFromClog(CheckPoint *checkpoint, TransactionId **xids, int *n
 			 * SUB_COMMITTED is a transient state used at commit. We don't
 			 * expect to see that here.
 			 */
-			elog(LOG, "XID %u has unexpected status %X in pg_xact, cannot restore running-xacts from CLOG",
+			elog(LOG, "XID " NEON_XID_FORMAT " has unexpected status %X in pg_xact, cannot restore running-xacts from CLOG",
 				 xid, xidstatus);
 			Assert(false);
 			goto fail;
@@ -355,7 +361,7 @@ RestoreRunningXactsFromClog(CheckPoint *checkpoint, TransactionId **xids, int *n
 			 * Overflowed. We won't be able to install the RunningTransactions
 			 * snapshot.
 			 */
-			elog(LOG, "too many running xacts to restore from the CLOG; oldestXid=%u oldestActiveXid=%u nextXid %u",
+			elog(LOG, "too many running xacts to restore from the CLOG; oldestXid=" NEON_XID_FORMAT " oldestActiveXid=" NEON_XID_FORMAT " nextXid " NEON_XID_FORMAT "",
 				 checkpoint->oldestXid, checkpoint->oldestActiveXid,
 				 XidFromFullTransactionId(checkpoint->nextXid));
 
@@ -380,13 +386,13 @@ RestoreRunningXactsFromClog(CheckPoint *checkpoint, TransactionId **xids, int *n
 	/* sanity check */
 	if (next_prepared_idx != n_prepared_xids)
 	{
-		elog(LOG, "prepared transaction ID %u was not visited in the CLOG scan, cannot restore running-xacts from CLOG",
+		elog(LOG, "prepared transaction ID " NEON_XID_FORMAT " was not visited in the CLOG scan, cannot restore running-xacts from CLOG",
 			 prepared_xids[next_prepared_idx]);
 		Assert(false);
 		goto fail;
 	}
    success:
-	elog(LOG, "restored %d running xacts by scanning the CLOG; oldestXid=%u oldestActiveXid=%u nextXid %u",
+	elog(LOG, "restored %d running xacts by scanning the CLOG; oldestXid=" NEON_XID_FORMAT " oldestActiveXid=" NEON_XID_FORMAT " nextXid " NEON_XID_FORMAT "",
 		 n_restored_xids, checkpoint->oldestXid, checkpoint->oldestActiveXid, XidFromFullTransactionId(checkpoint->nextXid));
 	*nxids = n_restored_xids;
 	*xids = restored_xids;

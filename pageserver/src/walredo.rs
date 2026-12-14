@@ -198,7 +198,7 @@ impl PostgresRedoManager {
 
             if rec_neon != batch_neon {
                 let result = if batch_neon {
-                    self.apply_batch_neon(key, lsn, img, &records[batch_start..i])
+                    self.apply_batch_neon(key, lsn, img, &records[batch_start..i], pg_version)
                 } else {
                     self.apply_batch_postgres(
                         key,
@@ -221,7 +221,7 @@ impl PostgresRedoManager {
         }
         // last batch
         if batch_neon {
-            self.apply_batch_neon(key, lsn, img, &records[batch_start..])
+            self.apply_batch_neon(key, lsn, img, &records[batch_start..], pg_version)
         } else {
             self.apply_batch_postgres(
                 key,
@@ -545,6 +545,7 @@ impl PostgresRedoManager {
         lsn: Lsn,
         base_img: Option<Bytes>,
         records: &[(Lsn, NeonWalRecord)],
+        pg_version: PgMajorVersion,
     ) -> Result<Bytes, Error> {
         let start_time = Instant::now();
 
@@ -559,7 +560,7 @@ impl PostgresRedoManager {
 
         // Apply all the WAL records in the batch
         for (record_lsn, record) in records.iter() {
-            self.apply_record_neon(key, &mut page, *record_lsn, record)?;
+            apply_neon::apply_in_neon(record, *record_lsn, key, &mut page, pg_version)?;
         }
         // Success!
         let duration = start_time.elapsed();
@@ -575,18 +576,6 @@ impl PostgresRedoManager {
         );
 
         Ok(page.freeze())
-    }
-
-    fn apply_record_neon(
-        &self,
-        key: Key,
-        page: &mut BytesMut,
-        record_lsn: Lsn,
-        record: &NeonWalRecord,
-    ) -> anyhow::Result<()> {
-        apply_neon::apply_in_neon(record, record_lsn, key, page)?;
-
-        Ok(())
     }
 }
 

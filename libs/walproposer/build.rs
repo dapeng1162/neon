@@ -12,6 +12,8 @@ const WALPROPOSER_PG_VERSION: &str = "v17";
 fn main() -> anyhow::Result<()> {
     // Tell cargo to invalidate the built crate whenever the wrapper changes
     println!("cargo:rerun-if-changed=bindgen_deps.h");
+    println!("cargo:rerun-if-env-changed=POSTGRES_INSTALL_DIR");
+    println!("cargo:rerun-if-env-changed=WALPROPOSER_LIB_DIR");
 
     let root_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
 
@@ -25,7 +27,9 @@ fn main() -> anyhow::Result<()> {
     };
 
     let pg_install_abs = std::fs::canonicalize(pg_install_dir)?;
-    let walproposer_lib_dir = root_path.join("build/walproposer-lib");
+    let walproposer_lib_dir = env::var_os("WALPROPOSER_LIB_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root_path.join("build/walproposer-lib"));
     let walproposer_lib_search_str = walproposer_lib_dir
         .to_str()
         .ok_or(anyhow!("Bad non-UTF path"))?;
@@ -39,8 +43,9 @@ fn main() -> anyhow::Result<()> {
     println!("cargo:rustc-link-lib=static=pgcommon");
     println!("cargo:rustc-link-search={walproposer_lib_search_str}");
 
-    // Rebuild crate when libwalproposer.a changes
-    println!("cargo:rerun-if-changed={walproposer_lib_search_str}/libwalproposer.a");
+    for library in ["libwalproposer.a", "libpgport.a", "libpgcommon.a"] {
+        println!("cargo:rerun-if-changed={walproposer_lib_search_str}/{library}");
+    }
 
     let pg_config_bin = pg_install_abs
         .join(WALPROPOSER_PG_VERSION)

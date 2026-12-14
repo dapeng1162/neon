@@ -34,7 +34,7 @@ use crate::metrics::{
     REMOVED_WAL_SEGMENTS, WAL_DISK_IO_ERRORS, WAL_STORAGE_OPERATION_SECONDS, WalStorageMetrics,
     time_io_closure,
 };
-use crate::state::TimelinePersistentState;
+use crate::state::{TimelinePersistentState, validate_wal_version};
 use crate::wal_backup::{WalBackup, read_object, remote_timeline_path};
 
 pub trait Storage {
@@ -171,6 +171,7 @@ impl PhysicalStorage {
         state: &TimelinePersistentState,
         no_sync: bool,
     ) -> Result<PhysicalStorage> {
+        let version = validate_wal_version(state.server.pg_version)?;
         let wal_seg_size = state.server.wal_seg_size as usize;
 
         // Find out where stored WAL ends, starting at commit_lsn which is a
@@ -182,8 +183,6 @@ impl PhysicalStorage {
         let write_lsn = if state.commit_lsn == Lsn(0) {
             Lsn(0)
         } else {
-            let version = PgMajorVersion::try_from(state.server.pg_version).unwrap();
-
             dispatch_pgversion!(
                 version,
                 pgv::xlog_utils::find_end_of_wal(
@@ -230,10 +229,7 @@ impl PhysicalStorage {
             write_record_lsn: write_lsn,
             flush_lsn,
             flush_record_lsn: flush_lsn,
-            decoder: WalStreamDecoder::new(
-                write_lsn,
-                PgMajorVersion::try_from(state.server.pg_version).unwrap(),
-            ),
+            decoder: WalStreamDecoder::new(write_lsn, version),
             file: None,
             pending_wal_truncation: true,
         })
@@ -416,13 +412,13 @@ impl Storage for PhysicalStorage {
     }
 
     async fn initialize_first_segment(&mut self, init_lsn: Lsn) -> Result<()> {
+        let major_pg_version = validate_wal_version(self.pg_version)?;
         let _timer = WAL_STORAGE_OPERATION_SECONDS
             .with_label_values(&["initialize_first_segment"])
             .start_timer();
 
         let segno = init_lsn.segment_number(self.wal_seg_size);
         let (mut file, _) = self.open_or_create(segno).await?;
-        let major_pg_version = PgMajorVersion::try_from(self.pg_version).unwrap();
         let wal_seg =
             postgres_ffi::generate_wal_segment(segno, self.system_id, major_pg_version, init_lsn)?;
         file.seek(SeekFrom::Start(0)).await?;
@@ -435,6 +431,7 @@ impl Storage for PhysicalStorage {
 
     /// Write WAL to disk.
     async fn write_wal(&mut self, startpos: Lsn, buf: &[u8]) -> Result<()> {
+        validate_wal_version(self.pg_version)?;
         // Disallow any non-sequential writes, which can result in gaps or overwrites.
         // If we need to move the pointer, use truncate_wal() instead.
         if self.write_lsn > startpos {
@@ -524,6 +521,7 @@ impl Storage for PhysicalStorage {
     /// Truncate written WAL by removing all WAL segments after the given LSN.
     /// end_pos must point to the end of the WAL record.
     async fn truncate_wal(&mut self, end_pos: Lsn) -> Result<()> {
+        validate_wal_version(self.pg_version)?;
         let _timer = WAL_STORAGE_OPERATION_SECONDS
             .with_label_values(&["truncate_wal"])
             .start_timer();
@@ -715,7 +713,7 @@ impl WalReader {
             wal_backup,
             local_start_lsn: state.local_start_lsn,
             timeline_start_lsn: state.timeline_start_lsn,
-            pg_version: PgMajorVersion::try_from(state.server.pg_version).unwrap(),
+            pg_version: validate_wal_version(state.server.pg_version)?,
             system_id: state.server.system_id,
             timeline_start_segment: None,
         })
@@ -870,4 +868,36 @@ pub fn wal_file_paths(
     let wal_file_path = timeline_dir.join(wal_file_name.clone());
     let wal_file_partial_path = timeline_dir.join(wal_file_name + ".partial");
     (wal_file_path, wal_file_partial_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use postgres_versioninfo::PgMajorVersion;
+
+    #[tokio::test]
+    async fn incompatible_format_cannot_modify_wal() -> anyhow::Result<()> {
+        let dir = camino_tempfile::tempdir()?;
+        let ttid = TenantTimelineId::empty();
+        let mut state = TimelinePersistentState::empty();
+        let mut storage = PhysicalStorage::new(&ttid, dir.path(), &state, true)?;
+        state.server.pg_version = PgVersionId::for_wal(
+            PgMajorVersion::PG17,
+            !state.server.pg_version.has_wide_xids(),
+        )?;
+        assert!(PhysicalStorage::new(&ttid, dir.path(), &state, true).is_err());
+
+        let (_, path) = wal_file_paths(dir.path(), 0, storage.wal_seg_size);
+        let original = [123u8; 128];
+        tokio::fs::write(&path, original).await?;
+        storage.pg_version = state.server.pg_version;
+        assert!(storage.initialize_first_segment(Lsn(8)).await.is_err());
+        assert!(storage.truncate_wal(Lsn(8)).await.is_err());
+        assert!(storage.pending_wal_truncation);
+        storage.pending_wal_truncation = false;
+        assert!(storage.write_wal(Lsn(8), &[0; 8]).await.is_err());
+        assert_eq!(storage.internal_state(), (Lsn(0), Lsn(0), Lsn(0), false));
+        assert_eq!(tokio::fs::read(path).await?, original);
+        Ok(())
+    }
 }

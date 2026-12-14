@@ -25,7 +25,7 @@
 //!
 use super::bindings::{ControlFileData, PG_CONTROL_FILE_SIZE};
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use bytes::{Bytes, BytesMut};
 
 /// Equivalent to sizeof(ControlFileData) in C
@@ -58,6 +58,20 @@ impl ControlFileData {
 
         // Use serde to deserialize the input as a ControlFileData struct.
         let controlfile = ControlFileData::des_prefix(buf)?;
+
+        if controlfile.catalog_version_no != super::bindings::CATALOG_VERSION_NO {
+            bail!(
+                "unexpected PostgreSQL catalog version {}",
+                controlfile.catalog_version_no
+            );
+        }
+        if controlfile.pg_control_version != super::bindings::PG_CONTROL_VERSION {
+            bail!(
+                "invalid pg_control ABI: expected {}, was {}",
+                super::bindings::PG_CONTROL_VERSION,
+                controlfile.pg_control_version
+            );
+        }
 
         // Check the CRC
         if expectedcrc != controlfile.crc {

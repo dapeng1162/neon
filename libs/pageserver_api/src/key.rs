@@ -433,11 +433,13 @@ impl Key {
 // SlruDir:
 // 01 kind     00000000 00000000 00   00000000
 //
+// Segment numbers use field3 = 1 + high 32 bits, field4 = low 32 bits.
+// This preserves existing keys and reserves field3 = 0 for SlruDir.
 // SlruSegBlock:
-// 01 kind     00000001 SEGNO    00   BLKNUM
+// 01 kind     HI+1     LO       00   BLKNUM
 //
 // SlruSegSize:
-// 01 kind     00000001 SEGNO    00   FFFFFFFF
+// 01 kind     HI+1     LO       00   FFFFFFFF
 //
 // TwoPhaseDir:
 // 02 00000000 00000000 00000000 00   00000000
@@ -605,11 +607,7 @@ pub fn rel_key_range(rel: RelTag) -> Range<Key> {
 pub fn slru_dir_to_key(kind: SlruKind) -> Key {
     Key {
         field1: 0x01,
-        field2: match kind {
-            SlruKind::Clog => 0x00,
-            SlruKind::MultiXactMembers => 0x01,
-            SlruKind::MultiXactOffsets => 0x02,
-        },
+        field2: kind as u32,
         field3: 0,
         field4: 0,
         field5: 0,
@@ -625,56 +623,45 @@ pub fn slru_dir_kind(key: &Key) -> Option<Result<SlruKind, u32>> {
         && key.field5 == 0
         && key.field6 == 0
     {
-        match key.field2 {
-            0 => Some(Ok(SlruKind::Clog)),
-            1 => Some(Ok(SlruKind::MultiXactMembers)),
-            2 => Some(Ok(SlruKind::MultiXactOffsets)),
-            x => Some(Err(x)),
-        }
+        Some(
+            u8::try_from(key.field2)
+                .ok()
+                .and_then(SlruKind::from_repr)
+                .ok_or(key.field2),
+        )
     } else {
         None
     }
 }
 
 #[inline(always)]
-pub fn slru_block_to_key(kind: SlruKind, segno: u32, blknum: BlockNumber) -> Key {
+pub fn slru_block_to_key(kind: SlruKind, segno: u64, blknum: BlockNumber) -> Key {
+    assert!(segno <= SlruKind::MAX_SEGNO);
     Key {
         field1: 0x01,
-        field2: match kind {
-            SlruKind::Clog => 0x00,
-            SlruKind::MultiXactMembers => 0x01,
-            SlruKind::MultiXactOffsets => 0x02,
-        },
-        field3: 1,
-        field4: segno,
+        field2: kind as u32,
+        field3: 1 + (segno >> 32) as u32,
+        field4: segno as u32,
         field5: 0,
         field6: blknum,
     }
 }
 
 #[inline(always)]
-pub fn slru_segment_size_to_key(kind: SlruKind, segno: u32) -> Key {
-    Key {
-        field1: 0x01,
-        field2: match kind {
-            SlruKind::Clog => 0x00,
-            SlruKind::MultiXactMembers => 0x01,
-            SlruKind::MultiXactOffsets => 0x02,
-        },
-        field3: 1,
-        field4: segno,
-        field5: 0,
-        field6: 0xffff_ffff,
-    }
+pub fn slru_segment_size_to_key(kind: SlruKind, segno: u64) -> Key {
+    slru_block_to_key(kind, segno, u32::MAX)
 }
 
 impl Key {
-    pub fn is_slru_segment_size_key(&self) -> bool {
+    fn is_slru_segment_key(&self) -> bool {
         self.field1 == 0x01
-            && self.field2 < 0x03
-            && self.field3 == 0x01
+            && self.field2 <= SlruKind::CsnLog as u32
+            && (1..=1 + (SlruKind::MAX_SEGNO >> 32) as u32).contains(&self.field3)
             && self.field5 == 0
-            && self.field6 == u32::MAX
+    }
+
+    pub fn is_slru_segment_size_key(&self) -> bool {
+        self.is_slru_segment_key() && self.field6 == u32::MAX
     }
 
     pub fn is_slru_dir_key(&self) -> bool {
@@ -683,28 +670,9 @@ impl Key {
 }
 
 #[inline(always)]
-pub fn slru_segment_key_range(kind: SlruKind, segno: u32) -> Range<Key> {
-    let field2 = match kind {
-        SlruKind::Clog => 0x00,
-        SlruKind::MultiXactMembers => 0x01,
-        SlruKind::MultiXactOffsets => 0x02,
-    };
-
-    Key {
-        field1: 0x01,
-        field2,
-        field3: 1,
-        field4: segno,
-        field5: 0,
-        field6: 0,
-    }..Key {
-        field1: 0x01,
-        field2,
-        field3: 1,
-        field4: segno,
-        field5: 1,
-        field6: 0,
-    }
+pub fn slru_segment_key_range(kind: SlruKind, segno: u64) -> Range<Key> {
+    let start = slru_block_to_key(kind, segno, 0);
+    start..Key { field5: 1, ..start }
 }
 
 //-- Section 03: pg_twophase
@@ -880,29 +848,16 @@ impl Key {
     }
 
     #[inline(always)]
-    pub fn to_slru_block(self) -> anyhow::Result<(SlruKind, u32, BlockNumber)> {
-        Ok(match self.field1 {
-            0x01 => {
-                let kind = match self.field2 {
-                    0x00 => SlruKind::Clog,
-                    0x01 => SlruKind::MultiXactMembers,
-                    0x02 => SlruKind::MultiXactOffsets,
-                    _ => anyhow::bail!("unrecognized slru kind 0x{:02x}", self.field2),
-                };
-                let segno = self.field4;
-                let blknum = self.field6;
-
-                (kind, segno, blknum)
-            }
-            _ => anyhow::bail!("unexpected value kind 0x{:02x}", self.field1),
-        })
+    pub fn to_slru_block(self) -> anyhow::Result<(SlruKind, u64, BlockNumber)> {
+        anyhow::ensure!(self.is_slru_block_key(), "invalid SLRU block key {self}");
+        let kind = SlruKind::from_repr(self.field2 as u8).expect("validated SLRU kind");
+        let segno = (u64::from(self.field3 - 1) << 32) | u64::from(self.field4);
+        Ok((kind, segno, self.field6))
     }
 
     #[inline(always)]
     pub fn is_slru_block_key(self) -> bool {
-        self.field1 == 0x01                // SLRU-related
-        && self.field3 == 0x00000001   // but not SlruDir
-        && self.field6 != 0xffffffff // and not SlruSegSize
+        self.is_slru_segment_key() && self.field6 != u32::MAX
     }
 
     #[inline(always)]
@@ -1008,4 +963,62 @@ mod tests {
         Key::from_i128(0x7FFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF);
         // TODO: put this key into the system and see if anything breaks.
     }
+}
+
+#[test]
+fn slru_wide_segments_do_not_alias_legacy_keys() {
+    let legacy = slru_block_to_key(SlruKind::Clog, 7, 5);
+    assert_eq!((legacy.field2, legacy.field3, legacy.field4), (0, 1, 7));
+    let mut last = None;
+    for kind in [SlruKind::Clog, SlruKind::CsnLog] {
+        for segno in [
+            0,
+            7,
+            u64::from(u32::MAX),
+            1 << 32,
+            (1 << 32) + 7,
+            SlruKind::MAX_SEGNO,
+        ] {
+            let block = slru_block_to_key(kind, segno, 5);
+            let size = slru_segment_size_to_key(kind, segno);
+            let range = slru_segment_key_range(kind, segno);
+            assert_eq!(Key::from_compact(block.to_compact()), block);
+            assert_eq!(block.to_slru_block().unwrap(), (kind, segno, 5));
+            assert!(range.contains(&block) && range.contains(&size));
+            assert!(size.is_slru_segment_size_key());
+            assert!(!size.is_slru_block_key());
+            assert!(block > slru_dir_to_key(kind));
+            if let Some(end) = last {
+                assert!(end <= range.start);
+            }
+            last = Some(range.end);
+        }
+    }
+}
+
+#[test]
+fn slru_segment_names_match_pg_directories() {
+    use SlruKind::*;
+    for (kind, wide) in [
+        (Clog, false),
+        (MultiXactMembers, false),
+        (MultiXactOffsets, true),
+    ] {
+        assert_eq!(kind.parse_segment(wide, "0000"), Some(0));
+        assert_eq!(kind.parse_segment(wide, "10000"), Some(1 << 16));
+        assert_eq!(kind.parse_segment(wide, "FFFFFF"), Some(0xFFFFFF));
+        assert!(!kind.valid_segment(wide, 1 << 24));
+        assert_eq!(kind.parse_segment(wide, "000000000000000"), None);
+    }
+    for kind in [Clog, CsnLog] {
+        assert_eq!(kind.parse_segment(true, "000000100000000"), Some(1 << 32));
+        assert_eq!(
+            kind.parse_segment(true, "FFFFFFFFFFFFFFF"),
+            Some(SlruKind::MAX_SEGNO)
+        );
+        assert!(!kind.valid_segment(true, 1 << 60));
+        assert_eq!(kind.parse_segment(true, "0000"), None);
+        assert_eq!(kind.parse_segment(true, "00000000000000f"), None);
+    }
+    assert!(!CsnLog.valid_segment(false, 0));
 }

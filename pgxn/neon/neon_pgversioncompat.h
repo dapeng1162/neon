@@ -9,6 +9,12 @@
 #include "fmgr.h"
 #include "storage/buf_internals.h"
 
+#ifdef NEON_XID64
+#define NEON_XID_FORMAT UINT64_FORMAT
+#else
+#define NEON_XID_FORMAT "%u"
+#endif
+
 #if PG_MAJORVERSION_NUM < 16
 typedef PGAlignedBlock PGIOAlignedBlock;
 #endif

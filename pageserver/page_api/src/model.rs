@@ -718,22 +718,41 @@ impl From<GetRelSizeResponse> for proto::GetRelSizeResponse {
 pub struct GetSlruSegmentRequest {
     pub read_lsn: ReadLsn,
     pub kind: SlruKind,
-    pub segno: u32,
+    pub segno: u64,
+}
+
+// Both u32 and u64 are encoded as protobuf varints. Otherwise a legacy
+// receiver could legally decode the low 32 bits and fetch an unrelated page.
+const SLRU_WIDE_KIND: u32 = 1 << 8;
+
+fn slru_wire_kind(kind: SlruKind, segno: u64) -> u32 {
+    if kind == SlruKind::CsnLog || segno > u64::from(u32::MAX) {
+        kind as u32 | SLRU_WIDE_KIND
+    } else {
+        kind as u32
+    }
 }
 
 impl TryFrom<proto::GetSlruSegmentRequest> for GetSlruSegmentRequest {
     type Error = ProtocolError;
 
     fn try_from(pb: proto::GetSlruSegmentRequest) -> Result<Self, Self::Error> {
+        let kind = u8::try_from(pb.kind & !SLRU_WIDE_KIND)
+            .ok()
+            .and_then(SlruKind::from_repr)
+            .ok_or_else(|| ProtocolError::invalid("slru_kind", pb.kind))?;
+        if pb.kind != slru_wire_kind(kind, pb.segno) {
+            return Err(ProtocolError::invalid("slru_kind", pb.kind));
+        }
+        if !kind.valid_segment(true, pb.segno) {
+            return Err(ProtocolError::invalid("segno", pb.segno));
+        }
         Ok(Self {
             read_lsn: pb
                 .read_lsn
                 .ok_or(ProtocolError::Missing("read_lsn"))?
                 .try_into()?,
-            kind: u8::try_from(pb.kind)
-                .ok()
-                .and_then(SlruKind::from_repr)
-                .ok_or_else(|| ProtocolError::invalid("slru_kind", pb.kind))?,
+            kind,
             segno: pb.segno,
         })
     }
@@ -743,7 +762,7 @@ impl From<GetSlruSegmentRequest> for proto::GetSlruSegmentRequest {
     fn from(request: GetSlruSegmentRequest) -> Self {
         Self {
             read_lsn: Some(request.read_lsn.into()),
-            kind: request.kind as u32,
+            kind: slru_wire_kind(request.kind, request.segno),
             segno: request.segno,
         }
     }
@@ -770,6 +789,54 @@ impl From<GetSlruSegmentResponse> for proto::GetSlruSegmentResponse {
 
 // SlruKind is defined in pageserver_api::reltag.
 pub type SlruKind = pageserver_api::reltag::SlruKind;
+
+#[test]
+fn slru_request_segment_width() {
+    use prost::Message;
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyRequest {
+        #[prost(message, optional, tag = "1")]
+        read_lsn: Option<proto::ReadLsn>,
+        #[prost(uint32, tag = "2")]
+        kind: u32,
+        #[prost(uint32, tag = "3")]
+        segno: u32,
+    }
+    for (kind, segno) in [
+        (SlruKind::Clog, u64::from(u32::MAX)),
+        (SlruKind::Clog, 1_u64 << 32),
+        (SlruKind::CsnLog, 3),
+        (SlruKind::CsnLog, SlruKind::MAX_SEGNO),
+        (SlruKind::MultiXactMembers, 0xffffff),
+    ] {
+        let msg = proto::GetSlruSegmentRequest::from(GetSlruSegmentRequest {
+            read_lsn: ReadLsn {
+                request_lsn: Lsn(16),
+                not_modified_since_lsn: None,
+            },
+            kind,
+            segno,
+        });
+        let wire = msg.encode_to_vec();
+        let old = LegacyRequest::decode(&wire[..]).unwrap();
+        if segno > u64::from(u32::MAX) || kind == SlruKind::CsnLog {
+            // This is the kind conversion performed by old servers.
+            assert!(u8::try_from(old.kind).is_err());
+        } else {
+            assert_eq!(old.kind, kind as u32);
+            assert_eq!(u64::from(old.segno), segno);
+            assert_eq!(old.encode_to_vec(), wire);
+        }
+        let mut decoded = proto::GetSlruSegmentRequest::decode(&wire[..]).unwrap();
+        let req = GetSlruSegmentRequest::try_from(decoded).unwrap();
+        assert_eq!((req.kind, req.segno), (kind, segno));
+        decoded.kind ^= SLRU_WIDE_KIND;
+        assert!(GetSlruSegmentRequest::try_from(decoded).is_err());
+        decoded.kind ^= SLRU_WIDE_KIND;
+        decoded.segno = u64::MAX;
+        assert!(GetSlruSegmentRequest::try_from(decoded).is_err());
+    }
+}
 
 /// Acquires or extends a lease on the given LSN. This guarantees that the Pageserver won't garbage
 /// collect the LSN until the lease expires.

@@ -18,7 +18,9 @@ use utils::crashsafe::durable_rename;
 use crate::control_file_upgrade::{downgrade_v10_to_v9, upgrade_control_file};
 use crate::metrics::PERSIST_CONTROL_FILE_SECONDS;
 use crate::metrics::WAL_DISK_IO_ERRORS;
-use crate::state::{EvictionState, TimelinePersistentState};
+use crate::state::{
+    EvictionState, TimelinePersistentState, check_wal_versions, validate_wal_version,
+};
 
 pub const SK_MAGIC: u32 = 0xcafeceefu32;
 pub const SK_FORMAT_VERSION: u32 = 10;
@@ -98,12 +100,13 @@ impl FileStorage {
             );
         }
         let version = ReadBytesExt::read_u32::<LittleEndian>(buf)?;
-        if version == SK_FORMAT_VERSION {
-            let res = TimelinePersistentState::des(buf)?;
-            return Ok(res);
-        }
-        // try to upgrade
-        upgrade_control_file(buf, version)
+        let state = if version == SK_FORMAT_VERSION {
+            TimelinePersistentState::des(buf)?
+        } else {
+            upgrade_control_file(buf, version)?
+        };
+        validate_wal_version(state.server.pg_version)?;
+        Ok(state)
     }
 
     /// Load control file from given directory.
@@ -132,6 +135,16 @@ impl FileStorage {
             .read_to_end(&mut buf)
             .context("failed to read control file")?;
 
+        Self::parse_control_file(&buf).with_context(|| {
+            format!(
+                "while reading control file {}",
+                control_file_path.as_ref().display()
+            )
+        })
+    }
+
+    pub(crate) fn parse_control_file(buf: &[u8]) -> Result<TimelinePersistentState> {
+        ensure!(buf.len() >= CHECKSUM_SIZE, "short safekeeper control file");
         let calculated_checksum = crc32c::crc32c(&buf[..buf.len() - CHECKSUM_SIZE]);
 
         let expected_checksum_bytes: &[u8; CHECKSUM_SIZE] =
@@ -146,14 +159,7 @@ impl FileStorage {
             )
         );
 
-        let state = FileStorage::deser_sk_state(&mut &buf[..buf.len() - CHECKSUM_SIZE])
-            .with_context(|| {
-                format!(
-                    "while reading control file {}",
-                    control_file_path.as_ref().display(),
-                )
-            })?;
-        Ok(state)
+        FileStorage::deser_sk_state(&mut &buf[..buf.len() - CHECKSUM_SIZE])
     }
 }
 
@@ -167,6 +173,7 @@ impl Deref for FileStorage {
 
 impl TimelinePersistentState {
     pub(crate) fn write_to_buf(&self) -> Result<Vec<u8>> {
+        validate_wal_version(self.server.pg_version)?;
         let mut buf: Vec<u8> = Vec::new();
         WriteBytesExt::write_u32::<LittleEndian>(&mut buf, SK_MAGIC)?;
 
@@ -193,6 +200,8 @@ impl TimelinePersistentState {
 impl Storage for FileStorage {
     /// Persists state durably to the underlying storage.
     async fn persist(&mut self, s: &TimelinePersistentState) -> Result<()> {
+        check_wal_versions(self.state.server.pg_version, s.server.pg_version)?;
+        let buf = s.write_to_buf()?;
         // start timer for metrics
         let _timer = PERSIST_CONTROL_FILE_SECONDS.start_timer();
         // write data to safekeeper.control.partial
@@ -206,8 +215,6 @@ impl Storage for FileStorage {
                 &control_partial_path
             )
         })?;
-
-        let buf: Vec<u8> = s.write_to_buf()?;
 
         control_partial.write_all(&buf).await.with_context(|| {
             /* BEGIN_HADRON */
@@ -250,6 +257,64 @@ mod test {
     const NO_SYNC: bool = true;
 
     #[tokio::test]
+    async fn reject_cross_format_create_persist_and_restart() -> anyhow::Result<()> {
+        use postgres_versioninfo::{PgMajorVersion, PgVersionId};
+        use utils::id::TenantTimelineId;
+
+        let tempdir = camino_tempfile::tempdir()?;
+        let good = TimelinePersistentState::empty();
+        let mut other = good.clone();
+        other.server.pg_version = PgVersionId::for_wal(
+            PgMajorVersion::PG17,
+            !good.server.pg_version.has_wide_xids(),
+        )?;
+        other.server.wal_seg_size = postgres_ffi::WAL_SEGMENT_SIZE as u32;
+        let ttid = TenantTimelineId::new(good.tenant_id, good.timeline_id);
+        assert!(
+            TimelinePersistentState::new(
+                &ttid,
+                other.mconf.clone(),
+                other.server.clone(),
+                Lsn(16),
+                Lsn(16)
+            )
+            .is_err()
+        );
+        assert!(
+            FileStorage::create_new(tempdir.path(), other.clone(), NO_SYNC)
+                .await
+                .is_err()
+        );
+        assert!(std::fs::read_dir(tempdir.path())?.next().is_none());
+
+        let mut storage = FileStorage::create_new(tempdir.path(), good.clone(), NO_SYNC).await?;
+        let original_bytes = fs::read(tempdir.path().join(CONTROL_FILE_NAME)).await?;
+        assert!(storage.persist(&other).await.is_err());
+        assert_eq!(
+            fs::read(tempdir.path().join(CONTROL_FILE_NAME)).await?,
+            original_bytes
+        );
+        assert_eq!(
+            FileStorage::load_control_file_from_dir(tempdir.path())?
+                .server
+                .pg_version,
+            good.server.pg_version
+        );
+        assert!(!tempdir.path().join(CONTROL_FILE_NAME_PARTIAL).exists());
+
+        // A valid checksum cannot make another build's control file readable.
+        let mut buf = SK_MAGIC.to_le_bytes().to_vec();
+        buf.extend_from_slice(&SK_FORMAT_VERSION.to_le_bytes());
+        other.ser_into(&mut buf)?;
+        buf.extend_from_slice(&crc32c::crc32c(&buf).to_le_bytes());
+        fs::write(tempdir.path().join(CONTROL_FILE_NAME), &buf).await?;
+        let error = FileStorage::load_control_file_from_dir(tempdir.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("incompatible PostgreSQL WAL format"));
+        assert!(FileStorage::parse_control_file(&[0, 0, 0]).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_read_write_safekeeper_state() -> anyhow::Result<()> {
         let tempdir = camino_tempfile::tempdir()?;
         let mut state = TimelinePersistentState::empty();
@@ -288,7 +353,7 @@ mod test {
 
         // Loading the file should fail checksum validation.
         if let Err(err) = FileStorage::load_control_file_from_dir(tempdir.path()) {
-            assert!(err.to_string().contains("control file checksum mismatch"))
+            assert!(format!("{err:#}").contains("control file checksum mismatch"))
         } else {
             panic!("expected checksum error")
         }

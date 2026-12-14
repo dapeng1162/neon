@@ -12,6 +12,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "access/xact.h"
+#ifdef NEON_XID64
+#include "access/csnlog.h"
+#endif
 #include "access/xlog.h"
 #include "access/xlogdefs.h"
 #include "access/xlogutils.h"
@@ -49,6 +52,7 @@
 
 #include "libpqwalproposer.h"
 #include "neon.h"
+#include "neon_pgversioncompat.h"
 #include "neon_perf_counters.h"
 #include "neon_walreader.h"
 #include "walproposer.h"
@@ -82,6 +86,23 @@ static uint64 kRateLimitMaxBatchUSecs = 300 * USECS_PER_SEC;
 /* Set to true in the walproposer bgw. */
 static bool am_walproposer;
 static WalproposerShmemState *walprop_shared;
+#ifdef NEON_XID64
+/* Separate allocation keeps the Rust walproposer library's C ABI unchanged. */
+static pg_atomic_uint64 *csn_quorum_lsn;
+/* Sticky across SIGHUP. The postmaster passes its choice to new workers. */
+static bool csn_quorum_required;
+
+static XLogRecPtr
+neon_csn_durable_lsn(void)
+{
+	/* A missing acceptor list must never turn a compute into a local server. */
+	if (!csn_quorum_required)
+		return GetFlushRecPtr(NULL);
+	if (csn_quorum_lsn == NULL)
+		return InvalidXLogRecPtr;
+	return pg_atomic_read_u64(csn_quorum_lsn);
+}
+#endif
 static WalProposerConfig walprop_config;
 static XLogRecPtr sentPtr = InvalidXLogRecPtr;
 static const walproposer_api walprop_pg;
@@ -211,6 +232,12 @@ pg_init_walproposer(void)
 		return;
 
 	nwp_register_gucs();
+#ifdef NEON_XID64
+	/* These IDs are PGC_POSTMASTER. Include replicas before promotion. */
+	if ((neon_tenant && *neon_tenant) || (neon_timeline && *neon_timeline))
+		csn_quorum_required = true;
+	csn_durable_lsn_hook = neon_csn_durable_lsn;
+#endif
 
 	delay_backend_us = &startup_backpressure_wrap;
 	PrevProcessInterruptsCallback = ProcessInterruptsCallback;
@@ -400,6 +427,10 @@ assign_neon_safekeepers(const char *newval, void *extra)
 	char	   *newval_copy;
 	char	   *oldval;
 
+#ifdef NEON_XID64
+	if (newval && *newval)
+		csn_quorum_required = true;
+#endif
 	if (newval && *newval != '\0' && UsedShmemSegAddr && walprop_shared && RecoveryInProgress())
 		walprop_shared->replica_promote = true;
 
@@ -582,6 +613,12 @@ WalproposerShmemInit(void)
 {
 	bool		found;
 
+#ifdef NEON_XID64
+	csn_quorum_lsn = ShmemInitStruct("Neon CSN quorum LSN",
+									 sizeof(pg_atomic_uint64), &found);
+	if (!found)
+		pg_atomic_init_u64(csn_quorum_lsn, InvalidXLogRecPtr);
+#endif
 	walprop_shared = ShmemInitStruct("Walproposer shared state",
 									 sizeof(WalproposerShmemState),
 									 &found);
@@ -714,6 +751,9 @@ void
 WalproposerShmemRequest(void)
 {
 	RequestAddinShmemSpace(WalproposerShmemSize());
+#ifdef NEON_XID64
+	RequestAddinShmemSpace(MAXALIGN(sizeof(pg_atomic_uint64)));
+#endif
 }
 
 WalproposerShmemState *
@@ -2175,6 +2215,10 @@ walprop_pg_process_safekeeper_feedback(WalProposer *wp, Safekeeper *sk)
 	if (wp->commitLsn > standby_flush_lsn)
 	{
 		standby_flush_lsn = wp->commitLsn;
+#ifdef NEON_XID64
+		if (csn_quorum_lsn != NULL)	/* excludes --sync-safekeepers */
+			pg_atomic_write_u64(csn_quorum_lsn, standby_flush_lsn);
+#endif
 		needToAdvanceSlot = true;
 	}
 
@@ -2219,7 +2263,7 @@ walprop_pg_process_safekeeper_feedback(WalProposer *wp, Safekeeper *sk)
 		if (FullTransactionIdPrecedes(next_xid, catalog_xmin))
 			catalog_xmin = next_xid;
 		agg_hs_feedback = hsFeedback;
-		elog(DEBUG2, "ProcessStandbyHSFeedback(xmin=%d, catalog_xmin=%d", XidFromFullTransactionId(hsFeedback.xmin), XidFromFullTransactionId(hsFeedback.catalog_xmin));
+		elog(DEBUG2, "ProcessStandbyHSFeedback(xmin=" NEON_XID_FORMAT ", catalog_xmin=" NEON_XID_FORMAT ")", XidFromFullTransactionId(hsFeedback.xmin), XidFromFullTransactionId(hsFeedback.catalog_xmin));
 		ProcessStandbyHSFeedback(hsFeedback.ts,
 								 XidFromFullTransactionId(xmin),
 								 EpochFromFullTransactionId(xmin),

@@ -54,9 +54,9 @@ pub async fn handle_request(
     let conf = &global_timelines.get_global_config();
     let ttid = request.destination_ttid;
 
-    let (_tmp_dir, tli_dir_path) = create_temp_timeline_dir(conf, ttid).await?;
-
     let (mem_state, state) = source_tli.get_state().await;
+    crate::state::validate_wal_version(state.server.pg_version)?;
+    let (_tmp_dir, tli_dir_path) = create_temp_timeline_dir(conf, ttid).await?;
     let start_lsn = state.timeline_start_lsn;
     if start_lsn == Lsn::INVALID {
         bail!("timeline is not initialized");

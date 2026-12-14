@@ -34,7 +34,7 @@ use postgres_ffi::walrecord::{
     XlMultiXactCreate, XlMultiXactTruncate, XlRelmapUpdate, XlReploriginDrop, XlReploriginSet,
     XlSmgrTruncate, XlXactParsedRecord,
 };
-use postgres_ffi::{Oid, TransactionId};
+use postgres_ffi::{Oid, WalXid};
 use serde::{Deserialize, Serialize};
 use utils::lsn::Lsn;
 
@@ -59,8 +59,8 @@ pub enum FlushUncommittedRecords {
 
 /// A batch of interpreted WAL records
 #[derive(Serialize, Deserialize)]
-pub struct InterpretedWalRecords {
-    pub records: Vec<InterpretedWalRecord>,
+pub struct InterpretedWalRecords<Xid = WalXid> {
+    pub records: Vec<InterpretedWalRecord<Xid>>,
     // Start LSN of the next record after the batch.
     // Note that said record may not belong to the current shard.
     pub next_record_lsn: Lsn,
@@ -72,10 +72,10 @@ pub struct InterpretedWalRecords {
 
 /// An interpreted Postgres WAL record, ready to be handled by the pageserver
 #[derive(Serialize, Deserialize, Clone)]
-pub struct InterpretedWalRecord {
+pub struct InterpretedWalRecord<Xid = WalXid> {
     /// Optional metadata record - may cause writes to metadata keys
     /// in the storage engine
-    pub metadata_record: Option<MetadataRecord>,
+    pub metadata_record: Option<MetadataRecord<Xid>>,
     /// A pre-serialized batch along with the required metadata for ingestion
     /// by the pageserver
     pub batch: SerializedValueBatch,
@@ -89,7 +89,7 @@ pub struct InterpretedWalRecord {
     /// records require reading data blocks while ingesting, hence the need to flush.
     pub flush_uncommitted: FlushUncommittedRecords,
     /// Transaction id of the original PG WAL record
-    pub xid: TransactionId,
+    pub xid: Xid,
 }
 
 impl InterpretedWalRecord {
@@ -115,18 +115,18 @@ impl InterpretedWalRecord {
 /// The interpreted part of the Postgres WAL record which requires metadata
 /// writes to the underlying storage engine.
 #[derive(Clone, Serialize, Deserialize)]
-pub enum MetadataRecord {
+pub enum MetadataRecord<Xid = WalXid> {
     Heapam(HeapamRecord),
     Neonrmgr(NeonrmgrRecord),
     Smgr(SmgrRecord),
     Dbase(DbaseRecord),
-    Clog(ClogRecord),
-    Xact(XactRecord),
-    MultiXact(MultiXactRecord),
+    Clog(ClogRecord<Xid>),
+    Xact(XactRecord<Xid>),
+    MultiXact(MultiXactRecord<Xid>),
     Relmap(RelmapRecord),
     Xlog(XlogRecord),
     LogicalMessage(LogicalMessageRecord),
-    Standby(StandbyRecord),
+    Standby(StandbyRecord<Xid>),
     Replorigin(ReploriginRecord),
 }
 
@@ -180,52 +180,55 @@ pub struct DbaseDrop {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub enum ClogRecord {
-    ZeroPage(ClogZeroPage),
-    Truncate(ClogTruncate),
+pub enum ClogRecord<Xid = WalXid> {
+    ZeroPage(ClogZeroPage<Xid>),
+    Truncate(ClogTruncate<Xid>),
+    CsnZeroPage(ClogZeroPage<Xid>),
+    CsnPublish(Lsn),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct ClogZeroPage {
-    pub segno: u32,
+pub struct ClogZeroPage<Xid = WalXid> {
+    pub segno: Xid,
     pub rpageno: u32,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct ClogTruncate {
-    pub pageno: u32,
-    pub oldest_xid: TransactionId,
+pub struct ClogTruncate<Xid = WalXid> {
+    pub pageno: Xid,
+    pub oldest_xid: Xid,
     pub oldest_xid_db: Oid,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub enum XactRecord {
-    Commit(XactCommon),
-    Abort(XactCommon),
-    CommitPrepared(XactCommon),
-    AbortPrepared(XactCommon),
-    Prepare(XactPrepare),
+pub enum XactRecord<Xid = WalXid> {
+    Commit(XactCommon<Xid>),
+    Abort(XactCommon<Xid>),
+    CommitPrepared(XactCommon<Xid>),
+    AbortPrepared(XactCommon<Xid>),
+    Prepare(XactPrepare<Xid>),
+    Assignment { max_xid: Xid },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct XactCommon {
-    pub parsed: XlXactParsedRecord,
+pub struct XactCommon<Xid = WalXid> {
+    pub parsed: XlXactParsedRecord<Xid>,
     pub origin_id: u16,
     // Fields below are only used for logging
-    pub xl_xid: TransactionId,
+    pub xl_xid: Xid,
     pub lsn: Lsn,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct XactPrepare {
-    pub xl_xid: TransactionId,
+pub struct XactPrepare<Xid = WalXid> {
+    pub xl_xid: Xid,
     pub data: Bytes,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub enum MultiXactRecord {
+pub enum MultiXactRecord<Xid = WalXid> {
     ZeroPage(MultiXactZeroPage),
-    Create(XlMultiXactCreate),
+    Create(XlMultiXactCreate<Xid>),
     Truncate(XlMultiXactTruncate),
 }
 
@@ -273,13 +276,14 @@ pub struct PutLogicalMessage {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub enum StandbyRecord {
-    RunningXacts(StandbyRunningXacts),
+pub enum StandbyRecord<Xid = WalXid> {
+    RunningXacts(StandbyRunningXacts<Xid>),
+    RunningXacts64 { oldest: Xid, next: Xid },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct StandbyRunningXacts {
-    pub oldest_running_xid: TransactionId,
+pub struct StandbyRunningXacts<Xid = WalXid> {
+    pub oldest_running_xid: Xid,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

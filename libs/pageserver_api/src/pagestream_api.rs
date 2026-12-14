@@ -4,10 +4,11 @@
 
 use std::io::{BufRead, Read};
 
-use crate::reltag::RelTag;
+use crate::reltag::{RelTag, SlruKind};
 
 use byteorder::{BigEndian, ReadBytesExt};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use postgres_ffi_types::constants::SLRU_PAGES_PER_SEGMENT;
 use utils::lsn::Lsn;
 
 /// Block size.
@@ -50,6 +51,7 @@ enum PagestreamFeMessageTag {
     GetPage = 2,
     DbSize = 3,
     GetSlruSegment = 4,
+    GetSlruSegment64 = 5,
     /* future tags above this line */
     /// For testing purposes, not available in production.
     #[cfg(feature = "testing")]
@@ -65,6 +67,7 @@ enum PagestreamBeMessageTag {
     Error = 103,
     DbSize = 104,
     GetSlruSegment = 105,
+    GetSlruSegment64 = 106,
     /* future tags above this line */
     /// For testing purposes, not available in production.
     #[cfg(feature = "testing")]
@@ -80,6 +83,7 @@ impl TryFrom<u8> for PagestreamFeMessageTag {
             2 => Ok(PagestreamFeMessageTag::GetPage),
             3 => Ok(PagestreamFeMessageTag::DbSize),
             4 => Ok(PagestreamFeMessageTag::GetSlruSegment),
+            5 => Ok(PagestreamFeMessageTag::GetSlruSegment64),
             #[cfg(feature = "testing")]
             99 => Ok(PagestreamFeMessageTag::Test),
             _ => Err(value),
@@ -97,6 +101,7 @@ impl TryFrom<u8> for PagestreamBeMessageTag {
             103 => Ok(PagestreamBeMessageTag::Error),
             104 => Ok(PagestreamBeMessageTag::DbSize),
             105 => Ok(PagestreamBeMessageTag::GetSlruSegment),
+            106 => Ok(PagestreamBeMessageTag::GetSlruSegment64),
             #[cfg(feature = "testing")]
             199 => Ok(PagestreamBeMessageTag::Test),
             _ => Err(value),
@@ -177,7 +182,41 @@ pub struct PagestreamDbSizeRequest {
 pub struct PagestreamGetSlruSegmentRequest {
     pub hdr: PagestreamRequest,
     pub kind: u8,
-    pub segno: u32,
+    pub segno: u64,
+}
+
+impl PagestreamGetSlruSegmentRequest {
+    // Keep the original 4/105 framing for existing segments. A server can
+    // derive the response tag from a validated request, including for V2.
+    fn wide(&self) -> bool {
+        self.kind == SlruKind::CsnLog as u8 || self.segno > u64::from(u32::MAX)
+    }
+
+    fn response_tag(&self) -> u8 {
+        if self.wide() {
+            PagestreamBeMessageTag::GetSlruSegment64 as u8
+        } else {
+            PagestreamBeMessageTag::GetSlruSegment as u8
+        }
+    }
+
+    fn validate(&self, wide: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(wide == self.wide(), "wrong SLRU segment number width");
+        let kind =
+            SlruKind::from_repr(self.kind).ok_or_else(|| anyhow::anyhow!("invalid SLRU kind"))?;
+        // The server checks the actual timeline after routing the request.
+        anyhow::ensure!(kind.valid_segment(true, self.segno), "invalid SLRU segment");
+        Ok(())
+    }
+
+    fn put_segment(&self, bytes: &mut BytesMut) {
+        bytes.put_u8(self.kind);
+        if self.wide() {
+            bytes.put_u64(self.segno);
+        } else {
+            bytes.put_u32(self.segno as u32);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -280,12 +319,15 @@ impl PagestreamFeMessage {
             }
 
             Self::GetSlruSegment(req) => {
-                bytes.put_u8(PagestreamFeMessageTag::GetSlruSegment as u8);
+                bytes.put_u8(if req.wide() {
+                    PagestreamFeMessageTag::GetSlruSegment64 as u8
+                } else {
+                    PagestreamFeMessageTag::GetSlruSegment as u8
+                });
                 bytes.put_u64(req.hdr.reqid);
                 bytes.put_u64(req.hdr.request_lsn.0);
                 bytes.put_u64(req.hdr.not_modified_since.0);
-                bytes.put_u8(req.kind);
-                bytes.put_u32(req.segno);
+                req.put_segment(&mut bytes);
             }
             #[cfg(feature = "testing")]
             Self::Test(req) => {
@@ -384,17 +426,27 @@ impl PagestreamFeMessage {
                     dbnode: body.read_u32::<BigEndian>()?,
                 }))
             }
-            PagestreamFeMessageTag::GetSlruSegment => Ok(PagestreamFeMessage::GetSlruSegment(
-                PagestreamGetSlruSegmentRequest {
+            PagestreamFeMessageTag::GetSlruSegment | PagestreamFeMessageTag::GetSlruSegment64 => {
+                let wide = msg_tag == PagestreamFeMessageTag::GetSlruSegment64 as u8;
+                let req = PagestreamGetSlruSegmentRequest {
                     hdr: PagestreamRequest {
                         reqid,
                         request_lsn,
                         not_modified_since,
                     },
                     kind: body.read_u8()?,
-                    segno: body.read_u32::<BigEndian>()?,
-                },
-            )),
+                    segno: if wide {
+                        body.read_u64::<BigEndian>()?
+                    } else {
+                        u64::from(body.read_u32::<BigEndian>()?)
+                    },
+                };
+                req.validate(wide)?;
+                // Each request occupies one CopyData frame. A mislabeled
+                // 64-bit number must never be read as its upper 32 bits.
+                anyhow::ensure!(body.read(&mut [0])? == 0, "trailing SLRU request bytes");
+                Ok(PagestreamFeMessage::GetSlruSegment(req))
+            }
             #[cfg(feature = "testing")]
             PagestreamFeMessageTag::Test => Ok(PagestreamFeMessage::Test(PagestreamTestRequest {
                 hdr: PagestreamRequest {
@@ -448,7 +500,7 @@ impl PagestreamBeMessage {
                     }
 
                     Self::GetSlruSegment(resp) => {
-                        bytes.put_u8(Tag::GetSlruSegment as u8);
+                        bytes.put_u8(resp.req.response_tag());
                         bytes.put_u32((resp.segment.len() / BLCKSZ) as u32);
                         bytes.put(&resp.segment[..]);
                     }
@@ -520,12 +572,11 @@ impl PagestreamBeMessage {
                     }
 
                     Self::GetSlruSegment(resp) => {
-                        bytes.put_u8(Tag::GetSlruSegment as u8);
+                        bytes.put_u8(resp.req.response_tag());
                         bytes.put_u64(resp.req.hdr.reqid);
                         bytes.put_u64(resp.req.hdr.request_lsn.0);
                         bytes.put_u64(resp.req.hdr.not_modified_since.0);
-                        bytes.put_u8(resp.req.kind);
-                        bytes.put_u32(resp.req.segno);
+                        resp.req.put_segment(&mut bytes);
                         bytes.put_u32((resp.segment.len() / BLCKSZ) as u32);
                         bytes.put(&resp.segment[..]);
                     }
@@ -661,27 +712,37 @@ impl PagestreamBeMessage {
                         db_size,
                     })
                 }
-                Tag::GetSlruSegment => {
+                Tag::GetSlruSegment | Tag::GetSlruSegment64 => {
                     let reqid = buf.read_u64::<BigEndian>()?;
                     let request_lsn = Lsn(buf.read_u64::<BigEndian>()?);
                     let not_modified_since = Lsn(buf.read_u64::<BigEndian>()?);
                     let kind = buf.read_u8()?;
-                    let segno = buf.read_u32::<BigEndian>()?;
-                    let n_blocks = buf.read_u32::<BigEndian>()?;
-                    let mut segment = vec![0; n_blocks as usize * BLCKSZ];
-                    buf.read_exact(&mut segment)?;
-                    Self::GetSlruSegment(PagestreamGetSlruSegmentResponse {
-                        req: PagestreamGetSlruSegmentRequest {
-                            hdr: PagestreamRequest {
-                                reqid,
-                                request_lsn,
-                                not_modified_since,
-                            },
-                            kind,
-                            segno,
+                    let segno = if msg_tag == Tag::GetSlruSegment64 as u8 {
+                        buf.read_u64::<BigEndian>()?
+                    } else {
+                        u64::from(buf.read_u32::<BigEndian>()?)
+                    };
+                    let req = PagestreamGetSlruSegmentRequest {
+                        hdr: PagestreamRequest {
+                            reqid,
+                            request_lsn,
+                            not_modified_since,
                         },
-                        segment: segment.into(),
-                    })
+                        kind,
+                        segno,
+                    };
+                    req.validate(msg_tag == Tag::GetSlruSegment64 as u8)?;
+                    let n_blocks = buf.read_u32::<BigEndian>()?;
+                    let segment = buf.into_inner();
+                    anyhow::ensure!(
+                        n_blocks <= SLRU_PAGES_PER_SEGMENT
+                            && segment.len() == n_blocks as usize * BLCKSZ,
+                        "invalid SLRU response size"
+                    );
+                    return Ok(Self::GetSlruSegment(PagestreamGetSlruSegmentResponse {
+                        req,
+                        segment,
+                    }));
                 }
                 #[cfg(feature = "testing")]
                 Tag::Test => {
@@ -733,6 +794,60 @@ impl PagestreamBeMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slru_segment_wire_width() {
+        for (kind, segno, tag) in [
+            (0, 7, 4),
+            (0, u64::from(u32::MAX), 4),
+            (0, 1u64 << 32, 5),
+            (0, (1u64 << 40) + 7, 5),
+            (3, 7, 5),
+            (3, SlruKind::MAX_SEGNO, 5),
+        ] {
+            let req = PagestreamGetSlruSegmentRequest {
+                hdr: PagestreamRequest {
+                    reqid: 9,
+                    request_lsn: Lsn(10),
+                    not_modified_since: Lsn(1),
+                },
+                kind,
+                segno,
+            };
+            let msg = PagestreamFeMessage::GetSlruSegment(req);
+            let bytes = msg.serialize();
+            assert_eq!(bytes[0], tag);
+            assert_eq!(bytes.len(), if tag == 4 { 30 } else { 34 });
+            let mut wrong = bytes.to_vec();
+            wrong[0] = if tag == 4 { 5 } else { 4 };
+            assert!(
+                PagestreamFeMessage::parse(&mut &wrong[..], PagestreamProtocolVersion::V3).is_err()
+            );
+            let parsed =
+                PagestreamFeMessage::parse(&mut bytes.reader(), PagestreamProtocolVersion::V3)
+                    .unwrap();
+            assert_eq!(parsed, msg);
+            let resp = PagestreamBeMessage::GetSlruSegment(PagestreamGetSlruSegmentResponse {
+                req,
+                segment: Bytes::from_static(&[0; BLCKSZ]),
+            });
+            let bytes = resp.serialize(PagestreamProtocolVersion::V3);
+            assert_eq!(bytes[0], tag + 101);
+            let mut broken = bytes.to_vec();
+            let nblocks = if tag == 4 { 30 } else { 34 };
+            broken[nblocks..nblocks + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+            assert!(PagestreamBeMessage::deserialize(broken.into()).is_err());
+            let two = resp.serialize(PagestreamProtocolVersion::V2);
+            assert_eq!(&two[..5], &[tag + 101, 0, 0, 0, 1]);
+            let PagestreamBeMessage::GetSlruSegment(parsed) =
+                PagestreamBeMessage::deserialize(bytes).unwrap()
+            else {
+                panic!("wrong SLRU response");
+            };
+            assert_eq!(parsed.req, req);
+            assert_eq!(parsed.segment.len(), BLCKSZ);
+        }
+    }
 
     #[test]
     fn test_pagestream() {

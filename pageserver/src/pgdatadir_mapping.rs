@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, info_span, trace, warn};
-use utils::bin_ser::{BeSer, DeserializeError};
+use utils::bin_ser::{BeSer, DeserializeError, SerializeError};
 use utils::lsn::Lsn;
 use utils::pausable_failpoint;
 use wal_decoder::models::record::NeonWalRecord;
@@ -880,7 +880,7 @@ impl Timeline {
     pub(crate) async fn get_slru_segment(
         &self,
         kind: SlruKind,
-        segno: u32,
+        segno: u64,
         lsn: Lsn,
         ctx: &RequestContext,
     ) -> Result<Bytes, PageReconstructError> {
@@ -926,7 +926,7 @@ impl Timeline {
     pub(crate) async fn get_slru_segment_size(
         &self,
         kind: SlruKind,
-        segno: u32,
+        segno: u64,
         version: Version<'_>,
         ctx: &RequestContext,
     ) -> Result<BlockNumber, PageReconstructError> {
@@ -940,7 +940,7 @@ impl Timeline {
     pub(crate) async fn get_slru_segment_exists(
         &self,
         kind: SlruKind,
-        segno: u32,
+        segno: u64,
         version: Version<'_>,
         ctx: &RequestContext,
     ) -> Result<bool, PageReconstructError> {
@@ -949,7 +949,7 @@ impl Timeline {
         let key = slru_dir_to_key(kind);
         let buf = version.get(self, key, ctx).await?;
 
-        let dir = SlruSegmentDirectory::des(&buf)?;
+        let dir = SlruSegmentDirectory::decode(&buf, kind, self.pg_version)?;
         Ok(dir.segments.contains(&segno))
     }
 
@@ -1173,20 +1173,40 @@ impl Timeline {
         Ok(Default::default())
     }
 
+    /// Basebackup may defer immutable wide-XID segments to the compute.
+    /// An absent or invalid oldestActiveXid means all segments are required.
     pub(crate) async fn get_slru_keyspace(
         &self,
         version: Version<'_>,
+        oldest_active: Option<u64>,
         ctx: &RequestContext,
     ) -> Result<KeySpace, PageReconstructError> {
         let mut accum = KeySpaceAccum::new();
 
-        for kind in SlruKind::iter() {
-            let mut segments: Vec<u32> = self
+        for kind in SlruSegmentDirectory::kinds(self.pg_version) {
+            let mut segments: Vec<u64> = self
                 .list_slru_segments(kind, version, ctx)
                 .await?
                 .into_iter()
                 .collect();
             segments.sort_unstable();
+
+            if let (Some(oldest), Some(&last)) = (oldest_active, segments.last()) {
+                use postgres_ffi::pg_constants::{CLOG_XACTS_PER_PAGE, SLRU_PAGES_PER_SEGMENT};
+                let per_page = match kind {
+                    SlruKind::Clog => Some(u64::from(CLOG_XACTS_PER_PAGE)),
+                    SlruKind::CsnLog => Some(postgres_ffi::v17::bindings::CSN_XACTS_PER_PAGE),
+                    // MultiXact IDs still wrap at 32 bits. They do not share
+                    // the monotonic transaction ID ordering used below.
+                    SlruKind::MultiXactMembers | SlruKind::MultiXactOffsets => None,
+                };
+                if let Some(per_page) = per_page {
+                    let first = oldest / per_page / u64::from(SLRU_PAGES_PER_SEGMENT);
+                    // Keep at least the last segment even across a gap created
+                    // by a rounded nextXid or a sparse snapshot.
+                    segments.retain(|&seg| seg >= first || seg == last);
+                }
+            }
 
             for seg in segments {
                 let block_count = self.get_slru_segment_size(kind, seg, version, ctx).await?;
@@ -1206,12 +1226,12 @@ impl Timeline {
         kind: SlruKind,
         version: Version<'_>,
         ctx: &RequestContext,
-    ) -> Result<HashSet<u32>, PageReconstructError> {
+    ) -> Result<HashSet<u64>, PageReconstructError> {
         // fetch directory entry
         let key = slru_dir_to_key(kind);
 
         let buf = version.get(self, key, ctx).await?;
-        Ok(SlruSegmentDirectory::des(&buf)?.segments)
+        Ok(SlruSegmentDirectory::decode(&buf, kind, self.pg_version)?.segments)
     }
 
     pub(crate) async fn get_relmap_file(
@@ -1251,11 +1271,11 @@ impl Timeline {
 
     pub(crate) async fn list_twophase_files(
         &self,
-        lsn: Lsn,
+        version: Version<'_>,
         ctx: &RequestContext,
     ) -> Result<HashSet<u64>, PageReconstructError> {
         // fetch directory entry
-        let buf = self.get(TWOPHASEDIR_KEY, lsn, ctx).await?;
+        let buf = version.get(self, TWOPHASEDIR_KEY, ctx).await?;
 
         if self.pg_version >= PgMajorVersion::PG17 {
             Ok(TwoPhaseDirectoryV17::des(&buf)?.xids)
@@ -1495,16 +1515,12 @@ impl Timeline {
 
         // Iterate SLRUs next
         if self.tenant_shard_id.is_shard_zero() {
-            for kind in [
-                SlruKind::Clog,
-                SlruKind::MultiXactMembers,
-                SlruKind::MultiXactOffsets,
-            ] {
+            for kind in SlruSegmentDirectory::kinds(self.pg_version) {
                 let slrudir_key = slru_dir_to_key(kind);
                 result.add_key(slrudir_key);
                 let buf = self.get(slrudir_key, lsn, ctx).await?;
-                let dir = SlruSegmentDirectory::des(&buf)?;
-                let mut segments: Vec<u32> = dir.segments.iter().cloned().collect();
+                let dir = SlruSegmentDirectory::decode(&buf, kind, self.pg_version)?;
+                let mut segments: Vec<u64> = dir.segments.iter().cloned().collect();
                 segments.sort_unstable();
                 for segno in segments {
                     let segsize_key = slru_segment_size_to_key(kind, segno);
@@ -1523,7 +1539,7 @@ impl Timeline {
         result.add_key(TWOPHASEDIR_KEY);
 
         let mut xids: Vec<u64> = self
-            .list_twophase_files(lsn, ctx)
+            .list_twophase_files(Version::at(lsn), ctx)
             .await?
             .iter()
             .cloned()
@@ -1822,30 +1838,15 @@ impl DatadirModification<'_> {
             .push((DirectoryKind::TwoPhase, MetricsUpdate::Set(0)));
         self.put(TWOPHASEDIR_KEY, Value::Image(buf.into()));
 
-        let buf: Bytes = SlruSegmentDirectory::ser(&SlruSegmentDirectory::default())?.into();
-        let empty_dir = Value::Image(buf);
-
-        // Initialize SLRUs on shard 0 only: creating these on other shards would be
-        // harmless but they'd just be dropped on later compaction.
+        // Non-relation pages live on shard zero. Legacy timelines do not
+        // have a CSNLOG directory key, even when read by a wide build.
         if self.tline.tenant_shard_id.is_shard_zero() {
-            self.put(slru_dir_to_key(SlruKind::Clog), empty_dir.clone());
-            self.pending_directory_entries.push((
-                DirectoryKind::SlruSegment(SlruKind::Clog),
-                MetricsUpdate::Set(0),
-            ));
-            self.put(
-                slru_dir_to_key(SlruKind::MultiXactMembers),
-                empty_dir.clone(),
-            );
-            self.pending_directory_entries.push((
-                DirectoryKind::SlruSegment(SlruKind::Clog),
-                MetricsUpdate::Set(0),
-            ));
-            self.put(slru_dir_to_key(SlruKind::MultiXactOffsets), empty_dir);
-            self.pending_directory_entries.push((
-                DirectoryKind::SlruSegment(SlruKind::MultiXactOffsets),
-                MetricsUpdate::Set(0),
-            ));
+            for kind in SlruSegmentDirectory::kinds(self.tline.pg_version) {
+                let buf = SlruSegmentDirectory::default().encode(kind, self.tline.pg_version)?;
+                self.put(slru_dir_to_key(kind), Value::Image(buf.into()));
+                self.pending_directory_entries
+                    .push((DirectoryKind::SlruSegment(kind), MetricsUpdate::Set(0)));
+            }
         }
 
         Ok(())
@@ -1991,7 +1992,7 @@ impl DatadirModification<'_> {
     pub fn put_slru_wal_record(
         &mut self,
         kind: SlruKind,
-        segno: u32,
+        segno: u64,
         blknum: BlockNumber,
         rec: NeonWalRecord,
     ) -> Result<(), WalIngestError> {
@@ -2025,7 +2026,7 @@ impl DatadirModification<'_> {
     pub fn put_slru_page_image(
         &mut self,
         kind: SlruKind,
-        segno: u32,
+        segno: u64,
         blknum: BlockNumber,
         img: Bytes,
     ) -> Result<(), WalIngestError> {
@@ -2062,7 +2063,7 @@ impl DatadirModification<'_> {
     pub(crate) fn put_slru_page_image_zero(
         &mut self,
         kind: SlruKind,
-        segno: u32,
+        segno: u64,
         blknum: BlockNumber,
     ) -> Result<(), WalIngestError> {
         assert!(self.tline.tenant_shard_id.is_shard_zero());
@@ -2615,7 +2616,7 @@ impl DatadirModification<'_> {
     pub async fn put_slru_segment_creation(
         &mut self,
         kind: SlruKind,
-        segno: u32,
+        segno: u64,
         nblocks: BlockNumber,
         ctx: &RequestContext,
     ) -> Result<(), WalIngestError> {
@@ -2624,7 +2625,7 @@ impl DatadirModification<'_> {
         // Add it to the directory entry
         let dir_key = slru_dir_to_key(kind);
         let buf = self.get(dir_key, ctx).await?;
-        let mut dir = SlruSegmentDirectory::des(&buf)?;
+        let mut dir = SlruSegmentDirectory::decode(&buf, kind, self.tline.pg_version)?;
 
         if !dir.segments.insert(segno) {
             Err(WalIngestErrorKind::SlruAlreadyExists(kind, segno))?;
@@ -2635,7 +2636,7 @@ impl DatadirModification<'_> {
         ));
         self.put(
             dir_key,
-            Value::Image(Bytes::from(SlruSegmentDirectory::ser(&dir)?)),
+            Value::Image(Bytes::from(dir.encode(kind, self.tline.pg_version)?)),
         );
 
         // Put size
@@ -2652,7 +2653,7 @@ impl DatadirModification<'_> {
     pub fn put_slru_extend(
         &mut self,
         kind: SlruKind,
-        segno: u32,
+        segno: u64,
         nblocks: BlockNumber,
     ) -> Result<(), WalIngestError> {
         assert!(self.tline.tenant_shard_id.is_shard_zero());
@@ -2664,33 +2665,37 @@ impl DatadirModification<'_> {
         Ok(())
     }
 
-    /// This method is used for marking truncated SLRU files
-    pub async fn drop_slru_segment(
+    /// Apply one truncate to all eligible segments with a single directory
+    /// read and write. In particular, CSNLOG has 32 segments per CLOG segment.
+    pub(crate) async fn drop_slru_segments(
         &mut self,
         kind: SlruKind,
-        segno: u32,
+        obsolete: impl Fn(u64) -> bool,
         ctx: &RequestContext,
     ) -> Result<(), WalIngestError> {
-        // Remove it from the directory entry
         let dir_key = slru_dir_to_key(kind);
         let buf = self.get(dir_key, ctx).await?;
-        let mut dir = SlruSegmentDirectory::des(&buf)?;
-
-        if !dir.segments.remove(&segno) {
-            warn!("slru segment {:?}/{} does not exist", kind, segno);
+        let mut dir = SlruSegmentDirectory::decode(&buf, kind, self.tline.pg_version)?;
+        let old_len = dir.segments.len();
+        dir.segments.retain(|&segno| {
+            if obsolete(segno) {
+                // Delete size entry as well as all blocks in this segment.
+                self.delete(slru_segment_key_range(kind, segno));
+                false
+            } else {
+                true
+            }
+        });
+        if dir.segments.len() != old_len {
+            self.pending_directory_entries.push((
+                DirectoryKind::SlruSegment(kind),
+                MetricsUpdate::Set(dir.segments.len() as u64),
+            ));
+            self.put(
+                dir_key,
+                Value::Image(Bytes::from(dir.encode(kind, self.tline.pg_version)?)),
+            );
         }
-        self.pending_directory_entries.push((
-            DirectoryKind::SlruSegment(kind),
-            MetricsUpdate::Set(dir.segments.len() as u64),
-        ));
-        self.put(
-            dir_key,
-            Value::Image(Bytes::from(SlruSegmentDirectory::ser(&dir)?)),
-        );
-
-        // Delete size entry, as well as all blocks
-        self.delete(slru_segment_key_range(kind, segno));
-
         Ok(())
     }
 
@@ -3187,7 +3192,69 @@ struct RelSizeEntry {
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub(crate) struct SlruSegmentDirectory {
     // Set of SLRU segments that exist.
-    pub(crate) segments: HashSet<u32>,
+    pub(crate) segments: HashSet<u64>,
+}
+
+impl SlruSegmentDirectory {
+    fn kinds(version: PgMajorVersion) -> impl Iterator<Item = SlruKind> {
+        SlruKind::iter()
+            .filter(move |kind| *kind != SlruKind::CsnLog || postgres_ffi::has_wide_xids(version))
+    }
+
+    fn valid(&self, kind: SlruKind, wide: bool) -> bool {
+        (wide || kind != SlruKind::CsnLog)
+            && self
+                .segments
+                .iter()
+                .all(|seg| kind.valid_segment(wide, *seg))
+    }
+
+    // Directory blobs are persisted in layers. PG14–16 and MultiXact use
+    // exactly the original set of 32-bit segment numbers.
+    fn decode(
+        buf: &[u8],
+        kind: SlruKind,
+        version: PgMajorVersion,
+    ) -> Result<Self, DeserializeError> {
+        let wide = postgres_ffi::has_wide_xids(version);
+        let directory = if kind.long_names(wide) {
+            Self::des(buf)?
+        } else {
+            Self {
+                segments: HashSet::<u32>::des(buf)?
+                    .into_iter()
+                    .map(u64::from)
+                    .collect(),
+            }
+        };
+        if !directory.valid(kind, wide) {
+            return Err(DeserializeError::BadInput);
+        }
+        Ok(directory)
+    }
+
+    pub(crate) fn encode(
+        &self,
+        kind: SlruKind,
+        version: PgMajorVersion,
+    ) -> Result<Vec<u8>, SerializeError> {
+        let wide = postgres_ffi::has_wide_xids(version);
+        if !self.valid(kind, wide) {
+            return Err(SerializeError::BadInput);
+        }
+        if kind.long_names(wide) {
+            self.ser()
+        } else {
+            let segments = self
+                .segments
+                .iter()
+                .copied()
+                .map(u32::try_from)
+                .collect::<Result<HashSet<_>, _>>()
+                .map_err(|_| SerializeError::BadInput)?;
+            segments.ser()
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, enum_map::Enum)]
@@ -3221,6 +3288,47 @@ mod tests {
     use super::*;
     use crate::DEFAULT_PG_VERSION;
     use crate::tenant::harness::TenantHarness;
+
+    #[tokio::test]
+    async fn slru_truncate_updates_directory_once() -> anyhow::Result<()> {
+        let harness = TenantHarness::create("batch_slru").await?;
+        let (tenant, ctx) = harness.load().await;
+        let timeline = tenant
+            .create_test_timeline(TimelineId::generate(), Lsn(8), PgMajorVersion::PG17, &ctx)
+            .await?;
+        let kind = if postgres_ffi::has_wide_xids(PgMajorVersion::PG17) {
+            SlruKind::CsnLog
+        } else {
+            SlruKind::Clog
+        };
+        let mut seed = timeline.begin_modification(Lsn(0x1000));
+        for segno in 0..33 {
+            seed.put_slru_segment_creation(kind, segno, 0, &ctx).await?;
+        }
+        seed.commit(&ctx).await?;
+        let mut cut = timeline.begin_modification(Lsn(0x1100));
+        for _ in 0..2 {
+            cut.drop_slru_segments(kind, |s| s < 32, &ctx).await?;
+            assert_eq!(cut.pending_deletions.len(), 32);
+            assert!(matches!(cut.pending_directory_entries.as_slice(),
+                [(DirectoryKind::SlruSegment(k), MetricsUpdate::Set(1))] if *k == kind));
+        }
+        cut.commit(&ctx).await?;
+        assert_eq!(
+            timeline
+                .list_slru_segments(kind, Version::at(Lsn(0x1000)), &ctx)
+                .await?
+                .len(),
+            33
+        );
+        assert_eq!(
+            timeline
+                .list_slru_segments(kind, Version::at(Lsn(0x1100)), &ctx)
+                .await?,
+            HashSet::from([32])
+        );
+        Ok(())
+    }
 
     /// Test a round trip of aux file updates, from DatadirModification to reading back from the Timeline
     #[tokio::test]
@@ -3486,4 +3594,52 @@ mod tests {
         Ok(())
     }
      */
+}
+
+#[test]
+fn slru_directory_uses_timeline_width() {
+    use SlruKind::*;
+
+    let small = SlruSegmentDirectory {
+        segments: HashSet::from([123]),
+    };
+    let legacy = HashSet::from([123_u32]).ser().unwrap();
+    let long = HashSet::from([123_u64]).ser().unwrap();
+    let v17 = PgMajorVersion::PG17;
+    for (kind, version) in [
+        (Clog, PgMajorVersion::PG14),
+        (Clog, PgMajorVersion::PG15),
+        (Clog, PgMajorVersion::PG16),
+        (MultiXactMembers, v17),
+        (MultiXactOffsets, v17),
+    ] {
+        assert_eq!(small.encode(kind, version).unwrap(), legacy);
+        assert!(SlruSegmentDirectory::decode(&long, kind, version).is_err());
+        assert_eq!(
+            SlruSegmentDirectory::decode(&legacy, kind, version)
+                .unwrap()
+                .segments,
+            small.segments
+        );
+    }
+    for version in [
+        PgMajorVersion::PG14,
+        PgMajorVersion::PG15,
+        PgMajorVersion::PG16,
+    ] {
+        let empty = SlruSegmentDirectory::default();
+        assert!(empty.encode(CsnLog, version).is_err());
+        assert!(SlruSegmentDirectory::decode(&empty.ser().unwrap(), CsnLog, version).is_err());
+    }
+    if postgres_ffi::has_wide_xids(v17) {
+        for kind in [Clog, CsnLog] {
+            assert_eq!(small.encode(kind, v17).unwrap(), long);
+            assert!(SlruSegmentDirectory::decode(&legacy, kind, v17).is_err());
+            let bad = HashSet::from([SlruKind::MAX_SEGNO + 1]).ser().unwrap();
+            assert!(SlruSegmentDirectory::decode(&bad, kind, v17).is_err());
+        }
+    } else {
+        assert_eq!(small.encode(Clog, v17).unwrap(), legacy);
+        assert!(small.encode(CsnLog, v17).is_err());
+    }
 }

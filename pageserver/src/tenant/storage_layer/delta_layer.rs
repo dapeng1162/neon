@@ -1344,6 +1344,17 @@ impl DeltaLayerInner {
         Ok(records)
     }
 
+    fn describe_checkpoint(image: &[u8]) -> Result<String> {
+        // A standalone layer has no timeline version. The dedicated PG17
+        // checkpoint is larger than any legacy layout, including stock PG17.
+        use postgres_ffi::{PgMajorVersion, has_wide_xids, v14, v17};
+        if has_wide_xids(PgMajorVersion::PG17) && image.len() == size_of::<v17::CheckPoint>() {
+            Ok(format!("{:?}", v17::CheckPoint::decode(image)?))
+        } else {
+            Ok(format!("{:?}", v14::CheckPoint::decode(image)?))
+        }
+    }
+
     pub(super) async fn dump(&self, ctx: &RequestContext) -> anyhow::Result<()> {
         println!(
             "index_start_blk: {}, root {}",
@@ -1395,13 +1406,12 @@ impl DeltaLayerInner {
             // of many other record types too, but these are particularly interesting, as
             // have a lot of special processing for them in walingest.rs.
             use pageserver_api::key::CHECKPOINT_KEY;
-            use postgres_ffi::CheckPoint;
             if key == CHECKPOINT_KEY {
                 let val = val.load(ctx).await?;
                 match val {
                     Value::Image(img) => {
-                        let checkpoint = CheckPoint::decode(&img)?;
-                        println!("   CHECKPOINT: {checkpoint:?}");
+                        let checkpoint = Self::describe_checkpoint(&img)?;
+                        println!("   CHECKPOINT: {checkpoint}");
                     }
                     Value::WalRecord(_rec) => {
                         println!("   unexpected walrecord value for checkpoint key");
@@ -1637,6 +1647,20 @@ pub(crate) mod test {
     use rand::prelude::{SeedableRng, StdRng};
     use rand::seq::IndexedRandom;
     use rand::{Rng, RngCore};
+
+    #[test]
+    fn dump_checkpoint_uses_matching_size() -> Result<()> {
+        use postgres_ffi::{has_wide_xids, v14, v17};
+        let legacy = v14::CheckPoint::default().encode()?;
+        let modern = v17::CheckPoint::default().encode()?;
+        assert!(!DeltaLayerInner::describe_checkpoint(&legacy)?.contains("csnBeforeRedo"));
+        assert_eq!(
+            DeltaLayerInner::describe_checkpoint(&modern)?.contains("csnBeforeRedo"),
+            has_wide_xids(PgMajorVersion::PG17)
+        );
+        assert!(DeltaLayerInner::describe_checkpoint(&modern[..modern.len() - 1]).is_err());
+        Ok(())
+    }
 
     /// Construct an index for a fictional delta layer and and then
     /// traverse in order to plan vectored reads for a query. Finally,

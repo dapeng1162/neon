@@ -102,6 +102,12 @@ test_consume_xids(PG_FUNCTION_ARGS)
 
 	xid = ReadNextTransactionId();
 
+	if (nxids < 0)
+		elog(ERROR, "cannot allocate a negative number of XIDs");
+#ifdef NEON_XID64
+	if ((uint64) nxids > MaxTransactionId - xid)
+		elog(ERROR, "transaction ID limit exceeded");
+#endif
 	targetxid = xid + nxids;
 	while (targetxid < FirstNormalTransactionId)
 		targetxid++;
@@ -110,7 +116,7 @@ test_consume_xids(PG_FUNCTION_ARGS)
 	{
 		fullxid = GetNewTransactionId(true);
 		xid = XidFromFullTransactionId(fullxid);
-		elog(DEBUG1, "topxid: %u xid: %u", topxid, xid);
+		elog(DEBUG1, "topxid: " NEON_XID_FORMAT " xid: " NEON_XID_FORMAT, topxid, xid);
 	}
 
 	PG_RETURN_VOID();

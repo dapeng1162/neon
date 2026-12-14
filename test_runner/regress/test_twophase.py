@@ -12,6 +12,8 @@ from fixtures.neon_fixtures import (
     import_timeline_from_vanilla_postgres,
     wait_for_wal_insert_lsn,
 )
+from fixtures.pg_version import PgVersion
+from fixtures.utils import query_scalar
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -20,7 +22,7 @@ if TYPE_CHECKING:
 #
 # Test branching, when a transaction is in prepared state
 #
-def twophase_test_on_timeline(env: NeonEnv):
+def twophase_test_on_timeline(env: NeonEnv, expected_epoch: int | None = None):
     endpoint = env.endpoints.create_start(
         "test_twophase", config_lines=["max_prepared_transactions=5"]
     )
@@ -30,25 +32,18 @@ def twophase_test_on_timeline(env: NeonEnv):
 
     cur.execute("CREATE TABLE foo (t text)")
 
-    # Prepare a transaction that will insert a row
-    cur.execute("BEGIN")
-    cur.execute("INSERT INTO foo VALUES ('one')")
-    cur.execute("PREPARE TRANSACTION 'insert_one'")
-
-    # Prepare another transaction that will insert a row
-    cur.execute("BEGIN")
-    cur.execute("INSERT INTO foo VALUES ('two')")
-    cur.execute("PREPARE TRANSACTION 'insert_two'")
-
-    # Prepare a transaction that will insert a row
-    cur.execute("BEGIN")
-    cur.execute("INSERT INTO foo VALUES ('three')")
-    cur.execute("PREPARE TRANSACTION 'insert_three'")
-
-    # Prepare another transaction that will insert a row
-    cur.execute("BEGIN")
-    cur.execute("INSERT INTO foo VALUES ('four')")
-    cur.execute("PREPARE TRANSACTION 'insert_four'")
+    # PG17 uses full XIDs in file names for both supported SQL xid widths.
+    filenames = {}
+    for value in ("one", "two", "three", "four"):
+        cur.execute("BEGIN")
+        cur.execute("INSERT INTO foo VALUES (%s)", (value,))
+        xid = int(query_scalar(cur, "SELECT pg_current_xact_id()::text"))
+        if expected_epoch is not None:
+            assert xid >> 32 == expected_epoch
+        filenames[value] = (
+            f"{xid:016X}" if env.pg_version >= PgVersion.V17 else f"{xid & 0xFFFFFFFF:08X}"
+        )
+        cur.execute("PREPARE TRANSACTION %s", (f"insert_{value}",))
 
     # On checkpoint state data copied to files in
     # pg_twophase directory and fsynced
@@ -56,7 +51,7 @@ def twophase_test_on_timeline(env: NeonEnv):
 
     twophase_files = os.listdir(endpoint.pg_twophase_dir_path())
     log.info(twophase_files)
-    assert len(twophase_files) == 4
+    assert sorted(twophase_files) == sorted(filenames.values())
 
     cur.execute("COMMIT PREPARED 'insert_three'")
     cur.execute("ROLLBACK PREPARED 'insert_four'")
@@ -64,7 +59,7 @@ def twophase_test_on_timeline(env: NeonEnv):
 
     twophase_files = os.listdir(endpoint.pg_twophase_dir_path())
     log.info(twophase_files)
-    assert len(twophase_files) == 2
+    assert sorted(twophase_files) == sorted([filenames["one"], filenames["two"]])
 
     # Create a branch with the transaction in prepared state
     fork_at_current_lsn(env, endpoint, "test_twophase_prepared", "test_twophase")
@@ -78,7 +73,7 @@ def twophase_test_on_timeline(env: NeonEnv):
     # Check that we restored only needed twophase files
     twophase_files2 = os.listdir(endpoint2.pg_twophase_dir_path())
     log.info(twophase_files2)
-    assert twophase_files2.sort() == twophase_files.sort()
+    assert sorted(twophase_files2) == sorted(twophase_files)
 
     conn2 = endpoint2.connect()
     cur2 = conn2.cursor()
@@ -121,7 +116,8 @@ def test_twophase_nonzero_epoch(
 
     # Reset the vanilla Postgres instance with a higher XID epoch
     pg_resetwal_path = os.path.join(pg_bin.pg_bin_path, "pg_resetwal")
-    cmd = [pg_resetwal_path, "--epoch=1000000000", "-D", str(vanilla_pg.pgdatadir)]
+    epoch = 1_000_000_000
+    cmd = [pg_resetwal_path, f"--epoch={epoch}", "-D", str(vanilla_pg.pgdatadir)]
     pg_bin.run_capture(cmd)
 
     timeline_id = TimelineId.generate()
@@ -140,7 +136,7 @@ def test_twophase_nonzero_epoch(
     )
     vanilla_pg.stop()  # don't need the original server anymore
 
-    twophase_test_on_timeline(env)
+    twophase_test_on_timeline(env, expected_epoch=epoch)
 
 
 def test_twophase_at_wal_segment_start(neon_simple_env: NeonEnv):

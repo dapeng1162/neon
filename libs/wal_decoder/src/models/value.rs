@@ -48,6 +48,14 @@ impl Value {
             Value::WalRecord(NeonWalRecord::Postgres { rec, .. }) => rec.len(),
             Value::WalRecord(NeonWalRecord::ClogSetAborted { xids }) => xids.len() * 4,
             Value::WalRecord(NeonWalRecord::ClogSetCommitted { xids, .. }) => xids.len() * 4,
+            Value::WalRecord(NeonWalRecord::CsnSetCommitted { xids, .. }) => xids.len() * 8 + 8,
+            Value::WalRecord(NeonWalRecord::ClogSet64 { xids, .. }) => {
+                // Version, page, array length and optional commit timestamp.
+                std::mem::size_of_val(xids.offsets()) + 4 + 8 + 8 + 9
+            }
+            Value::WalRecord(NeonWalRecord::MultixactMembersCreate64 { members, .. }) => {
+                members.len() * 12
+            }
             Value::WalRecord(NeonWalRecord::MultixactMembersCreate { members, .. }) => {
                 members.len() * 8
             }

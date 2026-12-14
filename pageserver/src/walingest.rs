@@ -33,8 +33,8 @@ use pageserver_api::reltag::{BlockNumber, RelTag, SlruKind};
 use pageserver_api::shard::ShardIdentity;
 use postgres_ffi::walrecord::*;
 use postgres_ffi::{
-    PgMajorVersion, TransactionId, dispatch_pgversion, enum_pgversion, enum_pgversion_dispatch,
-    fsm_logical_to_physical, pg_constants,
+    PgMajorVersion, WalXid, dispatch_pgversion, enum_pgversion, enum_pgversion_dispatch,
+    fsm_logical_to_physical, has_wide_xids, pg_constants, wal_xid_value,
 };
 use postgres_ffi_types::TimestampTz;
 use postgres_ffi_types::forknum::{FSM_FORKNUM, INIT_FORKNUM, MAIN_FORKNUM, VISIBILITYMAP_FORKNUM};
@@ -43,7 +43,7 @@ use utils::bin_ser::{DeserializeError, SerializeError};
 use utils::lsn::Lsn;
 use utils::rate_limit::RateLimit;
 use utils::{critical_timeline, failpoint_support};
-use wal_decoder::models::record::NeonWalRecord;
+use wal_decoder::models::record::{ClogPage64, NeonWalRecord};
 use wal_decoder::models::*;
 
 use crate::ZERO_PAGE;
@@ -60,7 +60,7 @@ impl CheckPoint {
         enum_pgversion_dispatch!(self, CheckPoint, cp, { cp.encode() })
     }
 
-    fn update_next_xid(&mut self, xid: u32) -> bool {
+    fn update_next_xid(&mut self, xid: WalXid) -> bool {
         enum_pgversion_dispatch!(self, CheckPoint, cp, { cp.update_next_xid(xid) })
     }
 
@@ -125,7 +125,7 @@ pub enum WalIngestErrorKind {
     #[error("twophase file for xid {0} already exists")]
     FileAlreadyExists(u64),
     #[error("slru segment {0:?}/{1} already exists")]
-    SlruAlreadyExists(SlruKind, u32),
+    SlruAlreadyExists(SlruKind, u64),
     #[error("relation already exists")]
     RelationAlreadyExists(RelTag),
     #[error("invalid reldir key {0}")]
@@ -211,6 +211,10 @@ impl WalIngest {
             trace!("CheckPoint.nextXid = {}", checkpoint.nextXid.value);
             <pgv::CheckPoint as Into<CheckPoint>>::into(checkpoint)
         });
+        if let CheckPoint::V17(cp) = &checkpoint {
+            cp.validate_csn(startpoint)
+                .map_err(WalIngestErrorKind::LogicalError)?;
+        }
 
         Ok(WalIngest {
             shard: *timeline.get_shard_identity(),
@@ -249,9 +253,7 @@ impl WalIngest {
         }
 
         assert!(!self.checkpoint_modified);
-        if interpreted.xid != pg_constants::INVALID_TRANSACTION_ID
-            && self.checkpoint.update_next_xid(interpreted.xid)
-        {
+        if interpreted.xid != 0 && self.checkpoint.update_next_xid(interpreted.xid) {
             self.checkpoint_modified = true;
         }
 
@@ -291,8 +293,27 @@ impl WalIngest {
             },
             Some(MetadataRecord::Clog(rec)) => match rec {
                 ClogRecord::ZeroPage(zero_page) => {
-                    self.ingest_clog_zero_page(zero_page, modification, ctx)
+                    self.ingest_clog_zero_page(SlruKind::Clog, zero_page, modification, ctx)
                         .await?;
+                }
+                ClogRecord::CsnZeroPage(zero_page) => {
+                    ensure_walingest!(
+                        has_wide_xids(modification.tline.pg_version),
+                        "CSNLOG record on legacy timeline"
+                    );
+                    self.ingest_clog_zero_page(SlruKind::CsnLog, zero_page, modification, ctx)
+                        .await?;
+                }
+                ClogRecord::CsnPublish(csn) => {
+                    ensure_walingest!(
+                        has_wide_xids(modification.tline.pg_version),
+                        "unexpected CSN publication"
+                    );
+                    if let CheckPoint::V17(cp) = &mut self.checkpoint {
+                        self.checkpoint_modified |= cp
+                            .advance_published_csn(csn)
+                            .map_err(WalIngestErrorKind::LogicalError)?;
+                    }
                 }
                 ClogRecord::Truncate(truncate) => {
                     self.ingest_clog_truncate(truncate, modification, ctx)
@@ -342,7 +363,7 @@ impl WalIngest {
                 }
             },
             Some(MetadataRecord::Standby(rec)) => {
-                self.ingest_standby_record(rec).unwrap();
+                self.ingest_standby_record(rec)?;
             }
             Some(MetadataRecord::Replorigin(rec)) => {
                 self.ingest_replorigin_record(rec, modification).await?;
@@ -379,7 +400,12 @@ impl WalIngest {
     }
 
     /// This is the same as AdjustToFullTransactionId(xid) in PostgreSQL
-    fn adjust_to_full_transaction_id(&self, xid: TransactionId) -> Result<u64, WalIngestError> {
+    fn adjust_to_full_transaction_id(&self, xid: WalXid) -> Result<u64, WalIngestError> {
+        if has_wide_xids(self.checkpoint.pg_version()) {
+            return Ok(wal_xid_value(xid));
+        }
+        let xid = u32::try_from(wal_xid_value(xid))
+            .map_err(|e| WalIngestErrorKind::LogicalError(e.into()))?;
         let next_full_xid =
             enum_pgversion_dispatch!(&self.checkpoint, CheckPoint, cp, { cp.nextXid.value });
 
@@ -791,6 +817,67 @@ impl WalIngest {
         }
     }
 
+    /// Group the parent and its children by physical SLRU page. CLOG has
+    /// 32768 entries per page while CSNLOG has 1024, so they split separately.
+    fn write_xact_pages(
+        modification: &mut DatadirModification<'_>,
+        parsed: &XlXactParsedRecord,
+        kind: SlruKind,
+        is_commit: bool,
+        lsn: Lsn,
+    ) -> Result<(), WalIngestError> {
+        let per_page = match kind {
+            SlruKind::Clog => u64::from(pg_constants::CLOG_XACTS_PER_PAGE),
+            SlruKind::CsnLog => postgres_ffi::v17::bindings::CSN_XACTS_PER_PAGE,
+            _ => unreachable!(),
+        };
+        let per_segment = u64::from(pg_constants::SLRU_PAGES_PER_SEGMENT);
+        let mut xids = std::iter::once(parsed.xid)
+            .chain(parsed.subxacts.iter().copied())
+            .map(wal_xid_value)
+            .peekable();
+        while let Some(xid) = xids.next() {
+            let page = xid / per_page;
+            let mut page_xids = vec![xid];
+            while let Some(xid) = xids.next_if(|xid| xid / per_page == page) {
+                page_xids.push(xid);
+            }
+            let record = if kind == SlruKind::CsnLog {
+                NeonWalRecord::CsnSetCommitted {
+                    xids: page_xids,
+                    commit_lsn: lsn.0,
+                }
+            } else if has_wide_xids(modification.tline.pg_version) {
+                NeonWalRecord::ClogSet64 {
+                    xids: ClogPage64::from_xids(page, &page_xids)
+                        .map_err(WalIngestErrorKind::LogicalError)?,
+                    timestamp: is_commit.then_some(parsed.xact_time),
+                }
+            } else {
+                let xids = page_xids
+                    .into_iter()
+                    .map(u32::try_from)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| WalIngestErrorKind::LogicalError(e.into()))?;
+                if is_commit {
+                    NeonWalRecord::ClogSetCommitted {
+                        xids,
+                        timestamp: parsed.xact_time,
+                    }
+                } else {
+                    NeonWalRecord::ClogSetAborted { xids }
+                }
+            };
+            modification.put_slru_wal_record(
+                kind,
+                page / per_segment,
+                (page % per_segment) as u32,
+                record,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Subroutine of ingest_record(), to handle an XLOG_XACT_* records.
     ///
     async fn ingest_xact_record(
@@ -800,11 +887,20 @@ impl WalIngest {
         ctx: &RequestContext,
     ) -> Result<(), WalIngestError> {
         let (xact_common, is_commit, is_prepared) = match record {
+            XactRecord::Assignment { max_xid } => {
+                self.checkpoint_modified |= self.checkpoint.update_next_xid(max_xid);
+                return Ok(());
+            }
             XactRecord::Prepare(XactPrepare { xl_xid, data }) => {
+                if has_wide_xids(modification.tline.pg_version) {
+                    let max = prepared_max_xid(&data, xl_xid)
+                        .map_err(WalIngestErrorKind::LogicalError)?;
+                    self.checkpoint_modified |= self.checkpoint.update_next_xid(max);
+                }
                 let xid: u64 = if modification.tline.pg_version >= PgMajorVersion::PG17 {
                     self.adjust_to_full_transaction_id(xl_xid)?
                 } else {
-                    xl_xid as u64
+                    wal_xid_value(xl_xid)
                 };
                 return modification.put_twophase_file(xid, data, ctx).await;
             }
@@ -821,53 +917,38 @@ impl WalIngest {
             lsn,
         } = xact_common;
 
-        // Record update of CLOG pages
-        let mut pageno = parsed.xid / pg_constants::CLOG_XACTS_PER_PAGE;
-        let mut segno = pageno / pg_constants::SLRU_PAGES_PER_SEGMENT;
-        let mut rpageno = pageno % pg_constants::SLRU_PAGES_PER_SEGMENT;
-        let mut page_xids: Vec<TransactionId> = vec![parsed.xid];
-
         self.warn_on_ingest_lag(modification.tline.conf, parsed.xact_time);
 
-        for subxact in &parsed.subxacts {
-            let subxact_pageno = subxact / pg_constants::CLOG_XACTS_PER_PAGE;
-            if subxact_pageno != pageno {
-                // This subxact goes to different page. Write the record
-                // for all the XIDs on the previous page, and continue
-                // accumulating XIDs on this new page.
-                modification.put_slru_wal_record(
-                    SlruKind::Clog,
-                    segno,
-                    rpageno,
-                    if is_commit {
-                        NeonWalRecord::ClogSetCommitted {
-                            xids: page_xids,
-                            timestamp: parsed.xact_time,
-                        }
-                    } else {
-                        NeonWalRecord::ClogSetAborted { xids: page_xids }
-                    },
-                )?;
-                page_xids = Vec::new();
+        let wide = has_wide_xids(modification.tline.pg_version);
+        if wide {
+            // A subtransaction may have no earlier WAL record of its own.
+            let max_xid = parsed
+                .subxacts
+                .iter()
+                .copied()
+                .fold(parsed.xid, WalXid::max);
+            if max_xid != 0 && self.checkpoint.update_next_xid(max_xid) {
+                self.checkpoint_modified = true;
             }
-            pageno = subxact_pageno;
-            segno = pageno / pg_constants::SLRU_PAGES_PER_SEGMENT;
-            rpageno = pageno % pg_constants::SLRU_PAGES_PER_SEGMENT;
-            page_xids.push(*subxact);
         }
-        modification.put_slru_wal_record(
-            SlruKind::Clog,
-            segno,
-            rpageno,
-            if is_commit {
-                NeonWalRecord::ClogSetCommitted {
-                    xids: page_xids,
-                    timestamp: parsed.xact_time,
+        // No XID means no entry in either SLRU (e.g. an origin-only commit).
+        if parsed.xid >= WalXid::from(pg_constants::FIRST_NORMAL_TRANSACTION_ID) {
+            if self.shard.is_shard_zero() {
+                Self::write_xact_pages(modification, &parsed, SlruKind::Clog, is_commit, lsn)?;
+                if wide && is_commit {
+                    Self::write_xact_pages(modification, &parsed, SlruKind::CsnLog, true, lsn)?;
                 }
-            } else {
-                NeonWalRecord::ClogSetAborted { xids: page_xids }
-            },
-        )?;
+            }
+            if wide && is_commit {
+                // XactLastRecEnd and XLogReaderState::EndRecPtr are both
+                // MAXALIGNed. Update the checkpoint in this same modification
+                // so that a branch never sees the commit without its CSN pages.
+                ensure_walingest!(lsn == modification.get_lsn(), "inconsistent commit LSN");
+                if let CheckPoint::V17(cp) = &mut self.checkpoint {
+                    self.checkpoint_modified |= cp.advance_redo_csn(lsn);
+                }
+            }
+        }
 
         // Group relations to drop by dbNode.  This map will contain all relations that _might_
         // exist, we will reduce it to which ones really exist later.  This map can be huge if
@@ -909,7 +990,7 @@ impl WalIngest {
             let xid: u64 = if modification.tline.pg_version >= PgMajorVersion::PG17 {
                 self.adjust_to_full_transaction_id(parsed.xid)?
             } else {
-                parsed.xid as u64
+                wal_xid_value(parsed.xid)
             };
             modification.drop_twophase_file(xid, ctx).await?;
         }
@@ -938,14 +1019,54 @@ impl WalIngest {
         // truncated, but a checkpoint record with the updated values isn't written until
         // later. In Neon, a server can start at any LSN, not just on a checkpoint record,
         // so we keep the oldestXid and oldestXidDB up-to-date.
+        if has_wide_xids(modification.tline.pg_version) {
+            let oldest = wal_xid_value(oldest_xid);
+            let per_segment = u64::from(pg_constants::SLRU_PAGES_PER_SEGMENT);
+            let cutoff = oldest / u64::from(pg_constants::CLOG_XACTS_PER_PAGE);
+            let CheckPoint::V17(cp) = &mut self.checkpoint else {
+                unreachable!("full-width XIDs require a PG17 checkpoint");
+            };
+            let next = cp.nextXid.value;
+            ensure_walingest!(
+                cutoff == wal_xid_value(pageno)
+                    && oldest >= u64::from(pg_constants::FIRST_NORMAL_TRANSACTION_ID)
+                    && oldest <= next,
+                "invalid CLOG truncation horizon {oldest} (nextXid={next})"
+            );
+            // A repeated or older truncate cannot make already discarded
+            // transaction status available again.
+            if cp.oldestXid <= oldest_xid {
+                cp.oldestXid = oldest_xid;
+                cp.oldestXidDB = oldest_xid_db;
+                self.checkpoint_modified = true;
+            }
+            if self.shard.is_shard_zero() {
+                for (kind, cutoff_page) in [
+                    (SlruKind::Clog, cutoff),
+                    (
+                        SlruKind::CsnLog,
+                        oldest / postgres_ffi::v17::bindings::CSN_XACTS_PER_PAGE,
+                    ),
+                ] {
+                    modification
+                        .drop_slru_segments(kind, |segno| segno < cutoff_page / per_segment, ctx)
+                        .await?;
+                }
+            }
+            return Ok(());
+        }
+
         enum_pgversion_dispatch!(&mut self.checkpoint, CheckPoint, cp, {
-            cp.oldestXid = oldest_xid;
+            cp.oldestXid = pgv::bindings::TransactionId::try_from(oldest_xid).map_err(|_| {
+                WalIngestErrorKind::LogicalError(anyhow::anyhow!("invalid oldestXid"))
+            })?;
             cp.oldestXidDB = oldest_xid_db;
         });
         self.checkpoint_modified = true;
 
-        // TODO Treat AdvanceOldestClogXid() or write a comment why we don't need it
-
+        let pageno = u32::try_from(wal_xid_value(pageno)).map_err(|_| {
+            WalIngestErrorKind::LogicalError(anyhow::anyhow!("invalid legacy CLOG page"))
+        })?;
         let latest_page_number =
             enum_pgversion_dispatch!(self.checkpoint, CheckPoint, cp, { cp.nextXid.value }) as u32
                 / pg_constants::CLOG_XACTS_PER_PAGE;
@@ -963,31 +1084,20 @@ impl WalIngest {
             return Ok(());
         }
 
-        // Iterate via SLRU CLOG segments and drop segments that we're ready to truncate
-        //
-        // We cannot pass 'lsn' to the Timeline.list_nonrels(), or it
-        // will block waiting for the last valid LSN to advance up to
-        // it. So we use the previous record's LSN in the get calls
-        // instead.
         if modification.tline.get_shard_identity().is_shard_zero() {
-            for segno in modification
-                .tline
-                .list_slru_segments(SlruKind::Clog, Version::Modified(modification), ctx)
-                .await?
-            {
-                let segpage = segno * pg_constants::SLRU_PAGES_PER_SEGMENT;
-
-                let may_delete = dispatch_pgversion!(modification.tline.pg_version, {
-                    pgv::nonrelfile_utils::slru_may_delete_clogsegment(segpage, pageno)
-                });
-
-                if may_delete {
-                    modification
-                        .drop_slru_segment(SlruKind::Clog, segno, ctx)
-                        .await?;
-                    trace!("Drop CLOG segment {:>04X}", segno);
-                }
-            }
+            let pg_version = modification.tline.pg_version;
+            modification
+                .drop_slru_segments(
+                    SlruKind::Clog,
+                    |segno| {
+                        let segpage = (segno as u32) * pg_constants::SLRU_PAGES_PER_SEGMENT;
+                        dispatch_pgversion!(pg_version, {
+                            pgv::nonrelfile_utils::slru_may_delete_clogsegment(segpage, pageno)
+                        })
+                    },
+                    ctx,
+                )
+                .await?;
         }
 
         Ok(())
@@ -995,16 +1105,29 @@ impl WalIngest {
 
     async fn ingest_clog_zero_page(
         &mut self,
+        kind: SlruKind,
         zero_page: ClogZeroPage,
         modification: &mut DatadirModification<'_>,
         ctx: &RequestContext,
     ) -> Result<(), WalIngestError> {
         let ClogZeroPage { segno, rpageno } = zero_page;
+        let wide = has_wide_xids(modification.tline.pg_version);
+        let max_xid = if wide { u64::MAX } else { u64::from(u32::MAX) };
+        let per_page = if kind == SlruKind::CsnLog {
+            postgres_ffi::v17::bindings::CSN_XACTS_PER_PAGE
+        } else {
+            u64::from(pg_constants::CLOG_XACTS_PER_PAGE)
+        };
+        let pages = u64::from(pg_constants::SLRU_PAGES_PER_SEGMENT);
+        ensure_walingest!(
+            wal_xid_value(segno) <= max_xid / per_page / pages && u64::from(rpageno) < pages,
+            "invalid {kind} zero page {segno}/{rpageno}"
+        );
 
         self.put_slru_page_image(
             modification,
-            SlruKind::Clog,
-            segno,
+            kind,
+            wal_xid_value(segno),
             rpageno,
             ZERO_PAGE.clone(),
             ctx,
@@ -1024,7 +1147,7 @@ impl WalIngest {
 
         modification.put_slru_wal_record(
             SlruKind::MultiXactOffsets,
-            segno,
+            u64::from(segno),
             rpageno,
             NeonWalRecord::MultixactOffsetCreate {
                 mid: xlrec.mid,
@@ -1033,14 +1156,16 @@ impl WalIngest {
         )?;
 
         // Create WAL records for the update of each affected multixact-members page
+        let version = modification.tline.pg_version;
+        let per_page = dispatch_pgversion!(version, pgv::nonrelfile_utils::MEMBERS_PER_PAGE);
         let mut members = xlrec.members.iter();
         let mut offset = xlrec.moff;
         loop {
-            let pageno = offset / pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u32;
+            let pageno = offset / per_page;
 
             // How many members fit on this page?
-            let page_remain = pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u32
-                - offset % pg_constants::MULTIXACT_MEMBERS_PER_PAGE as u32;
+            let page_remain =
+                (per_page - offset % per_page).min((u32::MAX - offset).saturating_add(1));
 
             let mut this_page_members: Vec<MultiXactMember> = Vec::new();
             for _ in 0..page_remain {
@@ -1058,11 +1183,31 @@ impl WalIngest {
 
             modification.put_slru_wal_record(
                 SlruKind::MultiXactMembers,
-                pageno / pg_constants::SLRU_PAGES_PER_SEGMENT,
+                u64::from(pageno / pg_constants::SLRU_PAGES_PER_SEGMENT),
                 pageno % pg_constants::SLRU_PAGES_PER_SEGMENT,
-                NeonWalRecord::MultixactMembersCreate {
-                    moff: offset,
-                    members: this_page_members,
+                if has_wide_xids(version) {
+                    NeonWalRecord::MultixactMembersCreate64 {
+                        moff: offset,
+                        members: this_page_members
+                            .into_iter()
+                            .map(|m| MultiXactMember {
+                                xid: wal_xid_value(m.xid),
+                                status: m.status,
+                            })
+                            .collect(),
+                    }
+                } else {
+                    NeonWalRecord::MultixactMembersCreate {
+                        moff: offset,
+                        members: this_page_members
+                            .into_iter()
+                            .map(|m| MultiXactMember {
+                                xid: u32::try_from(wal_xid_value(m.xid))
+                                    .expect("legacy multixact member"),
+                                status: m.status,
+                            })
+                            .collect(),
+                    }
                 },
             )?;
 
@@ -1096,11 +1241,12 @@ impl WalIngest {
         // multixact_redo(), this shouldn't be necessary, but let's do the same here.
         let max_mbr_xid = xlrec.members.iter().fold(None, |acc, mbr| {
             if let Some(max_xid) = acc {
-                if mbr.xid.wrapping_sub(max_xid) as i32 > 0 {
-                    Some(mbr.xid)
+                let newer = if has_wide_xids(version) {
+                    mbr.xid > max_xid
                 } else {
-                    acc
-                }
+                    mbr.xid.wrapping_sub(max_xid) as i32 > 0
+                };
+                if newer { Some(mbr.xid) } else { acc }
             } else {
                 Some(mbr.xid)
             }
@@ -1114,51 +1260,77 @@ impl WalIngest {
         Ok(())
     }
 
+    /// Match PostgreSQL's PerformOffsetsTruncation and SlruMayDeleteSegment.
+    /// Both end pages must precede the entire cutoff page in 32-bit MXID
+    /// order. A segment that straddles the wraparound horizon is retained.
+    fn may_drop_mx_offset_segment(segment: u64, oldest: u32) -> bool {
+        let per_page = u32::from(pg_constants::MULTIXACT_OFFSETS_PER_PAGE);
+        let per_segment = per_page * pg_constants::SLRU_PAGES_PER_SEGMENT;
+        if oldest == 0 || segment > u64::from(u32::MAX / per_segment) {
+            return false;
+        }
+        // The oldest ID may be the first entry on a page not yet created.
+        // Step back over InvalidMultiXactId on wraparound.
+        let previous = if oldest == 1 { u32::MAX } else { oldest - 1 };
+        let cutoff = previous / per_page * per_page;
+        let last = cutoff + (per_page - 1);
+        let precedes = |first: u32| {
+            (first.wrapping_sub(cutoff) as i32) < 0 && (first.wrapping_sub(last) as i32) < 0
+        };
+        let start = segment as u32 * per_segment;
+        precedes(start) && precedes(start + (per_segment - per_page))
+    }
+
     async fn ingest_multixact_truncate(
         &mut self,
         modification: &mut DatadirModification<'_>,
         xlrec: &XlMultiXactTruncate,
         ctx: &RequestContext,
     ) -> Result<(), WalIngestError> {
-        let (maxsegment, startsegment, endsegment) =
+        let wide = has_wide_xids(modification.tline.pg_version);
+        ensure_walingest!(
+            !wide || xlrec.end_trunc_off != 0,
+            "invalid oldest MultiXact ID"
+        );
+        let (startsegment, endsegment) =
             enum_pgversion_dispatch!(&mut self.checkpoint, CheckPoint, cp, {
                 cp.oldestMulti = xlrec.end_trunc_off;
                 cp.oldestMultiDB = xlrec.oldest_multi_db;
-                let maxsegment: i32 = pgv::nonrelfile_utils::mx_offset_to_member_segment(
-                    pg_constants::MAX_MULTIXACT_OFFSET,
-                );
-                let startsegment: i32 =
-                    pgv::nonrelfile_utils::mx_offset_to_member_segment(xlrec.start_trunc_memb);
-                let endsegment: i32 =
-                    pgv::nonrelfile_utils::mx_offset_to_member_segment(xlrec.end_trunc_memb);
-                (maxsegment, startsegment, endsegment)
+                (
+                    pgv::nonrelfile_utils::mx_offset_to_member_segment(xlrec.start_trunc_memb)
+                        as u64,
+                    pgv::nonrelfile_utils::mx_offset_to_member_segment(xlrec.end_trunc_memb) as u64,
+                )
             });
-
         self.checkpoint_modified = true;
 
-        // PerformMembersTruncation
-        let mut segment: i32 = startsegment;
-
-        // Delete all the segments except the last one. The last segment can still
-        // contain, possibly partially, valid data.
         if modification.tline.get_shard_identity().is_shard_zero() {
-            while segment != endsegment {
+            // Keep the final segment, which can still contain valid data.
+            // A sparse import may omit segments on either side of wraparound.
+            modification
+                .drop_slru_segments(
+                    SlruKind::MultiXactMembers,
+                    |segno| {
+                        if startsegment <= endsegment {
+                            (startsegment..endsegment).contains(&segno)
+                        } else {
+                            segno >= startsegment || segno < endsegment
+                        }
+                    },
+                    ctx,
+                )
+                .await?;
+            // Preserve legacy timelines' existing offsets retention policy.
+            if wide {
                 modification
-                    .drop_slru_segment(SlruKind::MultiXactMembers, segment as u32, ctx)
+                    .drop_slru_segments(
+                        SlruKind::MultiXactOffsets,
+                        |segno| Self::may_drop_mx_offset_segment(segno, xlrec.end_trunc_off),
+                        ctx,
+                    )
                     .await?;
-
-                /* move to next segment, handling wraparound correctly */
-                if segment == maxsegment {
-                    segment = 0;
-                } else {
-                    segment += 1;
-                }
             }
         }
-
-        // Truncate offsets
-        // FIXME: this did not handle wraparound correctly
-
         Ok(())
     }
 
@@ -1176,7 +1348,7 @@ impl WalIngest {
         self.put_slru_page_image(
             modification,
             slru_kind,
-            segno,
+            u64::from(segno),
             rpageno,
             ZERO_PAGE.clone(),
             ctx,
@@ -1205,6 +1377,30 @@ impl WalIngest {
     ) -> Result<(), WalIngestError> {
         let RawXlogRecord { info, lsn, mut buf } = raw_record;
         let pg_version = modification.tline.pg_version;
+
+        if has_wide_xids(pg_version)
+            && matches!(
+                info,
+                pg_constants::XLOG_CHECKPOINT_ONLINE | pg_constants::XLOG_CHECKPOINT_SHUTDOWN
+            )
+        {
+            let incoming = postgres_ffi::v17::CheckPoint::decode(&buf)?;
+            incoming
+                .validate_csn(lsn)
+                .map_err(WalIngestErrorKind::LogicalError)?;
+            if let CheckPoint::V17(cp) = &mut self.checkpoint {
+                // The writer can begin its checkpoint before the latest
+                // ingested commit. Only replaying a commit advances our own
+                // prefix. A checkpoint cannot fill a gap in the WAL stream.
+                ensure_walingest!(
+                    incoming.redo_csn() <= cp.redo_csn(),
+                    "checkpoint has unseen committed transactions"
+                );
+                self.checkpoint_modified |= cp
+                    .advance_published_csn(incoming.published_csn())
+                    .map_err(WalIngestErrorKind::LogicalError)?;
+            }
+        }
 
         if info == pg_constants::XLOG_PARAMETER_CHANGE {
             if let CheckPoint::V17(cp) = &mut self.checkpoint {
@@ -1237,7 +1433,13 @@ impl WalIngest {
                     "xlog_checkpoint.oldestXid={}, checkpoint.oldestXid={}",
                     xlog_checkpoint.oldestXid, cp.oldestXid
                 );
-                if (cp.oldestXid.wrapping_sub(xlog_checkpoint.oldestXid) as i32) < 0 {
+                let oldest_advanced = if has_wide_xids(pg_version) {
+                    cp.nextXid.value = cp.nextXid.value.max(xlog_checkpoint.nextXid.value);
+                    cp.oldestXid < xlog_checkpoint.oldestXid
+                } else {
+                    (cp.oldestXid.wrapping_sub(xlog_checkpoint.oldestXid) as i32) < 0
+                };
+                if oldest_advanced {
                     cp.oldestXid = xlog_checkpoint.oldestXid;
                 }
                 trace!(
@@ -1258,26 +1460,32 @@ impl WalIngest {
                 // point, except for prepared transactions.
                 //
                 // See also the neon code changes in the InitWalRecovery() function.
-                if xlog_checkpoint.oldestActiveXid == pg_constants::INVALID_TRANSACTION_ID
+                if xlog_checkpoint.oldestActiveXid == 0
                     && info == pg_constants::XLOG_CHECKPOINT_SHUTDOWN
                 {
+                    // A PREPARE or COMMIT PREPARED can precede shutdown in
+                    // the same uncommitted WAL receiver batch.
+                    let prepared = modification
+                        .tline
+                        .list_twophase_files(Version::Modified(modification), ctx)
+                        .await?;
                     let oldest_active_xid = if pg_version >= PgMajorVersion::PG17 {
                         let mut oldest_active_full_xid = cp.nextXid.value;
-                        for xid in modification.tline.list_twophase_files(lsn, ctx).await? {
+                        for xid in prepared {
                             if xid < oldest_active_full_xid {
                                 oldest_active_full_xid = xid;
                             }
                         }
-                        oldest_active_full_xid as u32
+                        oldest_active_full_xid as pgv::bindings::TransactionId
                     } else {
                         let mut oldest_active_xid = cp.nextXid.value as u32;
-                        for xid in modification.tline.list_twophase_files(lsn, ctx).await? {
+                        for xid in prepared {
                             let narrow_xid = xid as u32;
                             if (narrow_xid.wrapping_sub(oldest_active_xid) as i32) < 0 {
                                 oldest_active_xid = narrow_xid;
                             }
                         }
-                        oldest_active_xid
+                        pgv::bindings::TransactionId::from(oldest_active_xid)
                     };
                     cp.oldestActiveXid = oldest_active_xid;
                 } else {
@@ -1355,9 +1563,26 @@ impl WalIngest {
 
     fn ingest_standby_record(&mut self, record: StandbyRecord) -> Result<(), WalIngestError> {
         match record {
+            StandbyRecord::RunningXacts64 { oldest, next } => {
+                ensure_walingest!(
+                    has_wide_xids(self.checkpoint.pg_version()),
+                    "unexpected wide running XIDs"
+                );
+                if let CheckPoint::V17(cp) = &mut self.checkpoint {
+                    cp.oldestActiveXid = oldest;
+                    cp.nextXid.value = cp.nextXid.value.max(wal_xid_value(next));
+                    self.checkpoint_modified = true;
+                }
+            }
             StandbyRecord::RunningXacts(running_xacts) => {
                 enum_pgversion_dispatch!(&mut self.checkpoint, CheckPoint, cp, {
-                    cp.oldestActiveXid = running_xacts.oldest_running_xid;
+                    cp.oldestActiveXid =
+                        pgv::bindings::TransactionId::try_from(running_xacts.oldest_running_xid)
+                            .map_err(|_| {
+                                WalIngestErrorKind::LogicalError(anyhow::anyhow!(
+                                    "invalid oldestActiveXid"
+                                ))
+                            })?;
                 });
 
                 self.checkpoint_modified = true;
@@ -1533,7 +1758,7 @@ impl WalIngest {
         &mut self,
         modification: &mut DatadirModification<'_>,
         kind: SlruKind,
-        segno: u32,
+        segno: u64,
         blknum: BlockNumber,
         img: Bytes,
         ctx: &RequestContext,
@@ -1552,7 +1777,7 @@ impl WalIngest {
         &mut self,
         modification: &mut DatadirModification<'_>,
         kind: SlruKind,
-        segno: u32,
+        segno: u64,
         blknum: BlockNumber,
         ctx: &RequestContext,
     ) -> Result<(), WalIngestError> {
@@ -1619,6 +1844,9 @@ async fn get_relsize(
         .await
         .map(Some)
 }
+
+#[cfg(test)]
+mod csn_tests;
 
 #[allow(clippy::bool_assert_comparison)]
 #[cfg(test)]

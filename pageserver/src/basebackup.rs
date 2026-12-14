@@ -234,7 +234,8 @@ where
 {
     ar: &'a mut Builder<&'b mut W>,
     buf: Vec<u8>,
-    current_segment: Option<(SlruKind, u32)>,
+    current_segment: Option<(SlruKind, u64)>,
+    wide_xids: bool,
     total_blocks: usize,
 }
 
@@ -242,11 +243,12 @@ impl<'a, 'b, W> SlruSegmentsBuilder<'a, 'b, W>
 where
     W: AsyncWrite + Send + Sync + Unpin,
 {
-    fn new(ar: &'a mut Builder<&'b mut W>) -> Self {
+    fn new(ar: &'a mut Builder<&'b mut W>, wide_xids: bool) -> Self {
         Self {
             ar,
             buf: Vec::new(),
             current_segment: None,
+            wide_xids,
             total_blocks: 0,
         }
     }
@@ -263,7 +265,7 @@ where
                     )));
                 }
             }
-            SlruKind::MultiXactMembers | SlruKind::MultiXactOffsets => {
+            SlruKind::MultiXactMembers | SlruKind::MultiXactOffsets | SlruKind::CsnLog => {
                 if block.len() != BLCKSZ as usize {
                     return Err(BasebackupError::Server(anyhow!(
                         "invalid {:?} record: block.len()={}",
@@ -300,7 +302,12 @@ where
     async fn flush(&mut self) -> Result<(), BasebackupError> {
         let nblocks = self.buf.len() / BLCKSZ as usize;
         let (kind, segno) = self.current_segment.take().unwrap();
-        let segname = format!("{kind}/{segno:>04X}");
+        let width = if kind.long_names(self.wide_xids) {
+            15
+        } else {
+            4
+        };
+        let segname = format!("{kind}/{segno:0width$X}");
         let header = new_tar_header(&segname, self.buf.len() as u64)?;
         self.ar
             .append(&header, self.buf.as_slice())
@@ -360,13 +367,13 @@ where
                 self.timeline.pg_version,
             )?;
 
-        let lazy_slru_download = self.timeline.get_lazy_slru_download() && !self.full_backup;
-
         let pgversion = self.timeline.pg_version;
+        let wide_xids = postgres_ffi::has_wide_xids(pgversion);
+        let lazy_slru_download = !self.full_backup && self.timeline.get_lazy_slru_download();
         let subdirs = dispatch_pgversion!(pgversion, &pgv::bindings::PGDATA_SUBDIRS[..]);
 
         // Create pgdata subdirs structure
-        for dir in subdirs.iter() {
+        for dir in subdirs.iter().chain(wide_xids.then_some(&"pg_csnlog")) {
             let header = new_tar_header_dir(dir)?;
             self.ar
                 .append(&header, io::empty())
@@ -391,11 +398,25 @@ where
                     .map_err(|e| BasebackupError::Client(e, "send_tarball,add_config_file"))?;
             }
         }
-        if !lazy_slru_download {
+        if !lazy_slru_download || wide_xids {
+            // A rounded-up nextXid can cause CSNLOG extension before an old
+            // page in the same segment is read. O_CREAT + pwrite would shadow
+            // earlier pages with a sparse hole, defeating the ENOENT fetch.
+            // Only omit segments that no active transaction can still update.
+            let oldest_active = if lazy_slru_download {
+                let cp = postgres_ffi::v17::CheckPoint::decode(&checkpoint_bytes)
+                    .context("decode oldestActiveXid for lazy SLRU backup")?;
+                let oldest = postgres_ffi::wal_xid_value(cp.oldestActiveXid);
+                (u64::from(pg_constants::FIRST_NORMAL_TRANSACTION_ID)..=cp.nextXid.value)
+                    .contains(&oldest)
+                    .then_some(oldest)
+            } else {
+                None
+            };
             // Gather non-relational files from object storage pages.
             let slru_partitions = self
                 .timeline
-                .get_slru_keyspace(Version::at(self.lsn), self.ctx)
+                .get_slru_keyspace(Version::at(self.lsn), oldest_active, self.ctx)
                 .await?
                 .partition(
                     self.timeline.get_shard_identity(),
@@ -403,7 +424,7 @@ where
                     BLCKSZ as u64,
                 );
 
-            let mut slru_builder = SlruSegmentsBuilder::new(&mut self.ar);
+            let mut slru_builder = SlruSegmentsBuilder::new(&mut self.ar, wide_xids);
 
             for part in slru_partitions.parts {
                 let query = VersionedKeySpaceQuery::uniform(part, self.lsn);
@@ -527,7 +548,7 @@ where
         }
         for xid in self
             .timeline
-            .list_twophase_files(self.lsn, self.ctx)
+            .list_twophase_files(Version::at(self.lsn), self.ctx)
             .await?
         {
             self.add_twophase_file(xid).await?;

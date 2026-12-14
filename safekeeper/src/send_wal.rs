@@ -12,7 +12,7 @@ use futures::FutureExt;
 use itertools::Itertools;
 use parking_lot::Mutex;
 use postgres_backend::{CopyStreamHandlerEnd, PostgresBackend, PostgresBackendReader, QueryError};
-use postgres_ffi::{MAX_SEND_SIZE, PgMajorVersion, get_current_timestamp};
+use postgres_ffi::{MAX_SEND_SIZE, get_current_timestamp};
 use postgres_ffi_types::TimestampTz;
 use pq_proto::{BeMessage, WalSndKeepAlive, XLogDataBody};
 use safekeeper_api::Term;
@@ -569,9 +569,9 @@ impl SafekeeperPostgresHandler {
                 format,
                 compression,
             } => {
-                let pg_version =
-                    PgMajorVersion::try_from(tli.tli.get_state().await.1.server.pg_version)
-                        .unwrap();
+                let pg_version = crate::state::validate_wal_version(
+                    tli.tli.get_state().await.1.server.pg_version,
+                )?;
                 let end_watch_view = end_watch.view();
                 let wal_residence_guard = tli.wal_residence_guard().await?;
                 let (tx, rx) = tokio::sync::mpsc::channel::<Batch>(2);
@@ -614,6 +614,7 @@ impl SafekeeperPostgresHandler {
                     )?;
 
                     let sender = InterpretedWalSender {
+                        pg_version,
                         format,
                         compression,
                         appname,
@@ -641,6 +642,7 @@ impl SafekeeperPostgresHandler {
                     );
 
                     let sender = InterpretedWalSender {
+                        pg_version,
                         format,
                         compression,
                         appname: appname.clone(),
@@ -991,6 +993,16 @@ struct ReplyReader<IO> {
     tli: WalResidentTimeline,
 }
 
+/// PostgreSQL walreceiver sends the low word followed by the epoch,
+/// each as a network-order u32, including in the wide PG17 ABI.
+fn decode_hot_standby_feedback(payload: &[u8]) -> anyhow::Result<HotStandbyFeedback> {
+    let mut feedback =
+        HotStandbyFeedback::des(payload).context("failed to deserialize HotStandbyFeedback")?;
+    feedback.xmin = feedback.xmin.rotate_left(32);
+    feedback.catalog_xmin = feedback.catalog_xmin.rotate_left(32);
+    Ok(feedback)
+}
+
 impl<IO: AsyncRead + AsyncWrite + Unpin> ReplyReader<IO> {
     async fn run(&mut self) -> Result<(), CopyStreamHandlerEnd> {
         loop {
@@ -1002,15 +1014,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> ReplyReader<IO> {
     async fn handle_feedback(&mut self, msg: &Bytes) -> anyhow::Result<()> {
         match msg.first().cloned() {
             Some(HOT_STANDBY_FEEDBACK_TAG_BYTE) => {
-                // Note: deserializing is on m[1..] because we skip the tag byte.
-                let mut hs_feedback = HotStandbyFeedback::des(&msg[1..])
-                    .context("failed to deserialize HotStandbyFeedback")?;
-                // TODO: xmin/catalog_xmin are serialized by walreceiver.c in this way:
-                // pq_sendint32(&reply_message, xmin);
-                // pq_sendint32(&reply_message, xmin_epoch);
-                // So it is two big endian 32-bit words in low endian order!
-                hs_feedback.xmin = hs_feedback.xmin.rotate_left(32);
-                hs_feedback.catalog_xmin = hs_feedback.catalog_xmin.rotate_left(32);
+                let hs_feedback = decode_hot_standby_feedback(&msg[1..])?;
                 self.ws_guard
                     .walsenders
                     .record_hs_feedback(self.ws_guard.id, &hs_feedback);
@@ -1086,6 +1090,30 @@ mod tests {
                 catalog_xmin: 0,
             },
         })
+    }
+
+    #[test]
+    fn hot_standby_feedback_word_order() -> anyhow::Result<()> {
+        let payload = [
+            1, 2, 3, 4, 5, 6, 7, 8, // timestamp
+            0, 0, 0, 1, 0x12, 0x34, 0x56, 0x78, // xmin low word, epoch
+            0x9a, 0xbc, 0xde, 0xf0, 0x01, 0x02, 0x03, 0x04, // catalog_xmin
+        ];
+        let feedback = decode_hot_standby_feedback(&payload)?;
+        assert_eq!(feedback.ts, 0x0102_0304_0506_0708);
+        assert_eq!(feedback.xmin, 0x1234_5678_0000_0001);
+        assert_eq!(feedback.catalog_xmin, 0x0102_0304_9abc_def0);
+        assert!(decode_hot_standby_feedback(&payload[..23]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hot_standby_feedback_compares_whole_xids() {
+        let mut wss = WalSendersShared::new();
+        push_feedback(&mut wss, hs_feedback(2, (1 << 48) + 3));
+        push_feedback(&mut wss, hs_feedback(3, (1 << 48) - 1));
+        wss.update_reply_feedback();
+        assert_eq!(wss.agg_standby_feedback.hs_feedback.xmin, (1 << 48) - 1);
     }
 
     // test that hs aggregation works as expected

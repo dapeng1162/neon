@@ -1541,12 +1541,16 @@ nm_pack_request(NeonRequest *msg)
 				break;
 			}
 
+		case T_NeonGetSlruSegment64Request:
 		case T_NeonGetSlruSegmentRequest:
 			{
 				NeonGetSlruSegmentRequest *msg_req = (NeonGetSlruSegmentRequest *) msg;
 
 				pq_sendbyte(&s, msg_req->kind);
-				pq_sendint32(&s, msg_req->segno);
+				if (msg->tag == T_NeonGetSlruSegment64Request)
+					pq_sendint64(&s, msg_req->segno);
+				else
+					pq_sendint32(&s, (uint32) msg_req->segno);
 
 				break;
 			}
@@ -1557,6 +1561,7 @@ nm_pack_request(NeonRequest *msg)
 		case T_NeonGetPageResponse:
 		case T_NeonErrorResponse:
 		case T_NeonDbSizeResponse:
+		case T_NeonGetSlruSegment64Response:
 		case T_NeonGetSlruSegmentResponse:
 		default:
 			neon_log(PANIC, "unexpected neon message tag 0x%02x", msg->tag);
@@ -1678,6 +1683,7 @@ nm_unpack_response(StringInfo s)
 				break;
 			}
 
+		case T_NeonGetSlruSegment64Response:
 		case T_NeonGetSlruSegmentResponse:
 		    {
 				NeonGetSlruSegmentResponse *msg_resp;
@@ -1687,11 +1693,14 @@ nm_unpack_response(StringInfo s)
 				if (neon_protocol_version >= 3)
 				{
 					msg_resp->req.kind = pq_getmsgbyte(s);
-					msg_resp->req.segno = pq_getmsgint(s, 4);
+					msg_resp->req.segno = tag == T_NeonGetSlruSegment64Response ?
+						(uint64) pq_getmsgint64(s) : (uint32) pq_getmsgint(s, 4);
 				}
 				msg_resp->req.hdr = resp_hdr;
 
 				n_blocks = pq_getmsgint(s, 4);
+				if (n_blocks < 0 || n_blocks > SLRU_PAGES_PER_SEGMENT)
+					elog(ERROR, "invalid page count %d in SLRU response", n_blocks);
 				msg_resp->n_blocks = n_blocks;
 				memcpy(msg_resp->data, pq_getmsgbytes(s, n_blocks * BLCKSZ), n_blocks * BLCKSZ);
 				pq_getmsgend(s);
@@ -1709,6 +1718,7 @@ nm_unpack_response(StringInfo s)
 		case T_NeonNblocksRequest:
 		case T_NeonGetPageRequest:
 		case T_NeonDbSizeRequest:
+		case T_NeonGetSlruSegment64Request:
 		case T_NeonGetSlruSegmentRequest:
 		default:
 			neon_log(PANIC, "unexpected neon message tag 0x%02x", tag);
@@ -1779,13 +1789,14 @@ nm_to_string(NeonMessage *msg)
 				appendStringInfoChar(&s, '}');
 				break;
 			}
+		case T_NeonGetSlruSegment64Request:
 		case T_NeonGetSlruSegmentRequest:
 			{
 				NeonGetSlruSegmentRequest *msg_req = (NeonGetSlruSegmentRequest *) msg;
 
 				appendStringInfoString(&s, "{\"type\": \"NeonGetSlruSegmentRequest\"");
 				appendStringInfo(&s, ", \"kind\": %u", msg_req->kind);
-				appendStringInfo(&s, ", \"segno\": %u", msg_req->segno);
+				appendStringInfo(&s, ", \"segno\": " UINT64_FORMAT, msg_req->segno);
 				appendStringInfo(&s, ", \"lsn\": \"%X/%X\"", LSN_FORMAT_ARGS(msg_req->hdr.lsn));
 				appendStringInfo(&s, ", \"not_modified_since\": \"%X/%X\"", LSN_FORMAT_ARGS(msg_req->hdr.not_modified_since));
 				appendStringInfoChar(&s, '}');
@@ -1846,6 +1857,7 @@ nm_to_string(NeonMessage *msg)
 
 				break;
 			}
+		case T_NeonGetSlruSegment64Response:
 		case T_NeonGetSlruSegmentResponse:
 			{
 				NeonGetSlruSegmentResponse *msg_resp = (NeonGetSlruSegmentResponse *) msg;
@@ -2399,16 +2411,17 @@ communicator_dbsize(Oid dbNode, neon_request_lsns *request_lsns)
 }
 
 int
-communicator_read_slru_segment(SlruKind kind, int64 segno, neon_request_lsns *request_lsns,
+communicator_read_slru_segment(SlruKind kind, uint64 segno, neon_request_lsns *request_lsns,
 							   void *buffer)
 {
 	int			n_blocks;
 	shardno_t	shard_no = 0; /* All SLRUs are at shard 0 */
 	NeonResponse *resp = NULL;
 	NeonGetSlruSegmentRequest request;
+	bool		wide = (kind == SLRU_CSNLOG || segno > PG_UINT32_MAX);
 
 	request = (NeonGetSlruSegmentRequest) {
-		.hdr.tag = T_NeonGetSlruSegmentRequest,
+		.hdr.tag = wide ? T_NeonGetSlruSegment64Request : T_NeonGetSlruSegmentRequest,
 		.hdr.lsn = request_lsns->request_lsn,
 		.hdr.not_modified_since = request_lsns->not_modified_since,
 		.kind = kind,
@@ -2441,9 +2454,13 @@ communicator_read_slru_segment(SlruKind kind, int64 segno, neon_request_lsns *re
 
 	switch (resp->tag)
 	{
+		case T_NeonGetSlruSegment64Response:
 		case T_NeonGetSlruSegmentResponse:
 		{
-			NeonGetSlruSegmentResponse* slru_resp = (NeonGetSlruSegmentResponse *) resp;
+			NeonGetSlruSegmentResponse *slru_resp = (NeonGetSlruSegmentResponse *) resp;
+
+			if ((resp->tag == T_NeonGetSlruSegment64Response) != wide)
+				NEON_PANIC_CONNECTION_STATE(0, PANIC, "unexpected SLRU response tag 0x%02x", resp->tag);
 			if (neon_protocol_version >= 3)
 			{
 				if (!equal_requests(resp, &request.hdr) ||
@@ -2451,7 +2468,7 @@ communicator_read_slru_segment(SlruKind kind, int64 segno, neon_request_lsns *re
 					slru_resp->req.segno != segno)
 				{
 					NEON_PANIC_CONNECTION_STATE(0, PANIC,
-												"Unexpect response {reqid=" UINT64_HEX_FORMAT ",lsn=%X/%08X, since=%X/%08X, kind=%u, segno=%u} to get SLRU segment request {reqid=" UINT64_HEX_FORMAT ",lsn=%X/%08X, since=%X/%08X, kind=%u, segno=%lluu}",
+												"Unexpect response {reqid=" UINT64_HEX_FORMAT ",lsn=%X/%08X, since=%X/%08X, kind=%u, segno=" UINT64_FORMAT "} to get SLRU segment request {reqid=" UINT64_HEX_FORMAT ",lsn=%X/%08X, since=%X/%08X, kind=%u, segno=%llu}",
 												resp->reqid, LSN_FORMAT_ARGS(resp->lsn), LSN_FORMAT_ARGS(resp->not_modified_since), slru_resp->req.kind, slru_resp->req.segno,
 												request.hdr.reqid, LSN_FORMAT_ARGS(request.hdr.lsn), LSN_FORMAT_ARGS(request.hdr.not_modified_since), kind, (unsigned long long) segno);
 				}

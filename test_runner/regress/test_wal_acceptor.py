@@ -604,7 +604,7 @@ def test_s3_wal_replay(neon_env_builder: NeonEnvBuilder, remote_storage_kind: Re
 
     # recreate timeline on pageserver from scratch
     ps_http.timeline_create(
-        pg_version=PgVersion(str(pg_version)),
+        pg_version=PgVersion.from_wal_version(pg_version),
         tenant_id=tenant_id,
         new_timeline_id=timeline_id,
     )

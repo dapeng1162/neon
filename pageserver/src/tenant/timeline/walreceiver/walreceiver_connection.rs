@@ -343,13 +343,18 @@ pub(super) async fn handle_walreceiver_connection(
                 // were interpreted.
                 let streaming_lsn = Lsn::from(raw.streaming_lsn());
 
-                let batch = InterpretedWalRecords::from_wire(raw.data(), format, compression)
-                    .await
-                    .with_context(|| {
-                        anyhow::anyhow!(
+                let batch = InterpretedWalRecords::from_wire(
+                    raw.data(),
+                    format,
+                    compression,
+                    timeline.pg_version,
+                )
+                .await
+                .with_context(|| {
+                    anyhow::anyhow!(
                         "Failed to deserialize interpreted records ending at LSN {streaming_lsn}"
                     )
-                    })?;
+                })?;
 
                 // Guard against WAL gaps. If the start LSN of the PG WAL section
                 // from which the interpreted records were extracted, doesn't match

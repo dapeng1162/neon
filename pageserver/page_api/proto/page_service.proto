@@ -263,8 +263,10 @@ message GetRelSizeResponse {
 // Requests an SLRU segment. Only valid on shard 0, other shards will error.
 message GetSlruSegmentRequest {
   ReadLsn read_lsn = 1;
+  // Low byte is SlruKind. Set bit 8 for CSNLOG or segno > UINT32_MAX.
+  // Older receivers reject kinds outside uint8 before using a truncated segno.
   uint32 kind = 2;
-  uint32 segno = 3;
+  uint64 segno = 3;
 }
 
 // Returns an SLRU segment.

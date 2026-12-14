@@ -31,10 +31,16 @@ fn test_end_of_wal<C: crate::Crafter>(test_name: &str) {
         .join("..")
         .join("..")
         .join("..");
+    let pg_distrib_dir = env::var_os("POSTGRES_INSTALL_DIR")
+        .map(|path| top_path.join(path))
+        .unwrap_or_else(|| top_path.join("pg_install"));
+    let output = env::var_os("TEST_OUTPUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| top_path.join("test_output"));
     let cfg = Conf {
         pg_version,
-        pg_distrib_dir: top_path.join("pg_install"),
-        datadir: top_path.join(format!("test_output/{test_name}-{PG_MAJORVERSION}")),
+        pg_distrib_dir,
+        datadir: output.join(format!("{test_name}-{PG_MAJORVERSION}")),
     };
     if cfg.datadir.exists() {
         fs::remove_dir_all(&cfg.datadir).unwrap();
@@ -260,5 +266,14 @@ pub fn test_encode_logical_message() {
         105, 120, 0, 109, 101, 115, 115, 97, 103, 101,
     ];
     let actual = encode_logical_message("prefix", "message");
-    assert_eq!(expected, actual[..]);
+    if postgres_ffi::has_wide_xids(MY_PGVERSION) {
+        let expected_wide = [
+            72, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 21, 0, 0,
+            69, 46, 232, 167, 255, 38, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0,
+            0, 0, 0, 0, 112, 114, 101, 102, 105, 120, 0, 109, 101, 115, 115, 97, 103, 101,
+        ];
+        assert_eq!(expected_wide, actual[..]);
+    } else {
+        assert_eq!(expected, actual[..]);
+    }
 }

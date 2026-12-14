@@ -46,6 +46,9 @@ impl ParseCallbacks for PostgresFfiCallbacks {
 fn main() -> anyhow::Result<()> {
     // Tell cargo to invalidate the built crate whenever the wrapper changes
     println!("cargo:rerun-if-changed=bindgen_deps.h");
+    println!("cargo:rerun-if-env-changed=POSTGRES_INSTALL_DIR");
+
+    println!("cargo:rustc-check-cfg=cfg(pg17_csn)");
 
     // Finding the location of C headers for the Postgres server:
     // - if POSTGRES_INSTALL_DIR is set look into it, otherwise look into `<project_root>/pg_install`
@@ -97,6 +100,10 @@ fn main() -> anyhow::Result<()> {
             // All the needed PostgreSQL headers are included from 'bindgen_deps.h'
             //
             .header("bindgen_deps.h")
+            .header_contents(
+                "wal_layout.h",
+                "#include <catalog/catversion.h>\n#include <access/xact.h>",
+            )
             //
             // Tell cargo to invalidate the built crate whenever any of the
             // included header files changed.
@@ -116,12 +123,19 @@ fn main() -> anyhow::Result<()> {
             .allowlist_type("ControlFileData")
             .allowlist_type("CheckPoint")
             .allowlist_type("FullTransactionId")
+            .allowlist_type("xl_xact_prepare")
+            .allowlist_type("xl_xact_xinfo")
+            .allowlist_type("xl_xact_subxacts")
+            .allowlist_type("xl_multixact_create")
+            .allowlist_type("MultiXactMember")
             .allowlist_type("XLogRecord")
             .allowlist_type("XLogPageHeaderData")
             .allowlist_type("XLogLongPageHeaderData")
             .allowlist_var("XLOG_PAGE_MAGIC")
             .allowlist_var("PG_MAJORVERSION_NUM")
             .allowlist_var("PG_CONTROL_FILE_SIZE")
+            .allowlist_var("PG_CONTROL_VERSION")
+            .allowlist_var("CATALOG_VERSION_NO")
             .allowlist_var("PG_CONTROLFILEDATA_OFFSETOF_CRC")
             .allowlist_type("PageHeaderData")
             .allowlist_type("DBState")
@@ -132,11 +146,17 @@ fn main() -> anyhow::Result<()> {
             .explicit_padding(true)
             //
             .clang_arg(format!("-I{inc_server_path}"))
+            .clang_arg("-include")
+            .clang_arg("postgres.h")
             //
             // Finish the builder and generate the bindings.
             //
             .generate()
             .context("Unable to generate bindings")?;
+
+        if *pg_version == "v17" && bindings.to_string().contains("csnPublished") {
+            println!("cargo:rustc-cfg=pg17_csn");
+        }
 
         // Write the bindings to the $OUT_DIR/bindings_$pg_version.rs file.
         let out_path: PathBuf = env::var("OUT_DIR")

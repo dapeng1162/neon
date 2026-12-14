@@ -21,6 +21,34 @@ use crate::safekeeper::{AcceptorState, PgUuid, TermHistory, TermLsn, UNKNOWN_SER
 use crate::timeline::TimelineError;
 use crate::wal_backup_partial::{self};
 
+/// All paths into an SK must agree with the PostgreSQL layouts it was
+/// compiled against. Neither client input nor the control file is trusted.
+pub(crate) fn validate_wal_version(version: PgVersionId) -> Result<PgMajorVersion> {
+    let major = PgMajorVersion::try_from(version)?;
+    anyhow::ensure!(
+        version.has_wide_xids() == postgres_ffi::has_wide_xids(major),
+        "incompatible PostgreSQL WAL format {version} for local {major}"
+    );
+    Ok(major)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("incompatible server version {proposed}, expected {stored}")]
+pub(crate) struct WalVersionMismatch {
+    stored: PgVersionId,
+    proposed: PgVersionId,
+}
+
+pub(crate) fn check_wal_versions(stored: PgVersionId, proposed: PgVersionId) -> Result<()> {
+    // Minor version upgrades are permitted, but neither major nor WAL
+    // format can change once a timeline exists.
+    anyhow::ensure!(
+        validate_wal_version(stored)? == validate_wal_version(proposed)?,
+        WalVersionMismatch { stored, proposed }
+    );
+    Ok(())
+}
+
 /// Persistent information stored on safekeeper node about timeline.
 /// On disk data is prefixed by magic and format version and followed by checksum.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -105,6 +133,7 @@ impl TimelinePersistentState {
         if server_info.pg_version == UNKNOWN_SERVER_VERSION {
             bail!(TimelineError::UninitialinzedPgVersion(*ttid));
         }
+        validate_wal_version(server_info.pg_version)?;
 
         if commit_lsn < start_lsn {
             bail!(
@@ -155,7 +184,11 @@ impl TimelinePersistentState {
             &TenantTimelineId::empty(),
             Configuration::empty(),
             ServerInfo {
-                pg_version: PgVersionId::from(PgMajorVersion::PG17),
+                pg_version: PgVersionId::for_wal(
+                    PgMajorVersion::PG17,
+                    postgres_ffi::has_wide_xids(PgMajorVersion::PG17),
+                )
+                .expect("local PG17 format"),
                 system_id: 0, /* Postgres system identifier */
                 wal_seg_size: WAL_SEGMENT_SIZE as u32,
             },
@@ -222,6 +255,7 @@ where
 
     /// Persist given state. c.f. start_change.
     pub async fn finish_change(&mut self, s: &TimelinePersistentState) -> Result<()> {
+        check_wal_versions(self.pers.server.pg_version, s.server.pg_version)?;
         if s.eq(&*self.pers) {
             // nothing to do if state didn't change
         } else {

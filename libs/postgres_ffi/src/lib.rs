@@ -16,6 +16,27 @@ use utils::lsn::Lsn;
 
 pub use postgres_versioninfo::PgMajorVersion;
 
+/// Largest XID in the PostgreSQL ABIs selected by POSTGRES_INSTALL_DIR.
+/// Used for decoded, in-memory records and interpreted WAL between matching
+/// safekeepers and pageservers. On-disk legacy values retain their u32 layout.
+pub type WalXid = v17::bindings::TransactionId;
+
+/// Return the unsigned value recorded in the WAL header, without assigning
+/// an epoch to a 32-bit XID. This conversion is an identity for wide builds.
+#[inline]
+pub fn wal_xid_value(xid: WalXid) -> u64 {
+    #[cfg(pg17_csn)]
+    return xid;
+    #[cfg(not(pg17_csn))]
+    u64::from(xid)
+}
+
+/// C headers, rather than the PostgreSQL major version alone, select the
+/// experimental PG17 ABI. Earlier versions always use their original ABI.
+pub const fn has_wide_xids(version: PgMajorVersion) -> bool {
+    matches!(version, PgMajorVersion::PG17) && size_of::<WalXid>() == 8
+}
+
 macro_rules! postgres_ffi {
     ($version:ident) => {
         #[path = "."]
@@ -220,6 +241,114 @@ macro_rules! enum_pgversion {
     };
 }
 
+// Keep a mismatched control file and WAL ABI from passing through the build.
+const _: () = assert!(cfg!(pg17_csn) == has_wide_xids(PgMajorVersion::PG17));
+
+impl v17::CheckPoint {
+    pub fn redo_csn(&self) -> Lsn {
+        #[cfg(pg17_csn)]
+        return Lsn(self.csnBeforeRedo);
+        #[cfg(not(pg17_csn))]
+        Lsn::INVALID
+    }
+
+    pub fn published_csn(&self) -> Lsn {
+        #[cfg(pg17_csn)]
+        return Lsn(self.csnPublished);
+        #[cfg(not(pg17_csn))]
+        Lsn::INVALID
+    }
+
+    /// A writer announcement reflects completed publication on the primary.
+    /// The local consumer must already have processed the corresponding WAL.
+    pub fn advance_published_csn(&mut self, lsn: Lsn) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            lsn <= self.redo_csn(),
+            "CSN publication exceeds replayed commit prefix"
+        );
+        #[cfg(pg17_csn)]
+        if lsn.0 > self.csnPublished {
+            self.csnPublished = lsn.0;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn validate_csn(&self, cutoff: Lsn) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.published_csn() <= self.redo_csn() && self.redo_csn() <= cutoff,
+            "checkpoint CSN exceeds replay or requested timeline LSN"
+        );
+        Ok(())
+    }
+
+    /// Commit record ends form a prefix at sequential WAL ingest. A watermark
+    /// from a previous WAL record cannot move the checkpoint backwards.
+    pub fn advance_redo_csn(&mut self, lsn: Lsn) -> bool {
+        #[cfg(pg17_csn)]
+        if lsn.0 > self.csnBeforeRedo {
+            self.csnBeforeRedo = lsn.0;
+            return true;
+        }
+        let _ = lsn;
+        false
+    }
+}
+
+/// Read only the stable prefix, then let the selected binding validate the
+/// layout, including its ABI tag and CRC, before extracting the checkpoint.
+pub fn control_file_version(buf: &[u8]) -> anyhow::Result<PgMajorVersion> {
+    let offset = std::mem::offset_of!(v14::ControlFileData, catalog_version_no);
+    anyhow::ensure!(buf.len() >= offset + 4, "short pg_control file");
+    let catalog = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
+    match catalog {
+        v14::bindings::CATALOG_VERSION_NO => Ok(PgMajorVersion::PG14),
+        v15::bindings::CATALOG_VERSION_NO => Ok(PgMajorVersion::PG15),
+        v16::bindings::CATALOG_VERSION_NO => Ok(PgMajorVersion::PG16),
+        v17::bindings::CATALOG_VERSION_NO => Ok(PgMajorVersion::PG17),
+        _ => anyhow::bail!("unrecognized PostgreSQL catalog version {catalog}"),
+    }
+}
+
+pub struct ImportedControlFile {
+    pub version: PgMajorVersion,
+    pub checkpoint: Lsn,
+    pub redo: Lsn,
+    pub shutdown: bool,
+    pub checkpoint_bytes: Bytes,
+}
+
+impl ImportedControlFile {
+    pub fn decode(buf: &[u8]) -> anyhow::Result<Self> {
+        let version = control_file_version(buf)?;
+        let imported = dispatch_pgversion!(version, {
+            let control = pgv::ControlFileData::decode(buf)?;
+            Self {
+                version,
+                checkpoint: Lsn(control.checkPoint),
+                redo: Lsn(control.checkPointCopy.redo),
+                shutdown: control.state == pgv::DBState_DB_SHUTDOWNED,
+                checkpoint_bytes: control.checkPointCopy.encode()?,
+            }
+        });
+        // generate_pg_control() sets checkPoint=0 for a Neon basebackup and
+        // points checkPointCopy.redo at its normalized startup position.
+        imported.validate_csn(if imported.checkpoint.is_valid() {
+            imported.checkpoint
+        } else {
+            imported.redo
+        })?;
+        Ok(imported)
+    }
+
+    pub fn validate_csn(&self, cutoff: Lsn) -> anyhow::Result<()> {
+        if has_wide_xids(self.version) {
+            v17::CheckPoint::decode(&self.checkpoint_bytes)?.validate_csn(cutoff)?;
+        }
+        Ok(())
+    }
+}
+
 pub mod pg_constants;
 pub mod relfile_utils;
 pub mod walrecord;
@@ -275,6 +404,9 @@ pub fn generate_pg_control(
     lsn: Lsn,
     pg_version: PgMajorVersion,
 ) -> anyhow::Result<(Bytes, u64, bool)> {
+    if has_wide_xids(pg_version) {
+        v17::CheckPoint::decode(checkpoint_bytes)?.validate_csn(lsn)?;
+    }
     dispatch_pgversion!(
         pg_version,
         pgv::xlog_utils::generate_pg_control(pg_control_bytes, checkpoint_bytes, lsn),

@@ -45,7 +45,10 @@ use serde_json::json;
 async fn status_handler(request: Request<Body>) -> Result<Response<Body>, ApiError> {
     check_permission(&request, None)?;
     let conf = get_conf(&request);
-    let status = SafekeeperStatus { id: conf.my_id };
+    let status = SafekeeperStatus {
+        id: conf.my_id,
+        pg17_xid64: postgres_ffi::has_wide_xids(postgres_ffi::PgMajorVersion::PG17),
+    };
     json_response(StatusCode::OK, status)
 }
 
@@ -102,6 +105,7 @@ async fn timeline_create_handler(mut request: Request<Body>) -> Result<Response<
     };
     check_permission(&request, Some(ttid.tenant_id))?;
 
+    crate::state::validate_wal_version(request_data.pg_version).map_err(ApiError::BadRequest)?;
     let server_info = ServerInfo {
         pg_version: request_data.pg_version,
         system_id: request_data.system_id.unwrap_or(0),
@@ -117,7 +121,13 @@ async fn timeline_create_handler(mut request: Request<Body>) -> Result<Response<
             request_data.commit_lsn.unwrap_or(request_data.start_lsn),
         )
         .await
-        .map_err(ApiError::InternalServerError)?;
+        .map_err(|err| {
+            if err.is::<crate::state::WalVersionMismatch>() {
+                ApiError::Conflict(err.to_string())
+            } else {
+                ApiError::InternalServerError(err)
+            }
+        })?;
 
     json_response(StatusCode::OK, ())
 }

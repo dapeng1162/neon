@@ -39,7 +39,7 @@ extern void communicator_prefetch_register_bufferv(BufferTag tag, neon_request_l
 												   BlockNumber nblocks, const bits8 *mask);
 extern bool communicator_prefetch_receive(BufferTag tag);
 
-extern int communicator_read_slru_segment(SlruKind kind, int64 segno,
+extern int communicator_read_slru_segment(SlruKind kind, uint64 segno,
 										  neon_request_lsns *request_lsns,
 										  void *buffer);
 

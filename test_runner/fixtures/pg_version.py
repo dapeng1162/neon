@@ -9,6 +9,10 @@ This fixture is used to determine which version of Postgres to use for tests.
 """
 
 
+# Stored in the existing PG_VERSION_NUM field on the safekeeper WAL protocol.
+PG_XID64_WAL_FLAG = 0x40000000
+
+
 # Inherit PgVersion from str rather than int to make it easier to pass as a command-line argument
 class PgVersion(StrEnum):
     V14 = "14"
@@ -37,6 +41,21 @@ class PgVersion(StrEnum):
     @property
     def v_prefixed(self) -> str:
         return f"v{self.value}"
+
+    def to_wal_version(self, *, pg17_xid64: bool = False) -> int:
+        if pg17_xid64 and self != PgVersion.V17:
+            raise ValueError("64-bit XID WAL requires PostgreSQL 17")
+        return int(self) * 10000 | (PG_XID64_WAL_FLAG if pg17_xid64 else 0)
+
+    @classmethod
+    def from_wal_version(cls, version: int) -> PgVersion:
+        pg_version = version & ~PG_XID64_WAL_FLAG
+        if not 140000 <= pg_version < 180000:
+            raise ValueError(f"Invalid PostgreSQL WAL version {version}")
+        major = cls(str(pg_version // 10000))
+        if version & PG_XID64_WAL_FLAG and major != cls.V17:
+            raise ValueError("64-bit XID WAL requires PostgreSQL 17")
+        return major
 
     @classmethod
     @override

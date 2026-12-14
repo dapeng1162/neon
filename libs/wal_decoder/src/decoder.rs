@@ -8,12 +8,42 @@ use pageserver_api::key::rel_block_to_key;
 use pageserver_api::reltag::{RelTag, SlruKind};
 use pageserver_api::shard::ShardIdentity;
 use postgres_ffi::walrecord::*;
-use postgres_ffi::{PgMajorVersion, pg_constants};
+use postgres_ffi::{PgMajorVersion, WalXid, has_wide_xids, pg_constants};
 use postgres_ffi_types::forknum::VISIBILITYMAP_FORKNUM;
 use utils::lsn::Lsn;
 
 use crate::models::*;
 use crate::serialized_batch::SerializedValueBatch;
+
+/// Validate the fixed main-data prefix before reading heap VM flags.
+/// The C WAL headers end at the last field, excluding tail padding. The
+/// second XID in xl_heap_update is naturally aligned. The Neon variant
+/// fills that gap with a command ID.
+fn check_heap_header(
+    decoded: &DecodedWALRecord,
+    main_len: usize,
+    version: PgMajorVersion,
+) -> anyhow::Result<()> {
+    use pg_constants::*;
+    let width: usize = if has_wide_xids(version) { 8 } else { 4 };
+    let op = decoded.xl_info & XLOG_HEAP_OPMASK;
+    let minimum = match (decoded.xl_rmid, op) {
+        (RM_HEAP_ID, XLOG_HEAP_INSERT) | (RM_NEON_ID, XLOG_NEON_HEAP_INSERT) => 3,
+        (RM_HEAP_ID, XLOG_HEAP_DELETE | XLOG_HEAP_LOCK)
+        | (RM_HEAP2_ID, XLOG_HEAP2_LOCK_UPDATED) => width + 4,
+        (RM_HEAP_ID, XLOG_HEAP_UPDATE | XLOG_HEAP_HOT_UPDATE) => {
+            (width + 4).next_multiple_of(width) + width + 2
+        }
+        (RM_NEON_ID, XLOG_NEON_HEAP_DELETE | XLOG_NEON_HEAP_LOCK) => width + 8,
+        (RM_NEON_ID, XLOG_NEON_HEAP_UPDATE | XLOG_NEON_HEAP_HOT_UPDATE) => width * 2 + 10,
+        (RM_HEAP2_ID, XLOG_HEAP2_MULTI_INSERT) => 4,
+        (RM_NEON_ID, XLOG_NEON_HEAP_MULTI_INSERT) => 8,
+        _ => return Ok(()),
+    };
+    anyhow::ensure!(main_len >= minimum, "short heap WAL header");
+    anyhow::ensure!(!decoded.blocks.is_empty(), "missing heap WAL block");
+    Ok(())
+}
 
 impl InterpretedWalRecord {
     /// Decode and interpreted raw bytes which represent one Postgres WAL record.
@@ -100,7 +130,7 @@ impl MetadataRecord {
             }
             pg_constants::RM_CLOG_ID => Self::decode_clog_record(&mut buf, decoded, pg_version)?,
             pg_constants::RM_XACT_ID => {
-                Self::decode_xact_record(&mut buf, decoded, next_record_lsn)?
+                Self::decode_xact_record(&mut buf, decoded, next_record_lsn, pg_version)?
             }
             pg_constants::RM_MULTIXACT_ID => {
                 Self::decode_multixact_record(&mut buf, decoded, pg_version)?
@@ -119,7 +149,9 @@ impl MetadataRecord {
             pg_constants::RM_LOGICALMSG_ID => {
                 Self::decode_logical_message_record(&mut buf, decoded)?
             }
-            pg_constants::RM_STANDBY_ID => Self::decode_standby_record(&mut buf, decoded)?,
+            pg_constants::RM_STANDBY_ID => {
+                Self::decode_standby_record(&mut buf, decoded, pg_version)?
+            }
             pg_constants::RM_REPLORIGIN_ID => Self::decode_replorigin_record(&mut buf, decoded)?,
             _unexpected => {
                 // TODO: consider failing here instead of blindly doing something without
@@ -195,6 +227,7 @@ impl MetadataRecord {
         decoded: &DecodedWALRecord,
         pg_version: PgMajorVersion,
     ) -> anyhow::Result<Option<MetadataRecord>> {
+        check_heap_header(decoded, buf.remaining(), pg_version)?;
         // Handle VM bit updates that are implicitly part of heap records.
 
         // First, look at the record to determine which VM bits need
@@ -211,7 +244,7 @@ impl MetadataRecord {
 
                     if info == pg_constants::XLOG_HEAP_INSERT {
                         let xlrec = v14::XlHeapInsert::decode(buf);
-                        assert_eq!(0, buf.remaining());
+                        anyhow::ensure!(buf.is_empty(), "extra heap insert data");
                         if (xlrec.flags & pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
@@ -256,7 +289,10 @@ impl MetadataRecord {
                             } else {
                                 size_of::<u16>() * xlrec.ntuples as usize
                             };
-                        assert_eq!(offset_array_len, buf.remaining());
+                        anyhow::ensure!(
+                            offset_array_len == buf.remaining(),
+                            "invalid heap multi-insert offset count"
+                        );
 
                         if (xlrec.flags & pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
@@ -278,7 +314,7 @@ impl MetadataRecord {
 
                     if info == pg_constants::XLOG_HEAP_INSERT {
                         let xlrec = v15::XlHeapInsert::decode(buf);
-                        assert_eq!(0, buf.remaining());
+                        anyhow::ensure!(buf.is_empty(), "extra heap insert data");
                         if (xlrec.flags & pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
@@ -323,7 +359,10 @@ impl MetadataRecord {
                             } else {
                                 size_of::<u16>() * xlrec.ntuples as usize
                             };
-                        assert_eq!(offset_array_len, buf.remaining());
+                        anyhow::ensure!(
+                            offset_array_len == buf.remaining(),
+                            "invalid heap multi-insert offset count"
+                        );
 
                         if (xlrec.flags & pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
@@ -345,19 +384,19 @@ impl MetadataRecord {
 
                     if info == pg_constants::XLOG_HEAP_INSERT {
                         let xlrec = v16::XlHeapInsert::decode(buf);
-                        assert_eq!(0, buf.remaining());
+                        anyhow::ensure!(buf.is_empty(), "extra heap insert data");
                         if (xlrec.flags & pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
                     } else if info == pg_constants::XLOG_HEAP_DELETE {
-                        let xlrec = v16::XlHeapDelete::decode(buf);
+                        let xlrec = v16::XlHeapDelete::decode(buf, pg_version);
                         if (xlrec.flags & pg_constants::XLH_DELETE_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
                     } else if info == pg_constants::XLOG_HEAP_UPDATE
                         || info == pg_constants::XLOG_HEAP_HOT_UPDATE
                     {
-                        let xlrec = v16::XlHeapUpdate::decode(buf);
+                        let xlrec = v16::XlHeapUpdate::decode(buf, pg_version);
                         // the size of tuple data is inferred from the size of the record.
                         // we can't validate the remaining number of bytes without parsing
                         // the tuple data.
@@ -372,7 +411,7 @@ impl MetadataRecord {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
                     } else if info == pg_constants::XLOG_HEAP_LOCK {
-                        let xlrec = v16::XlHeapLock::decode(buf);
+                        let xlrec = v16::XlHeapLock::decode(buf, pg_version);
                         if (xlrec.flags & pg_constants::XLH_LOCK_ALL_FROZEN_CLEARED) != 0 {
                             old_heap_blkno = Some(decoded.blocks[0].blkno);
                             flags = pg_constants::VISIBILITYMAP_ALL_FROZEN;
@@ -390,13 +429,16 @@ impl MetadataRecord {
                             } else {
                                 size_of::<u16>() * xlrec.ntuples as usize
                             };
-                        assert_eq!(offset_array_len, buf.remaining());
+                        anyhow::ensure!(
+                            offset_array_len == buf.remaining(),
+                            "invalid heap multi-insert offset count"
+                        );
 
                         if (xlrec.flags & pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
                     } else if info == pg_constants::XLOG_HEAP2_LOCK_UPDATED {
-                        let xlrec = v16::XlHeapLockUpdated::decode(buf);
+                        let xlrec = v16::XlHeapLockUpdated::decode(buf, pg_version);
                         if (xlrec.flags & pg_constants::XLH_LOCK_ALL_FROZEN_CLEARED) != 0 {
                             old_heap_blkno = Some(decoded.blocks[0].blkno);
                             flags = pg_constants::VISIBILITYMAP_ALL_FROZEN;
@@ -412,19 +454,19 @@ impl MetadataRecord {
 
                     if info == pg_constants::XLOG_HEAP_INSERT {
                         let xlrec = v17::XlHeapInsert::decode(buf);
-                        assert_eq!(0, buf.remaining());
+                        anyhow::ensure!(buf.is_empty(), "extra heap insert data");
                         if (xlrec.flags & pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
                     } else if info == pg_constants::XLOG_HEAP_DELETE {
-                        let xlrec = v17::XlHeapDelete::decode(buf);
+                        let xlrec = v17::XlHeapDelete::decode(buf, pg_version);
                         if (xlrec.flags & pg_constants::XLH_DELETE_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
                     } else if info == pg_constants::XLOG_HEAP_UPDATE
                         || info == pg_constants::XLOG_HEAP_HOT_UPDATE
                     {
-                        let xlrec = v17::XlHeapUpdate::decode(buf);
+                        let xlrec = v17::XlHeapUpdate::decode(buf, pg_version);
                         // the size of tuple data is inferred from the size of the record.
                         // we can't validate the remaining number of bytes without parsing
                         // the tuple data.
@@ -439,7 +481,7 @@ impl MetadataRecord {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
                     } else if info == pg_constants::XLOG_HEAP_LOCK {
-                        let xlrec = v17::XlHeapLock::decode(buf);
+                        let xlrec = v17::XlHeapLock::decode(buf, pg_version);
                         if (xlrec.flags & pg_constants::XLH_LOCK_ALL_FROZEN_CLEARED) != 0 {
                             old_heap_blkno = Some(decoded.blocks[0].blkno);
                             flags = pg_constants::VISIBILITYMAP_ALL_FROZEN;
@@ -457,13 +499,16 @@ impl MetadataRecord {
                             } else {
                                 size_of::<u16>() * xlrec.ntuples as usize
                             };
-                        assert_eq!(offset_array_len, buf.remaining());
+                        anyhow::ensure!(
+                            offset_array_len == buf.remaining(),
+                            "invalid heap multi-insert offset count"
+                        );
 
                         if (xlrec.flags & pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
                     } else if info == pg_constants::XLOG_HEAP2_LOCK_UPDATED {
-                        let xlrec = v17::XlHeapLockUpdated::decode(buf);
+                        let xlrec = v17::XlHeapLockUpdated::decode(buf, pg_version);
                         if (xlrec.flags & pg_constants::XLH_LOCK_ALL_FROZEN_CLEARED) != 0 {
                             old_heap_blkno = Some(decoded.blocks[0].blkno);
                             flags = pg_constants::VISIBILITYMAP_ALL_FROZEN;
@@ -501,6 +546,7 @@ impl MetadataRecord {
         decoded: &DecodedWALRecord,
         pg_version: PgMajorVersion,
     ) -> anyhow::Result<Option<MetadataRecord>> {
+        check_heap_header(decoded, buf.remaining(), pg_version)?;
         // Handle VM bit updates that are implicitly part of heap records.
 
         // First, look at the record to determine which VM bits need
@@ -519,20 +565,20 @@ impl MetadataRecord {
                 match info {
                     pg_constants::XLOG_NEON_HEAP_INSERT => {
                         let xlrec = v17::rm_neon::XlNeonHeapInsert::decode(buf);
-                        assert_eq!(0, buf.remaining());
+                        anyhow::ensure!(buf.is_empty(), "extra heap insert data");
                         if (xlrec.flags & pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
                     }
                     pg_constants::XLOG_NEON_HEAP_DELETE => {
-                        let xlrec = v17::rm_neon::XlNeonHeapDelete::decode(buf);
+                        let xlrec = v17::rm_neon::XlNeonHeapDelete::decode(buf, pg_version);
                         if (xlrec.flags & pg_constants::XLH_DELETE_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
                     }
                     pg_constants::XLOG_NEON_HEAP_UPDATE
                     | pg_constants::XLOG_NEON_HEAP_HOT_UPDATE => {
-                        let xlrec = v17::rm_neon::XlNeonHeapUpdate::decode(buf);
+                        let xlrec = v17::rm_neon::XlNeonHeapUpdate::decode(buf, pg_version);
                         // the size of tuple data is inferred from the size of the record.
                         // we can't validate the remaining number of bytes without parsing
                         // the tuple data.
@@ -557,14 +603,17 @@ impl MetadataRecord {
                             } else {
                                 size_of::<u16>() * xlrec.ntuples as usize
                             };
-                        assert_eq!(offset_array_len, buf.remaining());
+                        anyhow::ensure!(
+                            offset_array_len == buf.remaining(),
+                            "invalid heap multi-insert offset count"
+                        );
 
                         if (xlrec.flags & pg_constants::XLH_INSERT_ALL_VISIBLE_CLEARED) != 0 {
                             new_heap_blkno = Some(decoded.blocks[0].blkno);
                         }
                     }
                     pg_constants::XLOG_NEON_HEAP_LOCK => {
-                        let xlrec = v17::rm_neon::XlNeonHeapLock::decode(buf);
+                        let xlrec = v17::rm_neon::XlNeonHeapLock::decode(buf, pg_version);
                         if (xlrec.flags & pg_constants::XLH_LOCK_ALL_FROZEN_CLEARED) != 0 {
                             old_heap_blkno = Some(decoded.blocks[0].blkno);
                             flags = pg_constants::VISIBILITYMAP_ALL_FROZEN;
@@ -756,21 +805,38 @@ impl MetadataRecord {
     ) -> anyhow::Result<Option<MetadataRecord>> {
         let info = decoded.xl_info & !pg_constants::XLR_INFO_MASK;
 
-        if info == pg_constants::CLOG_ZEROPAGE {
+        if has_wide_xids(pg_version) && info == postgres_ffi::v17::bindings::CLOG_CSN_PUBLISH {
+            anyhow::ensure!(buf.remaining() == 8, "invalid CSN publication length");
+            return Ok(Some(MetadataRecord::Clog(ClogRecord::CsnPublish(Lsn(
+                buf.get_u64_le()
+            )))));
+        }
+        let csn_zero =
+            has_wide_xids(pg_version) && info == postgres_ffi::v17::bindings::CLOG_CSN_ZERO;
+        if info == pg_constants::CLOG_ZEROPAGE || csn_zero {
             let pageno = if pg_version < PgMajorVersion::PG17 {
-                buf.get_u32_le()
+                anyhow::ensure!(buf.remaining() == 4, "invalid CLOG zero page number");
+                u64::from(buf.get_u32_le())
             } else {
-                buf.get_u64_le() as u32
+                anyhow::ensure!(buf.remaining() == 8, "invalid SLRU zero page number");
+                buf.get_u64_le()
             };
-            let segno = pageno / pg_constants::SLRU_PAGES_PER_SEGMENT;
-            let rpageno = pageno % pg_constants::SLRU_PAGES_PER_SEGMENT;
-
-            Ok(Some(MetadataRecord::Clog(ClogRecord::ZeroPage(
-                ClogZeroPage { segno, rpageno },
-            ))))
+            let per_segment = u64::from(pg_constants::SLRU_PAGES_PER_SEGMENT);
+            let page = ClogZeroPage {
+                segno: WalXid::try_from(pageno / per_segment)?,
+                rpageno: (pageno % per_segment) as u32,
+            };
+            Ok(Some(MetadataRecord::Clog(if csn_zero {
+                ClogRecord::CsnZeroPage(page)
+            } else {
+                ClogRecord::ZeroPage(page)
+            })))
         } else {
-            assert_eq!(info, pg_constants::CLOG_TRUNCATE);
-            let xlrec = XlClogTruncate::decode(buf, pg_version);
+            anyhow::ensure!(
+                info == pg_constants::CLOG_TRUNCATE,
+                "unknown CLOG opcode {info:#x}"
+            );
+            let xlrec = XlClogTruncate::decode(buf, pg_version)?;
 
             Ok(Some(MetadataRecord::Clog(ClogRecord::Truncate(
                 ClogTruncate {
@@ -786,13 +852,15 @@ impl MetadataRecord {
         buf: &mut Bytes,
         decoded: &DecodedWALRecord,
         lsn: Lsn,
+        pg_version: PgMajorVersion,
     ) -> anyhow::Result<Option<MetadataRecord>> {
         let info = decoded.xl_info & pg_constants::XLOG_XACT_OPMASK;
         let origin_id = decoded.origin_id;
         let xl_xid = decoded.xl_xid;
 
         if info == pg_constants::XLOG_XACT_COMMIT {
-            let parsed = XlXactParsedRecord::decode(buf, decoded.xl_xid, decoded.xl_info);
+            let parsed =
+                XlXactParsedRecord::decode(buf, decoded.xl_xid, decoded.xl_info, pg_version)?;
             return Ok(Some(MetadataRecord::Xact(XactRecord::Commit(XactCommon {
                 parsed,
                 origin_id,
@@ -800,7 +868,8 @@ impl MetadataRecord {
                 lsn,
             }))));
         } else if info == pg_constants::XLOG_XACT_ABORT {
-            let parsed = XlXactParsedRecord::decode(buf, decoded.xl_xid, decoded.xl_info);
+            let parsed =
+                XlXactParsedRecord::decode(buf, decoded.xl_xid, decoded.xl_info, pg_version)?;
             return Ok(Some(MetadataRecord::Xact(XactRecord::Abort(XactCommon {
                 parsed,
                 origin_id,
@@ -808,7 +877,8 @@ impl MetadataRecord {
                 lsn,
             }))));
         } else if info == pg_constants::XLOG_XACT_COMMIT_PREPARED {
-            let parsed = XlXactParsedRecord::decode(buf, decoded.xl_xid, decoded.xl_info);
+            let parsed =
+                XlXactParsedRecord::decode(buf, decoded.xl_xid, decoded.xl_info, pg_version)?;
             return Ok(Some(MetadataRecord::Xact(XactRecord::CommitPrepared(
                 XactCommon {
                     parsed,
@@ -818,7 +888,8 @@ impl MetadataRecord {
                 },
             ))));
         } else if info == pg_constants::XLOG_XACT_ABORT_PREPARED {
-            let parsed = XlXactParsedRecord::decode(buf, decoded.xl_xid, decoded.xl_info);
+            let parsed =
+                XlXactParsedRecord::decode(buf, decoded.xl_xid, decoded.xl_info, pg_version)?;
             return Ok(Some(MetadataRecord::Xact(XactRecord::AbortPrepared(
                 XactCommon {
                     parsed,
@@ -827,6 +898,21 @@ impl MetadataRecord {
                     lsn,
                 },
             ))));
+        } else if info == pg_constants::XLOG_XACT_ASSIGNMENT && has_wide_xids(pg_version) {
+            anyhow::ensure!(buf.remaining() >= 16, "short XID assignment");
+            let mut max = buf.get_u64_le();
+            let count = buf.get_u32_le() as usize;
+            buf.advance(4); // align xl_xact_assignment.xsub
+            anyhow::ensure!(
+                buf.remaining() == count * 8,
+                "invalid XID assignment length"
+            );
+            for _ in 0..count {
+                max = max.max(buf.get_u64_le());
+            }
+            return Ok(Some(MetadataRecord::Xact(XactRecord::Assignment {
+                max_xid: WalXid::try_from(max)?,
+            })));
         } else if info == pg_constants::XLOG_XACT_PREPARE {
             return Ok(Some(MetadataRecord::Xact(XactRecord::Prepare(
                 XactPrepare {
@@ -850,9 +936,11 @@ impl MetadataRecord {
             || info == pg_constants::XLOG_MULTIXACT_ZERO_MEM_PAGE
         {
             let pageno = if pg_version < PgMajorVersion::PG17 {
+                anyhow::ensure!(buf.remaining() == 4, "invalid MultiXact page length");
                 buf.get_u32_le()
             } else {
-                buf.get_u64_le() as u32
+                anyhow::ensure!(buf.remaining() == 8, "invalid MultiXact page length");
+                u32::try_from(buf.get_u64_le())?
             };
             let segno = pageno / pg_constants::SLRU_PAGES_PER_SEGMENT;
             let rpageno = pageno % pg_constants::SLRU_PAGES_PER_SEGMENT;
@@ -871,11 +959,15 @@ impl MetadataRecord {
                 },
             ))));
         } else if info == pg_constants::XLOG_MULTIXACT_CREATE_ID {
-            let xlrec = XlMultiXactCreate::decode(buf);
+            let xlrec = XlMultiXactCreate::decode(buf, pg_version)?;
             return Ok(Some(MetadataRecord::MultiXact(MultiXactRecord::Create(
                 xlrec,
             ))));
         } else if info == pg_constants::XLOG_MULTIXACT_TRUNCATE_ID {
+            anyhow::ensure!(
+                buf.remaining() == size_of::<XlMultiXactTruncate>(),
+                "invalid MultiXact truncate length"
+            );
             let xlrec = XlMultiXactTruncate::decode(buf);
             return Ok(Some(MetadataRecord::MultiXact(MultiXactRecord::Truncate(
                 xlrec,
@@ -951,10 +1043,19 @@ impl MetadataRecord {
     fn decode_standby_record(
         buf: &mut Bytes,
         decoded: &DecodedWALRecord,
+        pg_version: PgMajorVersion,
     ) -> anyhow::Result<Option<MetadataRecord>> {
         let info = decoded.xl_info & pg_constants::XLR_RMGR_INFO_MASK;
         if info == pg_constants::XLOG_RUNNING_XACTS {
-            let xlrec = XlRunningXacts::decode(buf);
+            let xlrec = XlRunningXacts::decode(buf, pg_version)?;
+            if has_wide_xids(pg_version) {
+                return Ok(Some(MetadataRecord::Standby(
+                    StandbyRecord::RunningXacts64 {
+                        oldest: xlrec.oldest_running_xid,
+                        next: xlrec.next_xid,
+                    },
+                )));
+            }
             return Ok(Some(MetadataRecord::Standby(StandbyRecord::RunningXacts(
                 StandbyRunningXacts {
                     oldest_running_xid: xlrec.oldest_running_xid,
@@ -983,5 +1084,45 @@ impl MetadataRecord {
         }
 
         Ok(None)
+    }
+}
+
+#[test]
+fn heap_header_sizes_include_full_transaction_ids() {
+    use pg_constants::*;
+    for version in [PgMajorVersion::PG16, PgMajorVersion::PG17] {
+        for (rmid, op, legacy_size, wide_size) in [
+            (RM_HEAP_ID, XLOG_HEAP_DELETE, 8, 12),
+            (RM_HEAP_ID, XLOG_HEAP_UPDATE, 14, 26),
+            (RM_HEAP2_ID, XLOG_HEAP2_LOCK_UPDATED, 8, 12),
+            (RM_NEON_ID, XLOG_NEON_HEAP_DELETE, 12, 16),
+            (RM_NEON_ID, XLOG_NEON_HEAP_UPDATE, 18, 26),
+            (RM_NEON_ID, XLOG_NEON_HEAP_LOCK, 12, 16),
+        ] {
+            let mut record = DecodedWALRecord {
+                xl_rmid: rmid,
+                xl_info: op,
+                ..Default::default()
+            };
+            let size = if has_wide_xids(version) {
+                wide_size
+            } else {
+                legacy_size
+            };
+            assert!(check_heap_header(&record, size, version).is_err());
+            record.blocks.push(DecodedBkpBlock::default());
+            for len in [size - 1, size] {
+                let mut payload = Bytes::from(vec![0; len]);
+                let decoded = if rmid == RM_NEON_ID {
+                    MetadataRecord::decode_neonmgr_record(&mut payload, &record, version)
+                } else {
+                    MetadataRecord::decode_heapam_record(&mut payload, &record, version)
+                };
+                assert_eq!(decoded.is_ok(), len == size);
+                if decoded.is_ok() {
+                    assert!(payload.is_empty());
+                }
+            }
+        }
     }
 }

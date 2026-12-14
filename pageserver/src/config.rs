@@ -642,6 +642,16 @@ impl PageServerConf {
 
     pub fn dummy_conf(repo_dir: Utf8PathBuf) -> Self {
         let pg_distrib_dir = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../pg_install");
+        // Tests must launch the same PostgreSQL ABI as bindgen, including
+        // when an isolated installation is used for experimental builds.
+        #[cfg(test)]
+        let pg_distrib_dir = std::env::var("POSTGRES_INSTALL_DIR")
+            .map(|dir| {
+                Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("..")
+                    .join(dir)
+            })
+            .unwrap_or(pg_distrib_dir);
 
         let mut config_toml = pageserver_api::config::ConfigToml {
             wait_lsn_timeout: Duration::from_secs(60),

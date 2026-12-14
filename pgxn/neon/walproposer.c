@@ -199,6 +199,10 @@ WalProposerCreate(WalProposerConfig *config, walproposer_api api)
 		wp_log(FATAL, "neon.timeline_id is not provided");
 	wp->greetRequest.timeline_id = wp->config->neon_timeline;
 	wp->greetRequest.pg_version = PG_VERSION_NUM;
+#ifdef NEON_XID64
+	/* Both greeting protocols use this field. See PgVersionId in Rust. */
+	wp->greetRequest.pg_version |= 0x40000000U;
+#endif
 	wp->greetRequest.system_id = wp->config->systemId;
 	wp->greetRequest.wal_seg_size = wp->config->wal_segment_size;
 

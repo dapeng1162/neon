@@ -199,17 +199,17 @@ MXACT_MEMBER_BITS_PER_XACT = 8
 MXACT_MEMBER_FLAGS_PER_BYTE = 1
 MULTIXACT_FLAGBYTES_PER_GROUP = 4
 MULTIXACT_MEMBERS_PER_MEMBERGROUP = MULTIXACT_FLAGBYTES_PER_GROUP * MXACT_MEMBER_FLAGS_PER_BYTE
-MULTIXACT_MEMBERGROUP_SIZE = 4 * MULTIXACT_MEMBERS_PER_MEMBERGROUP + MULTIXACT_FLAGBYTES_PER_GROUP
-MULTIXACT_MEMBERGROUPS_PER_PAGE = int(BLCKSZ / MULTIXACT_MEMBERGROUP_SIZE)
-MULTIXACT_MEMBERS_PER_PAGE = MULTIXACT_MEMBERGROUPS_PER_PAGE * MULTIXACT_MEMBERS_PER_MEMBERGROUP
 
 
 def MultiXactIdToOffsetSegment(xid: int):
-    return int(xid / (SLRU_PAGES_PER_SEGMENT * MULTIXACT_OFFSETS_PER_PAGE))
+    return xid // (SLRU_PAGES_PER_SEGMENT * MULTIXACT_OFFSETS_PER_PAGE)
 
 
-def MXOffsetToMemberSegment(off: int):
-    return int(off / (SLRU_PAGES_PER_SEGMENT * MULTIXACT_MEMBERS_PER_PAGE))
+def MXOffsetToMemberSegment(off: int, xid_bytes: int):
+    assert xid_bytes in (4, 8)
+    group_size = xid_bytes * MULTIXACT_MEMBERS_PER_MEMBERGROUP + MULTIXACT_FLAGBYTES_PER_GROUP
+    members_per_page = (BLCKSZ // group_size) * MULTIXACT_MEMBERS_PER_MEMBERGROUP
+    return off // (SLRU_PAGES_PER_SEGMENT * members_per_page)
 
 
 def advance_multixid_to(
@@ -229,6 +229,7 @@ def advance_multixid_to(
     # back to pg_resetwal, there's no option to leave it alone.
     with vanilla_pg.connect() as conn:
         with conn.cursor() as cur:
+            xid_bytes = query_scalar(cur, "SELECT typlen FROM pg_type WHERE oid = 'xid'::regtype")
             # Make sure the oldest-multi-xid value in the control file is up-to-date
             cur.execute("checkpoint")
             cur.execute("select oldest_multi_xid, next_multixact_id from pg_control_checkpoint()")
@@ -263,7 +264,7 @@ def advance_multixid_to(
         of.write("\0" * SLRU_PAGES_PER_SEGMENT * BLCKSZ)
         of.flush()
 
-    segname = f"{MXOffsetToMemberSegment(next_multi_offset):04X}"
+    segname = f"{MXOffsetToMemberSegment(next_multi_offset, xid_bytes):04X}"
     log.info(f"Creating dummy segment pg_multixact/members/{segname}")
     with open(vanilla_pg.pgdatadir / "pg_multixact" / "members" / segname, "w") as of:
         of.write("\0" * SLRU_PAGES_PER_SEGMENT * BLCKSZ)

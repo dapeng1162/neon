@@ -294,21 +294,28 @@ impl GlobalTimelines {
         start_lsn: Lsn,
         commit_lsn: Lsn,
     ) -> Result<Arc<Timeline>> {
+        crate::state::validate_wal_version(server_info.pg_version)?;
         let generation = Some(mconf.generation);
 
-        let (conf, _, _, _) = {
+        let (conf, existing) = {
             let state = self.state.lock().unwrap();
-            if let Ok(timeline) = state.get(&ttid) {
-                // Timeline already exists, return it.
-                return Ok(timeline);
-            }
-
-            if state.has_tombstone(&ttid, generation) {
+            let existing = state.get(&ttid).ok();
+            if existing.is_none() && state.has_tombstone(&ttid, generation) {
                 anyhow::bail!(TimelineError::Deleted(ttid));
             }
-
-            state.get_dependencies()
+            (state.conf.clone(), existing)
         };
+        if let Some(timeline) = existing {
+            let stored = timeline
+                .read_shared_state()
+                .await
+                .sk
+                .state()
+                .server
+                .pg_version;
+            crate::state::check_wal_versions(stored, server_info.pg_version)?;
+            return Ok(timeline);
+        }
 
         info!("creating new timeline {}", ttid);
 

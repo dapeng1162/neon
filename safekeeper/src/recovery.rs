@@ -271,6 +271,12 @@ async fn recover(
         .await?
         .json()
         .await?;
+    // A peer recovery issues VoteRequest and Elected directly, without a
+    // proposer greeting. Validate the donor before either can change state.
+    crate::state::check_wal_versions(
+        tli.get_state().await.1.server.pg_version,
+        timeline_info.pg_info.pg_version,
+    )?;
     if timeline_info.acceptor_state.term != donor.term {
         bail!(
             "donor term changed from {} to {}",

@@ -2128,7 +2128,13 @@ neon_end_unlogged_build(SMgrRelation reln)
 #define STRPREFIX(str, prefix) (strncmp(str, prefix, strlen(prefix)) == 0)
 
 static int
-neon_read_slru_segment(SMgrRelation reln, const char* path, int segno, void* buffer)
+neon_read_slru_segment(SMgrRelation reln, const char *path,
+#ifdef NEON_XID64
+						uint64 segno,
+#else
+						int segno,
+#endif
+						void *buffer)
 {
 	XLogRecPtr	request_lsn,
 				not_modified_since;
@@ -2166,6 +2172,10 @@ neon_read_slru_segment(SMgrRelation reln, const char* path, int segno, void* buf
 
 	if (STRPREFIX(path, "pg_xact"))
 		kind = SLRU_CLOG;
+#ifdef NEON_XID64
+	else if (STRPREFIX(path, "pg_csnlog"))
+		kind = SLRU_CSNLOG;
+#endif
 	else if (STRPREFIX(path, "pg_multixact/members"))
 		kind = SLRU_MULTIXACT_MEMBERS;
 	else if (STRPREFIX(path, "pg_multixact/offsets"))

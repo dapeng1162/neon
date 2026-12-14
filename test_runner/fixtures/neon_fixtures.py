@@ -69,6 +69,7 @@ from fixtures.pageserver.utils import (
     wait_for_last_record_lsn,
 )
 from fixtures.paths import get_test_repo_dir, shared_snapshot_dir
+from fixtures.pg_version import PgVersion
 from fixtures.port_distributor import PortDistributor
 from fixtures.remote_storage import (
     LocalFsStorage,
@@ -117,7 +118,6 @@ if TYPE_CHECKING:
 
     from fixtures.h2server import H2Server
     from fixtures.paths import SnapshotDirLocked
-    from fixtures.pg_version import PgVersion
 
     T = TypeVar("T")
 
@@ -5637,7 +5637,9 @@ class Safekeeper(LogUtils):
         init_lsn = ps_timeline_detail["last_record_lsn"]
         log.info(f"initial LSN: {init_lsn}")
         # sk timeline creation request expects minor version
-        pg_version = ps_timeline_detail["pg_version"] * 10000
+        pg_version = PgVersion(str(ps_timeline_detail["pg_version"])).to_wal_version(
+            pg17_xid64=ps_timeline_detail.get("pg17_xid64", False)
+        )
         # create inital mconf
         create_r = TimelineCreateRequest(
             tenant_id, timeline_id, mconf, pg_version, Lsn(init_lsn), commit_lsn=None

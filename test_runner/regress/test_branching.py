@@ -11,6 +11,7 @@ from fixtures.common_types import Lsn, TimelineId
 from fixtures.log_helper import log
 from fixtures.pageserver.http import PageserverApiException
 from fixtures.pageserver.utils import wait_until_tenant_active
+from fixtures.pg_version import PG_XID64_WAL_FLAG, PgVersion
 from fixtures.safekeeper.http import MembershipConfiguration, TimelineCreateRequest
 from fixtures.utils import query_scalar
 from performance.test_perf_pgbench import get_scales_matrix
@@ -145,6 +146,45 @@ def test_branching_unnormalized_start_lsn(neon_simple_env: NeonEnv, pg_bin: PgBi
     pg_bin.run_capture(["pgbench", "-i", endpoint1.connstr()])
 
 
+def test_safekeeper_wal_format_at_creation(neon_env_builder: NeonEnvBuilder):
+    """Reject format changes before any control file is created or replaced."""
+    env = neon_env_builder.init_configs()
+    env.start()
+    sk = env.safekeepers[0]
+    client = sk.http_client()
+    status = client.get(f"http://localhost:{client.port}/v1/status")
+    status.raise_for_status()
+    version = PgVersion.V17.to_wal_version(pg17_xid64=status.json().get("pg17_xid64", False)) + 5
+    assert PgVersion.from_wal_version(version) == PgVersion.V17
+    tenant_id = env.initial_tenant
+    timeline_id = env.initial_timeline
+    mconf = MembershipConfiguration(generation=1, members=[sk.safekeeper_id()], new_members=None)
+
+    def create(pg_version: int):
+        client.timeline_create(
+            TimelineCreateRequest(tenant_id, timeline_id, mconf, pg_version, Lsn(0), None)
+        )
+
+    for invalid in [0, 180000, 160005 | PG_XID64_WAL_FLAG, version ^ PG_XID64_WAL_FLAG]:
+        with pytest.raises(client.HTTPError) as rejected:
+            create(invalid)
+        assert rejected.value.response.status_code == 400
+        assert not client.timeline_list()
+
+    create(version)
+    create(version)
+    assert client.timeline_status(tenant_id, timeline_id).pg_version == version
+    with pytest.raises(client.HTTPError) as conflict:
+        create(160005)
+    assert conflict.value.response.status_code == 409
+    with pytest.raises(client.HTTPError) as mismatch:
+        create(version ^ PG_XID64_WAL_FLAG)
+    assert mismatch.value.response.status_code == 400
+    sk.stop()
+    sk.start()
+    assert sk.http_client().timeline_status(tenant_id, timeline_id).pg_version == version
+
+
 def test_cannot_create_endpoint_on_non_uploaded_timeline(neon_env_builder: NeonEnvBuilder):
     """
     Endpoint should not be possible to create because branch has not been uploaded.
@@ -167,12 +207,19 @@ def test_cannot_create_endpoint_on_non_uploaded_timeline(neon_env_builder: NeonE
 
     sk = env.safekeepers[0]
     assert sk
-    sk.http_client().timeline_create(
+    # This test creates the SK timeline before the PS timeline exists.
+    sk_http = sk.http_client()
+    status = sk_http.get(f"http://localhost:{sk_http.port}/v1/status")
+    status.raise_for_status()
+    pg_version = env.pg_version.to_wal_version(
+        pg17_xid64=env.pg_version == PgVersion.V17 and status.json().get("pg17_xid64", False)
+    )
+    sk_http.timeline_create(
         TimelineCreateRequest(
             env.initial_tenant,
             env.initial_timeline,
             MembershipConfiguration(generation=1, members=[sk.safekeeper_id()], new_members=None),
-            int(env.pg_version) * 10000,
+            pg_version,
             Lsn(0),
             None,
         )

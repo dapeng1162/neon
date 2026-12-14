@@ -2593,6 +2593,11 @@ impl PageServerHandler {
 
         let kind = SlruKind::from_repr(req.kind)
             .ok_or(PageStreamError::BadRequest("invalid SLRU kind".into()))?;
+        if !kind.valid_segment(postgres_ffi::has_wide_xids(timeline.pg_version), req.segno) {
+            return Err(PageStreamError::BadRequest(
+                "invalid SLRU segment for timeline".into(),
+            ));
+        }
         let segment = timeline.get_slru_segment(kind, req.segno, lsn, ctx).await?;
 
         Ok(PagestreamGetSlruSegmentResponse { req: *req, segment })

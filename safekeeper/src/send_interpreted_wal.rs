@@ -655,6 +655,7 @@ impl Drop for InterpretedWalReaderHandle {
 }
 
 pub(crate) struct InterpretedWalSender<'a, IO> {
+    pub(crate) pg_version: PgMajorVersion,
     pub(crate) format: InterpretedFormat,
     pub(crate) compression: Option<Compression>,
     pub(crate) appname: Option<String>,
@@ -694,7 +695,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> InterpretedWalSender<'_, IO> {
 
                     let buf = batch
                         .records
-                        .to_wire(self.format, self.compression)
+                        .to_wire(self.format, self.compression, self.pg_version)
                         .await
                         .with_context(|| "Failed to serialize interpreted WAL")
                         .map_err(CopyStreamHandlerEnd::from)?;

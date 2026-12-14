@@ -13,8 +13,7 @@ use pageserver_api::reltag::{RelTag, SlruKind};
 use postgres_ffi::relfile_utils::*;
 use postgres_ffi::waldecoder::WalStreamDecoder;
 use postgres_ffi::{
-    BLCKSZ, ControlFileData, DBState_DB_SHUTDOWNED, Oid, WAL_SEGMENT_SIZE, XLogFileName,
-    pg_constants,
+    BLCKSZ, ImportedControlFile, Oid, WAL_SEGMENT_SIZE, XLogFileName, pg_constants,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_tar::Archive;
@@ -35,10 +34,8 @@ pub fn get_lsn_from_controlfile(path: &Utf8Path) -> Result<Lsn> {
     let controlfile_path = path.join("global").join("pg_control");
     let controlfile_buf = std::fs::read(&controlfile_path)
         .with_context(|| format!("reading controlfile: {controlfile_path}"))?;
-    let controlfile = ControlFileData::decode(&controlfile_buf)?;
-    let lsn = controlfile.checkPoint;
-
-    Ok(Lsn(lsn))
+    let controlfile = ImportedControlFile::decode(&controlfile_buf)?;
+    Ok(controlfile.checkpoint)
 }
 
 ///
@@ -53,7 +50,7 @@ pub async fn import_timeline_from_postgres_datadir(
     pgdata_lsn: Lsn,
     ctx: &RequestContext,
 ) -> Result<()> {
-    let mut pg_control: Option<ControlFileData> = None;
+    let mut pg_control: Option<ImportedControlFile> = None;
 
     // TODO this shoud be start_lsn, which is not necessarily equal to end_lsn (aka lsn)
     // Then fishing out pg_control would be unnecessary
@@ -88,11 +85,11 @@ pub async fn import_timeline_from_postgres_datadir(
     // We expect the Postgres server to be shut down cleanly.
     let pg_control = pg_control.context("pg_control file not found")?;
     ensure!(
-        pg_control.state == DBState_DB_SHUTDOWNED,
+        pg_control.shutdown,
         "Postgres cluster was not shut down cleanly"
     );
     ensure!(
-        pg_control.checkPointCopy.redo == pgdata_lsn.0,
+        pg_control.redo == pgdata_lsn,
         "unexpected checkpoint REDO pointer"
     );
 
@@ -102,7 +99,7 @@ pub async fn import_timeline_from_postgres_datadir(
     import_wal(
         &pgdata_path.join("pg_wal"),
         tline,
-        Lsn(pg_control.checkPointCopy.redo),
+        pg_control.redo,
         pgdata_lsn,
         ctx,
     )
@@ -217,7 +214,10 @@ async fn import_slru(
         .file_name()
         .with_context(|| format!("missing slru filename for path {path:?}"))?
         .to_string_lossy();
-    let segno = u32::from_str_radix(filename, 16)?;
+    let wide = postgres_ffi::has_wide_xids(modification.tline.pg_version);
+    let segno = slru
+        .parse_segment(wide, filename)
+        .with_context(|| format!("invalid segment {path:?}"))?;
 
     ensure!(len % BLCKSZ as usize == 0); // we assume SLRU block size is the same as BLCKSZ
     let nblocks = len / BLCKSZ as usize;
@@ -332,6 +332,10 @@ async fn import_wal(
                 nrecords += 1;
 
                 trace!("imported record at {} (end {})", lsn, endpoint);
+            } else {
+                // A checkpoint or a transaction can span a WAL segment.
+                // Poll again only after feeding bytes from the next file.
+                break;
             }
         }
 
@@ -360,7 +364,7 @@ pub async fn import_basebackup_from_tar(
     let mut modification = tline.begin_modification_for_import(base_lsn);
     modification.init_empty()?;
 
-    let mut pg_control: Option<ControlFileData> = None;
+    let mut pg_control: Option<ImportedControlFile> = None;
 
     // Import base
     let mut entries = Archive::new(reader).entries()?;
@@ -394,7 +398,9 @@ pub async fn import_basebackup_from_tar(
     }
 
     // sanity check: ensure that pg_control is loaded
-    let _pg_control = pg_control.context("pg_control file not found")?;
+    pg_control
+        .context("pg_control file not found")?
+        .validate_csn(base_lsn)?;
 
     modification.commit(ctx).await?;
     Ok(())
@@ -407,6 +413,12 @@ pub async fn import_wal_from_tar(
     end_lsn: Lsn,
     ctx: &RequestContext,
 ) -> Result<()> {
+    // The backup manifest gives an exclusive end pointer. Unlike local
+    // checkpoint import, no record starting at this position belongs to us.
+    ensure!(
+        start_lsn <= end_lsn,
+        "backwards WAL range {start_lsn}..{end_lsn}"
+    );
     // Set up walingest mutable state
     let mut waldecoder = WalStreamDecoder::new(start_lsn, tline.pg_version);
     let mut segno = start_lsn.segment_number(WAL_SEGMENT_SIZE);
@@ -419,7 +431,7 @@ pub async fn import_wal_from_tar(
     info!("importing wal until {}", end_lsn);
     let mut pg_wal_tar = Archive::new(reader);
     let mut pg_wal_entries = pg_wal_tar.entries()?;
-    while last_lsn <= end_lsn {
+    while last_lsn < end_lsn {
         let bytes = {
             let mut entry = pg_wal_entries
                 .next()
@@ -455,11 +467,19 @@ pub async fn import_wal_from_tar(
             }
         };
 
-        waldecoder.feed_bytes(&bytes[offset..]);
+        waldecoder.feed_bytes(
+            bytes
+                .get(offset..)
+                .context("WAL segment shorter than start offset")?,
+        );
 
         let mut modification = tline.begin_modification_for_import(last_lsn);
-        while last_lsn <= end_lsn {
+        while last_lsn < end_lsn {
             if let Some((lsn, recdata)) = waldecoder.poll_decode()? {
+                ensure!(
+                    lsn <= end_lsn,
+                    "WAL end {end_lsn} is inside record ending at {lsn}"
+                );
                 let interpreted = InterpretedWalRecord::from_bytes_filtered(
                     recdata,
                     &shard,
@@ -476,6 +496,8 @@ pub async fn import_wal_from_tar(
                 last_lsn = lsn;
 
                 debug!("imported record at {} (end {})", lsn, end_lsn);
+            } else {
+                break;
             }
         }
 
@@ -501,13 +523,43 @@ pub async fn import_wal_from_tar(
     Ok(())
 }
 
+/// A file in pg_twophase includes the trailing CRC, but an XLOG_XACT_PREPARE
+/// record (and consequently the stored layer image) excludes it. Keep a single
+/// representation so a basebackup can recompute and append the CRC exactly once.
+pub(crate) fn decode_twophase_file(
+    filename: &str,
+    mut data: Bytes,
+    version: postgres_ffi::PgMajorVersion,
+) -> anyhow::Result<(u64, Bytes)> {
+    let width = if version >= postgres_ffi::PgMajorVersion::PG17 {
+        16
+    } else {
+        8
+    };
+    ensure!(
+        filename.len() == width,
+        "invalid two-phase filename {filename}"
+    );
+    let xid = u64::from_str_radix(filename, 16)?;
+    ensure!(data.len() >= 16, "short two-phase file {filename}");
+    let expected = data.split_off(data.len() - 4);
+    ensure!(
+        expected.as_ref() == crc32c::crc32c(&data).to_le_bytes(),
+        "invalid two-phase CRC {filename}"
+    );
+    if postgres_ffi::has_wide_xids(version) {
+        postgres_ffi::walrecord::prepared_max_xid(&data, postgres_ffi::WalXid::try_from(xid)?)?;
+    }
+    Ok((xid, data))
+}
+
 async fn import_file(
     modification: &mut DatadirModification<'_>,
     file_path: &Path,
     reader: &mut (impl AsyncRead + Send + Sync + Unpin),
     len: usize,
     ctx: &RequestContext,
-) -> Result<Option<ControlFileData>> {
+) -> Result<Option<ImportedControlFile>> {
     let file_name = match file_path.file_name() {
         Some(name) => name.to_string_lossy(),
         None => return Ok(None),
@@ -528,9 +580,12 @@ async fn import_file(
                 let bytes = read_all_bytes(reader).await?;
 
                 // Extract the checkpoint record and import it separately.
-                let pg_control = ControlFileData::decode(&bytes[..])?;
-                let checkpoint_bytes = pg_control.checkPointCopy.encode()?;
-                modification.put_checkpoint(checkpoint_bytes)?;
+                let pg_control = ImportedControlFile::decode(&bytes[..])?;
+                ensure!(
+                    pg_control.version == modification.tline.pg_version,
+                    "pg_control version does not match timeline"
+                );
+                modification.put_checkpoint(pg_control.checkpoint_bytes.clone())?;
                 debug!("imported control file");
 
                 // Import it as ControlFile
@@ -577,6 +632,10 @@ async fn import_file(
                 debug!("imported rel creation");
             }
         }
+    } else if file_path.starts_with("pg_csnlog") {
+        if modification.tline.tenant_shard_id.is_shard_zero() {
+            import_slru(modification, SlruKind::CsnLog, file_path, reader, len, ctx).await?;
+        }
     } else if file_path.starts_with("pg_xact") {
         let slru = SlruKind::Clog;
 
@@ -603,10 +662,8 @@ async fn import_file(
 
         // In PostgreSQL v17, this is a 64-bit FullTransactionid. In previous versions,
         // it's a 32-bit TransactionId, which fits in u64 anyway.
-        let xid = u64::from_str_radix(file_name.as_ref(), 16)?;
-        modification
-            .put_twophase_file(xid, Bytes::copy_from_slice(&bytes[..]), ctx)
-            .await?;
+        let (xid, image) = decode_twophase_file(&file_name, bytes, modification.tline.pg_version)?;
+        modification.put_twophase_file(xid, image, ctx).await?;
         debug!("imported twophase file");
     } else if file_path.starts_with("pg_wal") {
         debug!("found wal file in base section. ignore it");

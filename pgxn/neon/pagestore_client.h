@@ -31,6 +31,7 @@ typedef enum
 	T_NeonGetPageRequest,
 	T_NeonDbSizeRequest,
 	T_NeonGetSlruSegmentRequest,
+	T_NeonGetSlruSegment64Request,
 	/* future tags above this line */
 	T_NeonTestRequest = 99, /* only in cfg(feature = "testing") */
 
@@ -41,6 +42,7 @@ typedef enum
 	T_NeonErrorResponse,
 	T_NeonDbSizeResponse,
 	T_NeonGetSlruSegmentResponse,
+	T_NeonGetSlruSegment64Response,
 	/* future tags above this line */
 	T_NeonTestResponse = 199, /* only in cfg(feature = "testing") */
 } NeonMessageTag;
@@ -62,7 +64,8 @@ typedef struct
 typedef enum {
 	SLRU_CLOG,
 	SLRU_MULTIXACT_MEMBERS,
-	SLRU_MULTIXACT_OFFSETS
+	SLRU_MULTIXACT_OFFSETS,
+	SLRU_CSNLOG
 } SlruKind;
 
 /*--
@@ -125,7 +128,7 @@ typedef struct
 {
 	NeonRequest hdr;
 	SlruKind	kind;
-	int			segno;
+	uint64		segno;
 } NeonGetSlruSegmentRequest;
 
 

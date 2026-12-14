@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use byteorder::{LittleEndian, ReadBytesExt};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use postgres_ffi::{MAX_SEND_SIZE, TimeLineID};
-use postgres_versioninfo::{PgMajorVersion, PgVersionId};
+use postgres_versioninfo::PgVersionId;
 use pq_proto::SystemId;
 use safekeeper_api::membership::{
     INVALID_GENERATION, MemberSet, SafekeeperGeneration as Generation, SafekeeperId,
@@ -25,7 +25,7 @@ use utils::lsn::Lsn;
 use utils::pageserver_feedback::PageserverFeedback;
 
 use crate::metrics::{MISC_OPERATION_SECONDS, PROPOSER_ACCEPTOR_MESSAGES_TOTAL};
-use crate::state::TimelineState;
+use crate::state::{TimelineState, check_wal_versions, validate_wal_version};
 use crate::{control_file, wal_storage};
 
 pub const SK_PROTO_VERSION_2: u32 = 2;
@@ -508,11 +508,13 @@ impl ProposerAcceptorMessage {
                     let wal_seg_size = msg_bytes
                         .get_u32_f()
                         .with_context(|| "reading wal_seg_size")?;
+                    let pg_version = PgVersionId::from_wal_version(pg_version)?;
+                    validate_wal_version(pg_version)?;
                     let g = ProposerGreeting {
                         tenant_id,
                         timeline_id,
                         mconf,
-                        pg_version: PgVersionId::from_full_pg_version(pg_version),
+                        pg_version,
                         system_id,
                         wal_seg_size,
                     };
@@ -612,6 +614,7 @@ impl ProposerAcceptorMessage {
             match tag {
                 'g' => {
                     let msgv2 = ProposerGreetingV2::des_from(&mut stream)?;
+                    validate_wal_version(msgv2.pg_version)?;
                     let g = ProposerGreeting {
                         tenant_id: msgv2.tenant_id,
                         timeline_id: msgv2.timeline_id,
@@ -895,6 +898,7 @@ where
         wal_store: WAL,
         node_id: NodeId,
     ) -> Result<SafeKeeper<CTRL, WAL>> {
+        validate_wal_version(state.server.pg_version)?;
         if state.tenant_id == TenantId::from([0u8; 16])
             || state.timeline_id == TimelineId::from([0u8; 16])
         {
@@ -938,6 +942,7 @@ where
         &mut self,
         msg: &ProposerAcceptorMessage,
     ) -> Result<Option<AcceptorProposerMessage>> {
+        validate_wal_version(self.state.server.pg_version)?;
         let res = match msg {
             ProposerAcceptorMessage::Greeting(msg) => self.handle_greeting(msg).await,
             ProposerAcceptorMessage::VoteRequest(msg) => self.handle_vote_request(msg).await,
@@ -971,20 +976,7 @@ where
         &mut self,
         msg: &ProposerGreeting,
     ) -> Result<Option<AcceptorProposerMessage>> {
-        /* Postgres major version mismatch is treated as fatal error
-         * because safekeepers parse WAL headers and the format
-         * may change between versions.
-         */
-        if PgMajorVersion::try_from(msg.pg_version)?
-            != PgMajorVersion::try_from(self.state.server.pg_version)?
-            && self.state.server.pg_version != UNKNOWN_SERVER_VERSION
-        {
-            bail!(
-                "incompatible server version {}, expected {}",
-                msg.pg_version,
-                self.state.server.pg_version
-            );
-        }
+        check_wal_versions(self.state.server.pg_version, msg.pg_version)?;
 
         if msg.tenant_id != self.state.tenant_id {
             bail!(
@@ -1020,9 +1012,7 @@ where
 
             let mut state = self.state.start_change();
             state.server.system_id = msg.system_id;
-            if msg.pg_version != UNKNOWN_SERVER_VERSION {
-                state.server.pg_version = msg.pg_version;
-            }
+            state.server.pg_version = msg.pg_version;
             self.state.finish_change(&state).await?;
         }
 
@@ -1432,6 +1422,123 @@ mod tests {
 
     use super::*;
     use crate::state::{EvictionState, TimelinePersistentState};
+
+    #[test]
+    fn greeting_validates_wal_format_on_both_protocols() -> Result<()> {
+        use postgres_versioninfo::PgMajorVersion;
+
+        let wide = postgres_ffi::has_wide_xids(PgMajorVersion::PG17);
+        let flag = 0x4000_0000;
+        for proto in [SK_PROTO_VERSION_2, SK_PROTO_VERSION_3] {
+            for (version, valid) in [
+                (140011, true),
+                (150012, true),
+                (160013, true),
+                (170005, !wide),
+                (flag | 170005, wide),
+                (0, false),
+                (139999, false),
+                (180000, false),
+                (flag | 160005, false),
+                (u32::MAX, false),
+            ] {
+                let mut wire = BytesMut::new();
+                if proto == SK_PROTO_VERSION_2 {
+                    wire.put_u64_le(u64::from(b'g'));
+                    wire.put_u32_le(proto);
+                    wire.put_u32_le(version);
+                    wire.put_slice(&[0; 16]);
+                    wire.put_u64_le(42);
+                    wire.put_slice(&[1; 16]);
+                    wire.put_slice(&[2; 16]);
+                    wire.put_u32_le(1);
+                    wire.put_u32_le(WAL_SEGMENT_SIZE as u32);
+                } else {
+                    wire.put_u8(b'g');
+                    AcceptorProposerMessage::put_cstr(&mut wire, &TenantId::generate().to_string());
+                    AcceptorProposerMessage::put_cstr(
+                        &mut wire,
+                        &TimelineId::generate().to_string(),
+                    );
+                    AcceptorProposerMessage::serialize_mconf(&mut wire, &Configuration::empty());
+                    wire.put_u32(version);
+                    wire.put_u64(42);
+                    wire.put_u32(WAL_SEGMENT_SIZE as u32);
+                }
+                let wire = wire.freeze();
+                assert!(
+                    ProposerAcceptorMessage::parse(wire.slice(..wire.len() - 1), proto).is_err()
+                );
+                let parsed = ProposerAcceptorMessage::parse(wire, proto);
+                if valid {
+                    let ProposerAcceptorMessage::Greeting(msg) = parsed? else {
+                        panic!("expected greeting")
+                    };
+                    assert_eq!(msg.pg_version, PgVersionId::from_wal_version(version)?);
+                } else {
+                    assert!(
+                        parsed.is_err(),
+                        "accepted version {version} on protocol {proto}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reject_greeting_before_acceptor_changes() -> Result<()> {
+        let original = test_sk_state();
+        let storage = InMemoryState {
+            persisted_state: original.clone(),
+        };
+        let mut sk = SafeKeeper::new(
+            TimelineState::new(storage),
+            DummyWalStore { lsn: Lsn(0) },
+            NodeId(0),
+        )?;
+        let mut greeting = ProposerGreeting {
+            tenant_id: original.tenant_id,
+            timeline_id: original.timeline_id,
+            mconf: original.mconf.clone(),
+            pg_version: PgVersionId::from_wal_version(150005)?,
+            system_id: original.server.system_id + 1,
+            wal_seg_size: original.server.wal_seg_size,
+        };
+        assert!(sk.handle_greeting(&greeting).await.is_err());
+        assert_eq!(sk.state.deref(), &original);
+        let minor = if original.server.pg_version.has_wide_xids() {
+            0x4000_0000 | 170005
+        } else {
+            170005
+        };
+        greeting.pg_version = PgVersionId::from_wal_version(minor)?;
+        sk.handle_greeting(&greeting).await?;
+        assert_eq!(sk.state.server.pg_version, greeting.pg_version);
+        Ok(())
+    }
+
+    #[test]
+    fn append_response_full_xid_byte_order() -> Result<()> {
+        let mut response = AppendResponse::term_only(Generation::new(1), 1);
+        response.hs_feedback.xmin = 0x1234_5678_0000_0001;
+        response.hs_feedback.catalog_xmin = 0x0102_0304_9abc_def0;
+        let msg = AcceptorProposerMessage::AppendResponse(response);
+        let mut wire = BytesMut::new();
+        msg.serialize(&mut wire, SK_PROTO_VERSION_3)?;
+        // walproposer.c uses pq_getmsgint64 for V3, pq_getmsgint64_le for V2.
+        assert_eq!(
+            &wire[37..],
+            b"\x12\x34\x56\x78\0\0\0\x01\x01\x02\x03\x04\x9a\xbc\xde\xf0"
+        );
+        wire.clear();
+        msg.serialize(&mut wire, SK_PROTO_VERSION_2)?;
+        assert_eq!(
+            &wire[40..],
+            b"\x01\0\0\0\x78\x56\x34\x12\xf0\xde\xbc\x9a\x04\x03\x02\x01"
+        );
+        Ok(())
+    }
 
     // fake storage for tests
     struct InMemoryState {

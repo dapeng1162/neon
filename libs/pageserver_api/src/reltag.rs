@@ -182,12 +182,47 @@ pub enum SlruKind {
     Clog = 0,
     MultiXactMembers,
     MultiXactOffsets,
+    CsnLog,
+}
+
+impl SlruKind {
+    /// Largest segment name accepted by PostgreSQL long-segment SLRUs.
+    pub const MAX_SEGNO: u64 = (1 << 60) - 1;
+    /// SlruFileName and SlruCorrectSegmentFilenameLength use 4–6 hex
+    /// digits for the short directories, even though the wire uses u32.
+    const MAX_SHORT_SEGNO: u64 = (1 << 24) - 1;
+
+    pub fn long_names(self, wide_xids: bool) -> bool {
+        wide_xids && matches!(self, Self::Clog | Self::CsnLog)
+    }
+
+    pub fn valid_segment(self, wide_xids: bool, segno: u64) -> bool {
+        if self.long_names(wide_xids) {
+            segno <= Self::MAX_SEGNO
+        } else {
+            self != Self::CsnLog && segno <= Self::MAX_SHORT_SEGNO
+        }
+    }
+
+    pub fn parse_segment(self, wide_xids: bool, name: &str) -> Option<u64> {
+        let valid_len = if self.long_names(wide_xids) {
+            name.len() == 15
+        } else {
+            (4..=6).contains(&name.len())
+        };
+        if !valid_len || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')) {
+            return None;
+        }
+        let segno = u64::from_str_radix(name, 16).ok()?;
+        self.valid_segment(wide_xids, segno).then_some(segno)
+    }
 }
 
 impl fmt::Display for SlruKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Clog => write!(f, "pg_xact"),
+            Self::CsnLog => write!(f, "pg_csnlog"),
             Self::MultiXactMembers => write!(f, "pg_multixact/members"),
             Self::MultiXactOffsets => write!(f, "pg_multixact/offsets"),
         }

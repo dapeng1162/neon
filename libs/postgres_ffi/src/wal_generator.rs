@@ -4,12 +4,12 @@ use bytes::{Bytes, BytesMut};
 use crc32c::crc32c_append;
 use utils::lsn::Lsn;
 
-use super::bindings::{RmgrId, XLogLongPageHeaderData, XLogPageHeaderData, XLOG_PAGE_MAGIC};
-use super::xlog_utils::{
-    XlLogicalMessage, XLOG_RECORD_CRC_OFFS, XLOG_SIZE_OF_XLOG_RECORD, XLP_BKP_REMOVABLE,
-    XLP_FIRST_IS_CONTRECORD,
-};
 use super::XLogRecord;
+use super::bindings::{RmgrId, XLOG_PAGE_MAGIC, XLogLongPageHeaderData, XLogPageHeaderData};
+use super::xlog_utils::{
+    XLOG_RECORD_CRC_OFFS, XLOG_SIZE_OF_XLOG_RECORD, XLP_BKP_REMOVABLE, XLP_FIRST_IS_CONTRECORD,
+    XlLogicalMessage,
+};
 use crate::pg_constants::{
     RM_LOGICALMSG_ID, XLOG_LOGICAL_MESSAGE, XLP_LONG_HEADER, XLR_BLOCK_ID_DATA_LONG,
     XLR_BLOCK_ID_DATA_SHORT,
@@ -27,6 +27,10 @@ impl Record {
     /// Encodes the WAL record including an XLogRecord header. prev_lsn is the start position of
     /// the previous record in the WAL -- this is ignored by the Safekeeper, but not Postgres.
     pub fn encode(&self, prev_lsn: Lsn) -> Bytes {
+        self.encode_with_xid(prev_lsn, 0)
+    }
+
+    pub fn encode_with_xid(&self, prev_lsn: Lsn, xid: super::bindings::TransactionId) -> Bytes {
         // Prefix data with block ID and length.
         let data_header = Bytes::from(match self.data.len() {
             0 => vec![],
@@ -40,12 +44,11 @@ impl Record {
         // Construct the WAL record header.
         let mut header = XLogRecord {
             xl_tot_len: (XLOG_SIZE_OF_XLOG_RECORD + data_header.len() + self.data.len()) as u32,
-            xl_xid: 0,
+            xl_xid: xid,
             xl_prev: prev_lsn.into(),
             xl_info: self.info,
             xl_rmid: self.rmid,
-            __bindgen_padding_0: [0; 2],
-            xl_crc: 0, // see below
+            ..Default::default() // Padding and CRC are initially zero.
         };
 
         // Compute the CRC checksum for the data, and the header up to the CRC field.

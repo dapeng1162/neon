@@ -17,6 +17,8 @@ use crate::{ServerInfo, Term};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SafekeeperStatus {
     pub id: NodeId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pg17_xid64: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

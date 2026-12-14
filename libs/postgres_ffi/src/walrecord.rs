@@ -11,36 +11,106 @@ use utils::lsn::Lsn;
 
 use crate::{
     BLCKSZ, BlockNumber, MultiXactId, MultiXactOffset, MultiXactStatus, Oid, PgMajorVersion,
-    RepOriginId, TransactionId, XLOG_SIZE_OF_XLOG_RECORD, XLogRecord, pg_constants,
+    RepOriginId, WalXid, has_wide_xids, pg_constants,
 };
+
+/// The SQL XID type is selected at build time for PG17, but a single
+/// pageserver continues to consume WAL from older servers too.
+fn read_xid(buf: &mut Bytes, version: PgMajorVersion) -> WalXid {
+    if has_wide_xids(version) {
+        let mut bytes = [0; size_of::<WalXid>()];
+        buf.copy_to_slice(&mut bytes);
+        WalXid::from_le_bytes(bytes)
+    } else {
+        WalXid::from(buf.get_u32_le())
+    }
+}
+
+/// Extract high-water XID from a wide PREPARE record without modifying its
+/// image. Two-phase state contains a MAXALIGNed header, GID and child array.
+pub fn prepared_max_xid(data: &[u8], xid: WalXid) -> anyhow::Result<WalXid> {
+    use crate::v17::bindings::xl_xact_prepare as Header;
+    use std::mem::offset_of;
+
+    anyhow::ensure!(data.len() >= size_of::<Header>(), "short PREPARE record");
+    let header_xid = (&data[offset_of!(Header, xid)..]).get_u64_le();
+    anyhow::ensure!(
+        header_xid == crate::wal_xid_value(xid),
+        "inconsistent prepared XID"
+    );
+    let gidlen = (&data[offset_of!(Header, gidlen)..]).get_u16_le() as usize;
+    let count = (&data[offset_of!(Header, nsubxacts)..]).get_u32_le() as usize;
+    let start = size_of::<Header>().next_multiple_of(8) + gidlen.next_multiple_of(8);
+    anyhow::ensure!(
+        start <= data.len() && count <= (data.len() - start) / 8,
+        "short PREPARE subtransaction array"
+    );
+    let mut children = &data[start..];
+    let mut max = header_xid;
+    for _ in 0..count {
+        max = max.max(children.get_u64_le());
+    }
+    Ok(WalXid::try_from(max)?)
+}
+
+struct RecordHeader {
+    xl_tot_len: u32,
+    xl_xid: WalXid,
+    xl_rmid: u8,
+    xl_info: u8,
+}
+
+impl RecordHeader {
+    fn decode(buf: &mut Bytes, version: PgMajorVersion) -> Result<Self, DeserializeError> {
+        dispatch_pgversion!(version, {
+            let header = pgv::XLogRecord::from_bytes(buf)?;
+            Ok(Self {
+                xl_tot_len: header.xl_tot_len,
+                xl_xid: WalXid::from(header.xl_xid),
+                xl_rmid: header.xl_rmid,
+                xl_info: header.xl_info,
+            })
+        })
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct XlMultiXactCreate {
+pub struct XlMultiXactCreate<Xid = WalXid> {
     pub mid: MultiXactId,
     /* new MultiXact's ID */
     pub moff: MultiXactOffset,
     /* its starting offset in members file */
     pub nmembers: u32,
     /* number of member XIDs */
-    pub members: Vec<MultiXactMember>,
+    pub members: Vec<MultiXactMember<Xid>>,
 }
 
 impl XlMultiXactCreate {
-    pub fn decode(buf: &mut Bytes) -> XlMultiXactCreate {
+    pub fn decode(buf: &mut Bytes, version: PgMajorVersion) -> anyhow::Result<Self> {
+        let header = dispatch_pgversion!(
+            version,
+            std::mem::offset_of!(pgv::bindings::xl_multixact_create, members)
+        );
+        let width = dispatch_pgversion!(version, size_of::<pgv::bindings::MultiXactMember>());
+        anyhow::ensure!(buf.remaining() >= header, "short MultiXact header");
         let mid = buf.get_u32_le();
         let moff = buf.get_u32_le();
         let nmembers = buf.get_u32_le();
-        let mut members = Vec::new();
-        for _ in 0..nmembers {
-            members.push(MultiXactMember::decode(buf));
-        }
-        XlMultiXactCreate {
+        buf.advance(header - 12);
+        anyhow::ensure!(
+            buf.remaining() == nmembers as usize * width,
+            "invalid MultiXact member array"
+        );
+        let members = (0..nmembers)
+            .map(|_| MultiXactMember::decode(buf, version))
+            .collect();
+        Ok(Self {
             mid,
             moff,
             nmembers,
             members,
-        }
+        })
     }
 }
 
@@ -128,17 +198,19 @@ pub struct RelFileNode {
 
 #[repr(C)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MultiXactMember {
-    pub xid: TransactionId,
+pub struct MultiXactMember<Xid = WalXid> {
+    pub xid: Xid,
     pub status: MultiXactStatus,
 }
 
 impl MultiXactMember {
-    pub fn decode(buf: &mut Bytes) -> MultiXactMember {
-        MultiXactMember {
-            xid: buf.get_u32_le(),
-            status: buf.get_u32_le(),
+    pub fn decode(buf: &mut Bytes, version: PgMajorVersion) -> MultiXactMember {
+        let xid = read_xid(buf, version);
+        let status = buf.get_u32_le();
+        if has_wide_xids(version) {
+            buf.advance(4); // Trailing padding in each array element.
         }
+        MultiXactMember { xid, status }
     }
 }
 
@@ -186,7 +258,7 @@ impl DecodedBkpBlock {
 
 #[derive(Default)]
 pub struct DecodedWALRecord {
-    pub xl_xid: TransactionId,
+    pub xl_xid: WalXid,
     pub xl_info: u8,
     pub xl_rmid: u8,
     pub record: Bytes, // raw XLogRecord
@@ -259,7 +331,7 @@ pub fn decode_wal_record(
     // 1. Parse XLogRecord struct
 
     // FIXME: assume little-endian here
-    let xlogrec = XLogRecord::from_bytes(&mut buf)?;
+    let xlogrec = RecordHeader::decode(&mut buf, pg_version)?;
 
     tracing::trace!(
         "decode_wal_record xl_rmid = {} xl_info = {}",
@@ -267,61 +339,63 @@ pub fn decode_wal_record(
         xlogrec.xl_info
     );
 
-    let remaining: usize = xlogrec.xl_tot_len as usize - XLOG_SIZE_OF_XLOG_RECORD;
+    anyhow::ensure!(
+        xlogrec.xl_tot_len as usize == record.len(),
+        "WAL record length does not match xl_tot_len"
+    );
 
-    if buf.remaining() != remaining {
-        //TODO error
-    }
-
-    let mut max_block_id = 0;
+    let mut last_block_id = None;
     let mut blocks_total_len: u32 = 0;
     let mut main_data_len = 0;
-    let mut datatotal: u32 = 0;
+    let mut datatotal = 0usize;
     decoded.blocks.clear();
 
     // 2. Decode the headers.
     // XLogRecordBlockHeaders if any,
     // XLogRecordDataHeader[Short|Long]
-    while buf.remaining() > datatotal as usize {
+    while buf.remaining() > datatotal {
         let block_id = buf.get_u8();
 
         match block_id {
             pg_constants::XLR_BLOCK_ID_DATA_SHORT => {
                 /* XLogRecordDataHeaderShort */
+                anyhow::ensure!(buf.has_remaining(), "short WAL data header");
                 main_data_len = buf.get_u8() as u32;
-                datatotal += main_data_len;
+                datatotal += main_data_len as usize;
+                break;
             }
 
             pg_constants::XLR_BLOCK_ID_DATA_LONG => {
                 /* XLogRecordDataHeaderLong */
+                anyhow::ensure!(buf.remaining() >= 4, "short long WAL data header");
                 main_data_len = buf.get_u32_le();
-                datatotal += main_data_len;
+                datatotal += main_data_len as usize;
+                break;
             }
 
             pg_constants::XLR_BLOCK_ID_ORIGIN => {
                 // RepOriginId is uint16
+                anyhow::ensure!(buf.remaining() >= 2, "short WAL origin");
                 origin_id = buf.get_u16_le();
             }
 
             pg_constants::XLR_BLOCK_ID_TOPLEVEL_XID => {
-                // TransactionId is uint32
-                buf.advance(4);
+                let width =
+                    dispatch_pgversion!(pg_version, size_of::<pgv::bindings::TransactionId>());
+                anyhow::ensure!(buf.remaining() >= width, "short top-level XID");
+                buf.advance(width);
             }
 
             0..=pg_constants::XLR_MAX_BLOCK_ID => {
                 /* XLogRecordBlockHeader */
                 let mut blk = DecodedBkpBlock::new();
 
-                if block_id <= max_block_id {
-                    // TODO
-                    //report_invalid_record(state,
-                    //			  "out-of-order block_id %u at %X/%X",
-                    //			  block_id,
-                    //			  (uint32) (state->ReadRecPtr >> 32),
-                    //			  (uint32) state->ReadRecPtr);
-                    //    goto err;
-                }
-                max_block_id = block_id;
+                anyhow::ensure!(
+                    last_block_id.is_none_or(|id| id < block_id),
+                    "out-of-order WAL block id"
+                );
+                last_block_id = Some(block_id);
+                anyhow::ensure!(buf.remaining() >= 3, "short WAL block header");
 
                 let fork_flags: u8 = buf.get_u8();
                 blk.forknum = fork_flags & pg_constants::BKPBLOCK_FORK_MASK;
@@ -331,13 +405,18 @@ pub fn decode_wal_record(
                 blk.will_init = (fork_flags & pg_constants::BKPBLOCK_WILL_INIT) != 0;
                 blk.data_len = buf.get_u16_le();
 
-                /* TODO cross-check that the HAS_DATA flag is set iff data_length > 0 */
+                anyhow::ensure!(
+                    blk.has_data == (blk.data_len != 0),
+                    "invalid WAL block data length"
+                );
 
-                datatotal += blk.data_len as u32;
+                datatotal += blk.data_len as usize;
                 blocks_total_len += blk.data_len as u32;
 
                 if blk.has_image {
+                    anyhow::ensure!(buf.remaining() >= 5, "short WAL image header");
                     blk.bimg_len = buf.get_u16_le();
+                    anyhow::ensure!(blk.bimg_len <= BLCKSZ, "oversized WAL image");
                     blk.hole_offset = buf.get_u16_le();
                     blk.bimg_info = buf.get_u8();
 
@@ -355,6 +434,7 @@ pub fn decode_wal_record(
 
                     if blk_img_is_compressed {
                         if blk.bimg_info & pg_constants::BKPIMAGE_HAS_HOLE != 0 {
+                            anyhow::ensure!(buf.remaining() >= 2, "short WAL image hole");
                             blk.hole_length = buf.get_u16_le();
                         } else {
                             blk.hole_length = 0;
@@ -362,7 +442,7 @@ pub fn decode_wal_record(
                     } else {
                         blk.hole_length = BLCKSZ - blk.bimg_len;
                     }
-                    datatotal += blk.bimg_len as u32;
+                    datatotal += blk.bimg_len as usize;
                     blocks_total_len += blk.bimg_len as u32;
 
                     /*
@@ -436,23 +516,20 @@ pub fn decode_wal_record(
                     }
                 }
                 if fork_flags & pg_constants::BKPBLOCK_SAME_REL == 0 {
+                    anyhow::ensure!(buf.remaining() >= 12, "short WAL relation locator");
                     rnode_spcnode = buf.get_u32_le();
                     rnode_dbnode = buf.get_u32_le();
                     rnode_relnode = buf.get_u32_le();
                     got_rnode = true;
                 } else if !got_rnode {
-                    // TODO
-                    /*
-                    report_invalid_record(state,
-                                    "pg_constants::BKPBLOCK_SAME_REL set but no previous rel at %X/%X",
-                                    (uint32) (state->ReadRecPtr >> 32), (uint32) state->ReadRecPtr);
-                    goto err;           */
+                    anyhow::bail!("missing previous WAL relation locator");
                 }
 
                 blk.rnode_spcnode = rnode_spcnode;
                 blk.rnode_dbnode = rnode_dbnode;
                 blk.rnode_relnode = rnode_relnode;
 
+                anyhow::ensure!(buf.remaining() >= 4, "short WAL block number");
                 blk.blkno = buf.get_u32_le();
                 tracing::trace!(
                     "this record affects {}/{}/{} blk {}",
@@ -465,13 +542,12 @@ pub fn decode_wal_record(
                 decoded.blocks.push(blk);
             }
 
-            _ => {
-                // TODO: invalid block_id
-            }
+            _ => anyhow::bail!("invalid WAL block id {block_id}"),
         }
     }
 
     // 3. Decode blocks.
+    anyhow::ensure!(datatotal == buf.remaining(), "invalid WAL data length");
     let mut ptr = record.len() - buf.remaining();
     for blk in decoded.blocks.iter_mut() {
         if blk.has_image {
@@ -677,20 +753,23 @@ pub mod v15 {
 pub mod v16 {
     use bytes::{Buf, Bytes};
 
-    pub use super::v14::{XlHeapInsert, XlHeapLockUpdated, XlHeapMultiInsert, XlParameterChange};
-    use crate::{OffsetNumber, TransactionId};
+    pub use super::v14::{XlHeapInsert, XlHeapMultiInsert, XlParameterChange};
+    use crate::{OffsetNumber, PgMajorVersion, WalXid, walrecord::read_xid};
+
+    // Same fields in xl_heap_lock_updated, including the XID alignment.
+    pub type XlHeapLockUpdated = XlHeapDelete;
 
     pub struct XlHeapDelete {
-        pub xmax: TransactionId,
+        pub xmax: WalXid,
         pub offnum: OffsetNumber,
         pub infobits_set: u8,
         pub flags: u8,
     }
 
     impl XlHeapDelete {
-        pub fn decode(buf: &mut Bytes) -> XlHeapDelete {
+        pub fn decode(buf: &mut Bytes, version: PgMajorVersion) -> XlHeapDelete {
             XlHeapDelete {
-                xmax: buf.get_u32_le(),
+                xmax: read_xid(buf, version),
                 offnum: buf.get_u16_le(),
                 infobits_set: buf.get_u8(),
                 flags: buf.get_u8(),
@@ -701,22 +780,29 @@ pub mod v16 {
     #[repr(C)]
     #[derive(Debug)]
     pub struct XlHeapUpdate {
-        pub old_xmax: TransactionId,
+        pub old_xmax: WalXid,
         pub old_offnum: OffsetNumber,
         pub old_infobits_set: u8,
         pub flags: u8,
-        pub new_xmax: TransactionId,
+        pub new_xmax: WalXid,
         pub new_offnum: OffsetNumber,
     }
 
     impl XlHeapUpdate {
-        pub fn decode(buf: &mut Bytes) -> XlHeapUpdate {
+        pub fn decode(buf: &mut Bytes, version: PgMajorVersion) -> XlHeapUpdate {
             XlHeapUpdate {
-                old_xmax: buf.get_u32_le(),
+                old_xmax: read_xid(buf, version),
                 old_offnum: buf.get_u16_le(),
                 old_infobits_set: buf.get_u8(),
                 flags: buf.get_u8(),
-                new_xmax: buf.get_u32_le(),
+                new_xmax: {
+                    // new_xmax follows four bytes of other fields in
+                    // xl_heap_update. xl_neon_heap_update has a CID there.
+                    if crate::has_wide_xids(version) {
+                        buf.advance(4);
+                    }
+                    read_xid(buf, version)
+                },
                 new_offnum: buf.get_u16_le(),
             }
         }
@@ -725,16 +811,16 @@ pub mod v16 {
     #[repr(C)]
     #[derive(Debug)]
     pub struct XlHeapLock {
-        pub locking_xid: TransactionId,
+        pub locking_xid: WalXid,
         pub offnum: OffsetNumber,
         pub infobits_set: u8,
         pub flags: u8,
     }
 
     impl XlHeapLock {
-        pub fn decode(buf: &mut Bytes) -> XlHeapLock {
+        pub fn decode(buf: &mut Bytes, version: PgMajorVersion) -> XlHeapLock {
             XlHeapLock {
-                locking_xid: buf.get_u32_le(),
+                locking_xid: read_xid(buf, version),
                 offnum: buf.get_u16_le(),
                 infobits_set: buf.get_u8(),
                 flags: buf.get_u8(),
@@ -746,7 +832,7 @@ pub mod v16 {
     pub mod rm_neon {
         use bytes::{Buf, Bytes};
 
-        use crate::{OffsetNumber, TransactionId};
+        use crate::{OffsetNumber, PgMajorVersion, WalXid, walrecord::read_xid};
 
         #[repr(C)]
         #[derive(Debug)]
@@ -787,7 +873,7 @@ pub mod v16 {
         #[repr(C)]
         #[derive(Debug)]
         pub struct XlNeonHeapDelete {
-            pub xmax: TransactionId,
+            pub xmax: WalXid,
             pub offnum: OffsetNumber,
             pub infobits_set: u8,
             pub flags: u8,
@@ -795,9 +881,9 @@ pub mod v16 {
         }
 
         impl XlNeonHeapDelete {
-            pub fn decode(buf: &mut Bytes) -> XlNeonHeapDelete {
+            pub fn decode(buf: &mut Bytes, version: PgMajorVersion) -> XlNeonHeapDelete {
                 XlNeonHeapDelete {
-                    xmax: buf.get_u32_le(),
+                    xmax: read_xid(buf, version),
                     offnum: buf.get_u16_le(),
                     infobits_set: buf.get_u8(),
                     flags: buf.get_u8(),
@@ -809,24 +895,24 @@ pub mod v16 {
         #[repr(C)]
         #[derive(Debug)]
         pub struct XlNeonHeapUpdate {
-            pub old_xmax: TransactionId,
+            pub old_xmax: WalXid,
             pub old_offnum: OffsetNumber,
             pub old_infobits_set: u8,
             pub flags: u8,
             pub t_cid: u32,
-            pub new_xmax: TransactionId,
+            pub new_xmax: WalXid,
             pub new_offnum: OffsetNumber,
         }
 
         impl XlNeonHeapUpdate {
-            pub fn decode(buf: &mut Bytes) -> XlNeonHeapUpdate {
+            pub fn decode(buf: &mut Bytes, version: PgMajorVersion) -> XlNeonHeapUpdate {
                 XlNeonHeapUpdate {
-                    old_xmax: buf.get_u32_le(),
+                    old_xmax: read_xid(buf, version),
                     old_offnum: buf.get_u16_le(),
                     old_infobits_set: buf.get_u8(),
                     flags: buf.get_u8(),
-                    t_cid: buf.get_u32(),
-                    new_xmax: buf.get_u32_le(),
+                    t_cid: buf.get_u32_le(),
+                    new_xmax: read_xid(buf, version),
                     new_offnum: buf.get_u16_le(),
                 }
             }
@@ -835,7 +921,7 @@ pub mod v16 {
         #[repr(C)]
         #[derive(Debug)]
         pub struct XlNeonHeapLock {
-            pub locking_xid: TransactionId,
+            pub locking_xid: WalXid,
             pub t_cid: u32,
             pub offnum: OffsetNumber,
             pub infobits_set: u8,
@@ -843,9 +929,9 @@ pub mod v16 {
         }
 
         impl XlNeonHeapLock {
-            pub fn decode(buf: &mut Bytes) -> XlNeonHeapLock {
+            pub fn decode(buf: &mut Bytes, version: PgMajorVersion) -> XlNeonHeapLock {
                 XlNeonHeapLock {
-                    locking_xid: buf.get_u32_le(),
+                    locking_xid: read_xid(buf, version),
                     t_cid: buf.get_u32_le(),
                     offnum: buf.get_u16_le(),
                     infobits_set: buf.get_u8(),
@@ -859,10 +945,9 @@ pub mod v16 {
 pub mod v17 {
     use bytes::{Buf, Bytes};
 
-    pub use super::v14::XlHeapLockUpdated;
     pub use super::v16::{
-        XlHeapDelete, XlHeapInsert, XlHeapLock, XlHeapMultiInsert, XlHeapUpdate, XlParameterChange,
-        rm_neon,
+        XlHeapDelete, XlHeapInsert, XlHeapLock, XlHeapLockUpdated, XlHeapMultiInsert, XlHeapUpdate,
+        XlParameterChange, rm_neon,
     };
     pub use crate::TimeLineID;
     pub use postgres_ffi_types::TimestampTz;
@@ -985,8 +1070,8 @@ impl XlDropDatabase {
 /// struct for commits and aborts.
 ///
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct XlXactParsedRecord {
-    pub xid: TransactionId,
+pub struct XlXactParsedRecord<Xid = WalXid> {
+    pub xid: Xid,
     pub info: u8,
     pub xact_time: TimestampTz,
     pub xinfo: u32,
@@ -995,7 +1080,7 @@ pub struct XlXactParsedRecord {
     /* MyDatabaseId */
     pub ts_id: Oid,
     /* MyDatabaseTableSpace */
-    pub subxacts: Vec<TransactionId>,
+    pub subxacts: Vec<Xid>,
 
     pub xnodes: Vec<RelFileNode>,
     pub origin_lsn: Lsn,
@@ -1005,84 +1090,103 @@ impl XlXactParsedRecord {
     /// Decode a XLOG_XACT_COMMIT/ABORT/COMMIT_PREPARED/ABORT_PREPARED
     /// record. This should agree with the ParseCommitRecord and ParseAbortRecord
     /// functions in PostgreSQL (in src/backend/access/rmgr/xactdesc.c)
-    pub fn decode(buf: &mut Bytes, mut xid: TransactionId, xl_info: u8) -> XlXactParsedRecord {
+    pub fn decode(
+        buf: &mut Bytes,
+        mut xid: WalXid,
+        xl_info: u8,
+        version: PgMajorVersion,
+    ) -> anyhow::Result<Self> {
+        // These variable-length sections may be unaligned. Validate the
+        // enclosing length and count before advancing, including on an ABI
+        // mismatch, so a corrupt record cannot index outside the main data.
+        fn count(buf: &mut Bytes, header: usize, stride: usize) -> anyhow::Result<usize> {
+            anyhow::ensure!(buf.remaining() >= header, "short XACT section header");
+            let n = usize::try_from(buf.get_i32_le())?;
+            buf.advance(header - 4);
+            anyhow::ensure!(n <= buf.remaining() / stride, "short XACT section");
+            Ok(n)
+        }
+        let xid_width = dispatch_pgversion!(version, size_of::<pgv::bindings::TransactionId>());
         let info = xl_info & pg_constants::XLOG_XACT_OPMASK;
-        // The record starts with time of commit/abort
+        anyhow::ensure!(buf.remaining() >= 8, "short XACT timestamp");
         let xact_time = buf.get_i64_le();
         let xinfo = if xl_info & pg_constants::XLOG_XACT_HAS_INFO != 0 {
-            buf.get_u32_le()
+            let size = dispatch_pgversion!(version, size_of::<pgv::bindings::xl_xact_xinfo>());
+            anyhow::ensure!(buf.remaining() >= size, "short XACT xinfo");
+            let flags = buf.get_u32_le();
+            if size == 8 {
+                anyhow::ensure!(
+                    buf.get_u32_le() == 0,
+                    "unexpected XACT xinfo reserved field"
+                );
+            }
+            flags
         } else {
             0
         };
-        let db_id;
-        let ts_id;
-        if xinfo & pg_constants::XACT_XINFO_HAS_DBINFO != 0 {
-            db_id = buf.get_u32_le();
-            ts_id = buf.get_u32_le();
+        let (db_id, ts_id) = if xinfo & pg_constants::XACT_XINFO_HAS_DBINFO != 0 {
+            anyhow::ensure!(buf.remaining() >= 8, "short XACT dbinfo");
+            (buf.get_u32_le(), buf.get_u32_le())
         } else {
-            db_id = 0;
-            ts_id = 0;
-        }
-        let mut subxacts = Vec::<TransactionId>::new();
+            (0, 0)
+        };
+        let mut subxacts = Vec::new();
         if xinfo & pg_constants::XACT_XINFO_HAS_SUBXACTS != 0 {
-            let nsubxacts = buf.get_i32_le();
-            for _i in 0..nsubxacts {
-                let subxact = buf.get_u32_le();
-                subxacts.push(subxact);
-            }
+            let header = dispatch_pgversion!(
+                version,
+                std::mem::offset_of!(pgv::bindings::xl_xact_subxacts, subxacts)
+            );
+            let n = count(buf, header, xid_width)?;
+            subxacts.extend((0..n).map(|_| read_xid(buf, version)));
         }
-        let mut xnodes = Vec::<RelFileNode>::new();
+        let mut xnodes = Vec::new();
         if xinfo & pg_constants::XACT_XINFO_HAS_RELFILENODES != 0 {
-            let nrels = buf.get_i32_le();
-            for _i in 0..nrels {
-                let spcnode = buf.get_u32_le();
-                let dbnode = buf.get_u32_le();
-                let relnode = buf.get_u32_le();
-                tracing::trace!(
-                    "XLOG_XACT_COMMIT relfilenode {}/{}/{}",
-                    spcnode,
-                    dbnode,
-                    relnode
-                );
-                xnodes.push(RelFileNode {
-                    spcnode,
-                    dbnode,
-                    relnode,
-                });
-            }
+            let n = count(buf, 4, 12)?;
+            xnodes.extend((0..n).map(|_| RelFileNode {
+                spcnode: buf.get_u32_le(),
+                dbnode: buf.get_u32_le(),
+                relnode: buf.get_u32_le(),
+            }));
         }
-
         if xinfo & crate::v15::bindings::XACT_XINFO_HAS_DROPPED_STATS != 0 {
-            let nitems = buf.get_i32_le();
-            tracing::debug!(
-                "XLOG_XACT_COMMIT-XACT_XINFO_HAS_DROPPED_STAT nitems {}",
-                nitems
-            );
-            let sizeof_xl_xact_stats_item = 12;
-            buf.advance((nitems * sizeof_xl_xact_stats_item).try_into().unwrap());
+            let n = count(buf, 4, 12)?;
+            buf.advance(n * 12);
         }
-
         if xinfo & pg_constants::XACT_XINFO_HAS_INVALS != 0 {
-            let nmsgs = buf.get_i32_le();
-            let sizeof_shared_invalidation_message = 16;
-            buf.advance(
-                (nmsgs * sizeof_shared_invalidation_message)
-                    .try_into()
-                    .unwrap(),
-            );
+            let n = count(buf, 4, 16)?;
+            buf.advance(n * 16);
         }
-
+        let prepared = matches!(
+            info,
+            pg_constants::XLOG_XACT_COMMIT_PREPARED | pg_constants::XLOG_XACT_ABORT_PREPARED
+        );
         if xinfo & pg_constants::XACT_XINFO_HAS_TWOPHASE != 0 {
-            xid = buf.get_u32_le();
-            tracing::debug!("XLOG_XACT_COMMIT-XACT_XINFO_HAS_TWOPHASE xid {}", xid);
+            anyhow::ensure!(buf.remaining() >= xid_width, "short two-phase XID");
+            xid = read_xid(buf, version);
+            anyhow::ensure!(
+                xid >= WalXid::from(pg_constants::FIRST_NORMAL_TRANSACTION_ID),
+                "invalid two-phase XID"
+            );
+            if xinfo & pg_constants::XACT_XINFO_HAS_GID != 0 {
+                let len = buf
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or_else(|| anyhow::anyhow!("unterminated prepared GID"))?;
+                buf.advance(len + 1);
+            }
+        } else {
+            anyhow::ensure!(!prepared, "missing two-phase XID");
         }
-
         let origin_lsn = if xinfo & pg_constants::XACT_XINFO_HAS_ORIGIN != 0 {
-            Lsn(buf.get_u64_le())
+            anyhow::ensure!(buf.remaining() >= 16, "short XACT origin");
+            let lsn = Lsn(buf.get_u64_le());
+            buf.advance(8); // origin_timestamp
+            lsn
         } else {
             Lsn::INVALID
         };
-        XlXactParsedRecord {
+        anyhow::ensure!(buf.is_empty(), "trailing bytes in XACT record");
+        Ok(Self {
             xid,
             info,
             xact_time,
@@ -1092,29 +1196,37 @@ impl XlXactParsedRecord {
             subxacts,
             xnodes,
             origin_lsn,
-        }
+        })
     }
 }
 
 #[repr(C)]
 #[derive(Debug)]
 pub struct XlClogTruncate {
-    pub pageno: u32,
-    pub oldest_xid: TransactionId,
+    pub pageno: WalXid,
+    pub oldest_xid: WalXid,
     pub oldest_xid_db: Oid,
 }
 
 impl XlClogTruncate {
-    pub fn decode(buf: &mut Bytes, pg_version: PgMajorVersion) -> XlClogTruncate {
-        XlClogTruncate {
+    pub fn decode(buf: &mut Bytes, pg_version: PgMajorVersion) -> anyhow::Result<Self> {
+        let len = if has_wide_xids(pg_version) {
+            24
+        } else if pg_version >= PgMajorVersion::PG17 {
+            16
+        } else {
+            12
+        };
+        anyhow::ensure!(buf.remaining() == len, "invalid CLOG truncate length");
+        Ok(Self {
             pageno: if pg_version < PgMajorVersion::PG17 {
-                buf.get_u32_le()
+                WalXid::from(buf.get_u32_le())
             } else {
-                buf.get_u64_le() as u32
+                WalXid::try_from(buf.get_u64_le())?
             },
-            oldest_xid: buf.get_u32_le(),
+            oldest_xid: read_xid(buf, pg_version),
             oldest_xid_db: buf.get_u32_le(),
-        }
+        })
     }
 }
 
@@ -1144,25 +1256,33 @@ pub struct XlRunningXacts {
     pub xcnt: u32,
     pub subxcnt: u32,
     pub subxid_overflow: bool,
-    pub next_xid: TransactionId,
-    pub oldest_running_xid: TransactionId,
-    pub latest_completed_xid: TransactionId,
-    pub xids: Vec<TransactionId>,
+    pub next_xid: WalXid,
+    pub oldest_running_xid: WalXid,
+    pub latest_completed_xid: WalXid,
+    pub xids: Vec<WalXid>,
 }
 
 impl XlRunningXacts {
-    pub fn decode(buf: &mut Bytes) -> XlRunningXacts {
+    pub fn decode(buf: &mut Bytes, version: PgMajorVersion) -> anyhow::Result<Self> {
+        let wide = has_wide_xids(version);
+        anyhow::ensure!(
+            buf.remaining() >= if wide { 40 } else { 24 },
+            "short RUNNING_XACTS"
+        );
         let xcnt = buf.get_u32_le();
         let subxcnt = buf.get_u32_le();
-        let subxid_overflow = buf.get_u32_le() != 0;
-        let next_xid = buf.get_u32_le();
-        let oldest_running_xid = buf.get_u32_le();
-        let latest_completed_xid = buf.get_u32_le();
-        let mut xids = Vec::new();
-        for _ in 0..(xcnt + subxcnt) {
-            xids.push(buf.get_u32_le());
-        }
-        XlRunningXacts {
+        let subxid_overflow = buf.get_u8() != 0;
+        buf.advance(if has_wide_xids(version) { 7 } else { 3 });
+        let next_xid = read_xid(buf, version);
+        let oldest_running_xid = read_xid(buf, version);
+        let latest_completed_xid = read_xid(buf, version);
+        let n = xcnt as usize + subxcnt as usize;
+        anyhow::ensure!(
+            buf.remaining() == n * if wide { 8 } else { 4 },
+            "invalid RUNNING_XACTS array"
+        );
+        let xids = (0..n).map(|_| read_xid(buf, version)).collect();
+        Ok(Self {
             xcnt,
             subxcnt,
             subxid_overflow,
@@ -1170,7 +1290,7 @@ impl XlRunningXacts {
             oldest_running_xid,
             latest_completed_xid,
             xids,
-        }
+        })
     }
 }
 
@@ -1187,7 +1307,21 @@ pub fn describe_postgres_wal_record(record: &Bytes) -> Result<String, Deserializ
     // 1. Parse XLogRecord struct
 
     // FIXME: assume little-endian here
-    let xlogrec = XLogRecord::from_bytes(&mut buf)?;
+    // Standalone layer dumps do not carry a server version. Only select
+    // the wide header if its CRC matches. Ingestion always has the version.
+    let crc_offset = crate::v17::xlog_utils::XLOG_RECORD_CRC_OFFS;
+    let version = if has_wide_xids(PgMajorVersion::PG17)
+        && record.len() >= crc_offset + 4
+        && crc32c::crc32c_append(
+            crc32c::crc32c(&record[crc_offset + 4..]),
+            &record[..crc_offset],
+        ) == (&record[crc_offset..]).get_u32_le()
+    {
+        PgMajorVersion::PG17
+    } else {
+        PgMajorVersion::PG14
+    };
+    let xlogrec = RecordHeader::decode(&mut buf, version)?;
 
     let unknown_str: String;
 
@@ -1236,4 +1370,220 @@ pub fn describe_postgres_wal_record(record: &Bytes) -> Result<String, Deserializ
     };
 
     Ok(String::from(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::waldecoder::WalStreamDecoder;
+    use crate::{ImportedControlFile, v17 as pg17};
+
+    #[test]
+    fn wal_and_control_file_layouts() -> anyhow::Result<()> {
+        for &version in PgMajorVersion::ALL {
+            dispatch_pgversion!(version, {
+                let wide = has_wide_xids(version);
+                let header_size = if wide { 32 } else { 24 };
+                assert_eq!(pgv::xlog_utils::XLOG_SIZE_OF_XLOG_RECORD, header_size);
+                assert_eq!(pgv::xlog_utils::XLOG_RECORD_CRC_OFFS, header_size - 4);
+
+                let mut control = pgv::ControlFileData {
+                    pg_control_version: pgv::bindings::PG_CONTROL_VERSION,
+                    catalog_version_no: pgv::bindings::CATALOG_VERSION_NO,
+                    checkPoint: 128,
+                    checkPointCopy: pgv::CheckPoint {
+                        redo: 64,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let decoded = ImportedControlFile::decode(&control.encode())?;
+                assert_eq!(decoded.version, version);
+                assert_eq!(decoded.checkpoint, Lsn(128));
+                assert_eq!(decoded.redo, Lsn(64));
+                assert_eq!(decoded.checkpoint_bytes, control.checkPointCopy.encode()?);
+                control.pg_control_version ^= 1;
+                assert!(ImportedControlFile::decode(&control.encode()).is_err());
+
+                let payload = Bytes::from(vec![0x6a; 9500]);
+                let record = pgv::wal_generator::Record {
+                    rmid: pg_constants::RM_XACT_ID,
+                    info: pg_constants::XLOG_XACT_PREPARE,
+                    data: payload.clone(),
+                };
+                let start = Lsn(0x1000000);
+                let (_, stream) =
+                    pgv::wal_generator::WalGenerator::new(std::iter::once(record), start)
+                        .next()
+                        .unwrap();
+                let mut decoder = WalStreamDecoder::new(start, version);
+                for bytes in stream.chunks(17) {
+                    decoder.feed_bytes(bytes);
+                }
+                let (end, raw) = decoder.poll_decode()?.unwrap();
+                assert_eq!(end, start + stream.len() as u64);
+                let mut decoded = DecodedWALRecord::default();
+                decode_wal_record(raw, &mut decoded, version)?;
+                assert_eq!(decoded.main_data_offset, header_size + 5);
+                assert_eq!(decoded.record.slice(decoded.main_data_offset..), payload);
+
+                for pos in [0, 40 + header_size - 4] {
+                    let mut broken = stream.to_vec();
+                    broken[pos] ^= 1;
+                    let mut decoder = WalStreamDecoder::new(start, version);
+                    decoder.feed_bytes(&broken);
+                    assert!(decoder.poll_decode().is_err());
+                }
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pg17_control_abi_is_exclusive() {
+        let control = pg17::ControlFileData {
+            pg_control_version: if cfg!(pg17_csn) { 1700 } else { 17052 },
+            catalog_version_no: if cfg!(pg17_csn) { 202406281 } else { 202406284 },
+            ..Default::default()
+        };
+        assert!(ImportedControlFile::decode(&control.encode()).is_err());
+    }
+
+    #[test]
+    fn reject_truncated_xid_and_block_headers() {
+        use crate::pg_constants::*;
+        let version = PgMajorVersion::PG17;
+        let mut cases = vec![
+            vec![XLR_BLOCK_ID_DATA_SHORT],
+            vec![XLR_BLOCK_ID_DATA_LONG, 0xff, 0xff, 0xff, 0xff],
+            vec![XLR_BLOCK_ID_ORIGIN, 0],
+            vec![XLR_BLOCK_ID_TOPLEVEL_XID, 0],
+            vec![0, BKPBLOCK_HAS_IMAGE, 0, 0, 0],
+            vec![0, 0, 0, 0, 0],
+        ];
+        if has_wide_xids(version) {
+            cases.push(vec![XLR_BLOCK_ID_TOPLEVEL_XID, 1, 0, 0, 0]);
+        }
+        for body in cases {
+            let header = pg17::XLogRecord {
+                xl_tot_len: (size_of::<pg17::XLogRecord>() + body.len()) as u32,
+                ..Default::default()
+            };
+            let mut wal = header.encode().unwrap().to_vec();
+            wal.extend_from_slice(&body);
+            assert!(
+                decode_wal_record(wal.into(), &mut DecodedWALRecord::default(), version).is_err()
+            );
+        }
+    }
+
+    #[cfg(pg17_csn)]
+    #[test]
+    fn wide_xact_records_preserve_epoch_and_alignment() -> anyhow::Result<()> {
+        use crate::v17::bindings::xl_xact_prepare;
+        use bytes::BufMut;
+        use pg_constants::*;
+        use std::mem::offset_of;
+
+        let version = PgMajorVersion::PG17;
+        let xid = (1u64 << 57) + 5;
+        let invalid = pg17::XLogRecord {
+            xl_reserved: 1,
+            ..Default::default()
+        };
+        assert!(pg17::XLogRecord::from_slice(&invalid.encode()?).is_err());
+        let mut cp = pg17::CheckPoint::default();
+        assert!(cp.update_next_xid(xid));
+        assert!(cp.nextXid.value > xid);
+        assert!(!cp.update_next_xid(42));
+        assert!(cp.advance_redo_csn(Lsn(128)));
+        assert!(cp.advance_published_csn(Lsn(64))?);
+        assert!(!cp.advance_published_csn(Lsn(32))?);
+        assert!(cp.advance_published_csn(Lsn(136)).is_err());
+        assert!(cp.validate_csn(Lsn(120)).is_err());
+        pg17::CheckPoint::decode(&cp.encode()?)?.validate_csn(Lsn(128))?;
+        let mut control = pg17::ControlFileData {
+            pg_control_version: pg17::bindings::PG_CONTROL_VERSION,
+            catalog_version_no: pg17::bindings::CATALOG_VERSION_NO,
+            checkPoint: 120,
+            checkPointCopy: cp,
+            ..Default::default()
+        };
+        assert!(ImportedControlFile::decode(&control.encode()).is_err());
+        control.checkPoint = 128;
+        ImportedControlFile::decode(&control.encode())?;
+
+        let mut payload = Vec::new();
+        payload.put_i64_le(100);
+        payload.put_u32_le(
+            XACT_XINFO_HAS_SUBXACTS
+                | XACT_XINFO_HAS_TWOPHASE
+                | XACT_XINFO_HAS_GID
+                | XACT_XINFO_HAS_ORIGIN,
+        );
+        payload.put_u32_le(0); // xl_xact_xinfo.reserved
+        payload.put_u32_le(1);
+        payload.put_u32_le(0); // xl_xact_subxacts.reserved
+        payload.put_u64_le(xid + 1);
+        payload.put_u64_le(xid);
+        payload.extend_from_slice(b"gid\0");
+        payload.put_u64_le(0xcafe);
+        payload.put_i64_le(101);
+        for n in 0..payload.len() {
+            let mut truncated = Bytes::copy_from_slice(&payload[..n]);
+            assert!(
+                XlXactParsedRecord::decode(
+                    &mut truncated,
+                    0,
+                    XLOG_XACT_HAS_INFO | XLOG_XACT_COMMIT_PREPARED,
+                    version
+                )
+                .is_err()
+            );
+        }
+        let parsed = XlXactParsedRecord::decode(
+            &mut payload.into(),
+            0,
+            XLOG_XACT_HAS_INFO | XLOG_XACT_COMMIT_PREPARED,
+            version,
+        )?;
+        assert_eq!(parsed.xid, xid);
+        assert_eq!(parsed.subxacts, vec![xid + 1]);
+        assert_eq!(parsed.origin_lsn, Lsn(0xcafe));
+
+        let mut prepare = vec![0; size_of::<xl_xact_prepare>() + 8];
+        (&mut prepare[offset_of!(xl_xact_prepare, xid)..]).put_u64_le(xid);
+        (&mut prepare[offset_of!(xl_xact_prepare, nsubxacts)..]).put_u32_le(1);
+        (&mut prepare[offset_of!(xl_xact_prepare, gidlen)..]).put_u16_le(4);
+        assert!(prepared_max_xid(&prepare, xid).is_err());
+        prepare.put_u64_le(xid + 1);
+        assert_eq!(prepared_max_xid(&prepare, xid)?, xid + 1);
+
+        let mut mx = Vec::new();
+        for v in [99, 907, 2, 0] {
+            mx.put_u32_le(v);
+        }
+        for i in 0..2 {
+            mx.put_u64_le(xid + i);
+            mx.put_u32_le(4);
+            mx.put_u32_le(0);
+        }
+        let mx = XlMultiXactCreate::decode(&mut mx.into(), version)?;
+        assert_eq!(mx.members[1].xid, xid + 1);
+        assert_eq!(mx.members[0].status, 4);
+        let mut heap = Vec::new();
+        heap.put_u64_le(xid);
+        heap.put_u16_le(1);
+        heap.put_u8(5);
+        heap.put_u8(7);
+        heap.put_u32_le(0);
+        heap.put_u64_le(xid + 1);
+        heap.put_u16_le(3);
+        let update = v17::XlHeapUpdate::decode(&mut heap.into(), version);
+        assert_eq!(
+            (update.old_xmax, update.flags, update.new_xmax),
+            (xid, 7, xid + 1)
+        );
+        Ok(())
+    }
 }

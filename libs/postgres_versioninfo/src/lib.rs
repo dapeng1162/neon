@@ -23,6 +23,28 @@ pub struct PgVersionId(u32);
 impl PgVersionId {
     pub const UNKNOWN: PgVersionId = PgVersionId(0);
 
+    // Keep the WAL ABI in the same 32-bit word on the proposer wire and
+    // in safekeeper.control. The flag is never part of PG_VERSION_NUM.
+    const XID64: u32 = 0x4000_0000;
+
+    pub fn has_wide_xids(self) -> bool {
+        self.0 & Self::XID64 != 0
+    }
+
+    /// Control plane requests know the major version but not the minor.
+    pub fn for_wal(version: PgMajorVersion, wide: bool) -> Result<Self, InvalidPgVersion> {
+        let id = PgVersionId::from(version);
+        Self::from_wal_version(id.0 | if wide { Self::XID64 } else { 0 })
+    }
+
+    /// Parse untrusted protocol input. An unknown version is not a valid
+    /// WAL format, even though old control files may contain that sentinel.
+    pub fn from_wal_version(version: u32) -> Result<Self, InvalidPgVersion> {
+        let id = Self(version);
+        PgMajorVersion::try_from(id)?;
+        Ok(id)
+    }
+
     pub fn from_full_pg_version(version: u32) -> PgVersionId {
         match version {
             0 => PgVersionId(version), // unknown version
@@ -135,19 +157,41 @@ impl TryFrom<PgVersionId> for PgMajorVersion {
     type Error = InvalidPgVersion;
 
     fn try_from(value: PgVersionId) -> Result<Self, Self::Error> {
-        Ok(match value.0 / 10000 {
-            14 => PgMajorVersion::PG14,
-            15 => PgMajorVersion::PG15,
-            16 => PgMajorVersion::PG16,
-            17 => PgMajorVersion::PG17,
-            _ => return Err(InvalidPgVersion(value.0)),
-        })
+        Ok(
+            match (value.0 & !PgVersionId::XID64, value.has_wide_xids()) {
+                (140000..150000, false) => PgMajorVersion::PG14,
+                (150000..160000, false) => PgMajorVersion::PG15,
+                (160000..170000, false) => PgMajorVersion::PG16,
+                (170000..180000, _) => PgMajorVersion::PG17,
+                _ => return Err(InvalidPgVersion(value.0)),
+            },
+        )
     }
 }
 
 impl From<PgMajorVersion> for PgVersionId {
     fn from(value: PgMajorVersion) -> Self {
         PgVersionId((value as u32) * 10000)
+    }
+}
+
+#[test]
+fn wal_version_flag_is_exclusive_to_pg17() {
+    for &major in PgMajorVersion::ALL {
+        let plain = PgVersionId::for_wal(major, false).unwrap();
+        assert_eq!(plain, PgVersionId::from(major));
+        let flagged = PgVersionId::for_wal(major, true);
+        if major == PgMajorVersion::PG17 {
+            let flagged = flagged.unwrap();
+            assert_ne!(plain, flagged);
+            assert_eq!(PgMajorVersion::try_from(flagged).unwrap(), major);
+            assert_eq!(flagged.0, 0x4000_0000 | 170000);
+        } else {
+            assert!(flagged.is_err());
+        }
+    }
+    for invalid in [0, 17, 139999, 180000, 0x8000_0000 | 170005, u32::MAX] {
+        assert!(PgVersionId::from_wal_version(invalid).is_err());
     }
 }
 

@@ -336,6 +336,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> NetworkReader<'_, IO> {
         let next_msg = read_message(self.pgb_reader, self.proto_version).await?;
         let tli = match next_msg {
             ProposerAcceptorMessage::Greeting(ref greeting) => {
+                if greeting.tenant_id != self.ttid.tenant_id
+                    || greeting.timeline_id != self.ttid.timeline_id
+                {
+                    return Err(CopyStreamHandlerEnd::Other(anyhow!(
+                        "greeting does not match requested timeline"
+                    )));
+                }
                 info!(
                     "start handshake with walproposer {} sysid {}",
                     self.peer_addr, greeting.system_id,
@@ -366,6 +373,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> NetworkReader<'_, IO> {
                         other => other.context("get_timeline")?,
                     }
                 };
+                let stored = tli.read_shared_state().await.sk.state().server.pg_version;
+                crate::state::check_wal_versions(stored, greeting.pg_version)?;
                 tli.wal_residence_guard().await?
             }
             _ => {

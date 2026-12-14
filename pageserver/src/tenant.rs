@@ -6113,7 +6113,7 @@ pub(crate) mod harness {
             lsn: Lsn,
             base_img: Option<(Lsn, Bytes)>,
             records: Vec<(Lsn, NeonWalRecord)>,
-            _pg_version: PgMajorVersion,
+            pg_version: PgMajorVersion,
             _redo_attempt_type: RedoAttemptType,
         ) -> Result<Bytes, walredo::Error> {
             let records_neon = records.iter().all(|r| apply_neon::can_apply_in_neon(&r.1));
@@ -6132,7 +6132,7 @@ pub(crate) mod harness {
                 };
 
                 for (record_lsn, record) in records {
-                    apply_neon::apply_in_neon(&record, record_lsn, key, &mut page)?;
+                    apply_neon::apply_in_neon(&record, record_lsn, key, &mut page, pg_version)?;
                 }
                 Ok(page.freeze())
             } else {

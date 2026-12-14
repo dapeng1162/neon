@@ -12,9 +12,6 @@
 //!
 //! TODOs before productionization:
 //! - ChunkProcessingJob should cut up an ImportJob to hit exactly target image layer size.
-//!
-//! An incomplete set of TODOs from the Hackathon:
-//! - version-specific CheckPointData (=> pgv abstraction, already exists for regular walingest)
 
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -22,7 +19,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use bytes::Bytes;
 use futures::stream::FuturesOrdered;
 use itertools::Itertools;
@@ -30,7 +27,7 @@ use pageserver_api::config::TimelineImportConfig;
 use pageserver_api::key::{
     CHECKPOINT_KEY, CONTROLFILE_KEY, DBDIR_KEY, Key, TWOPHASEDIR_KEY, rel_block_to_key,
     rel_dir_to_key, rel_size_to_key, relmap_file_key, slru_block_to_key, slru_dir_to_key,
-    slru_segment_size_to_key,
+    slru_segment_size_to_key, twophase_file_key,
 };
 use pageserver_api::keyspace::{ShardedRange, singleton_range};
 use pageserver_api::models::{ShardImportProgress, ShardImportProgressV1, ShardImportStatus};
@@ -51,9 +48,7 @@ use super::importbucket_client::{ControlFile, RemoteStorageWrapper};
 use crate::assert_u64_eq_usize::UsizeIsU64;
 use crate::context::{DownloadBehavior, RequestContext};
 use crate::controller_upcall_client::{StorageControllerUpcallApi, StorageControllerUpcallClient};
-use crate::pgdatadir_mapping::{
-    DbDirectory, RelDirectory, SlruSegmentDirectory, TwoPhaseDirectory,
-};
+use crate::pgdatadir_mapping::{DbDirectory, RelDirectory, SlruSegmentDirectory};
 use crate::task_mgr::TaskKind;
 use crate::tenant::storage_layer::{AsLayerDesc, ImageLayerWriter, Layer};
 use crate::tenant::timeline::layer_manager::LayerManagerLockHolder;
@@ -164,7 +159,7 @@ impl Planner {
     ///
     /// This function is and must remain pure: given the same input, it will generate the same import plan.
     async fn plan(mut self, import_config: &TimelineImportConfig) -> anyhow::Result<Plan> {
-        let pgdata_lsn = Lsn(self.control_file.control_file_data().checkPoint).align();
+        let pgdata_lsn = self.control_file.base_lsn();
         anyhow::ensure!(pgdata_lsn.is_valid());
 
         let datadir = PgDataDir::new(&self.storage).await?;
@@ -191,6 +186,10 @@ impl Planner {
             // pg_xact (01:00 keyspace)
             self.import_slru(SlruKind::Clog, &self.storage.pgdata().join("pg_xact"))
                 .await?;
+            if postgres_ffi::has_wide_xids(self.control_file.pg_version()) {
+                self.import_slru(SlruKind::CsnLog, &self.storage.pgdata().join("pg_csnlog"))
+                    .await?;
+            }
             // pg_multixact/members (01:01 keyspace)
             self.import_slru(
                 SlruKind::MultiXactMembers,
@@ -205,16 +204,37 @@ impl Planner {
             .await?;
         }
 
-        // Import pg_twophase.
-        // TODO: as empty
-        let twophasedir_buf = TwoPhaseDirectory::ser(&TwoPhaseDirectory {
-            xids: HashSet::new(),
-        })?;
+        // A prepared transaction can survive a branch or import. The
+        // directory is shared by all shards and sorted for stable plan hashes.
+        let mut xids = Vec::new();
+        let version = self.control_file.pg_version();
+        let path = self.storage.pgdata().join("pg_twophase");
+        for (entry, _) in self.storage.listfilesindir(&path).await? {
+            let Some(name) = entry.object_name() else {
+                continue;
+            };
+            if !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let image = self.storage.get(&entry).await?;
+            let (xid, image) = crate::import_datadir::decode_twophase_file(name, image, version)?;
+            xids.push(xid);
+            self.tasks
+                .push(ImportSingleKeyTask::new(twophase_file_key(xid), image).into());
+        }
+        xids.sort_unstable();
+        // A sorted array uses the same bincode length and elements as the
+        // corresponding HashSet in TwoPhaseDirectory / TwoPhaseDirectoryV17.
+        let twophasedir_buf = if version >= postgres_ffi::PgMajorVersion::PG17 {
+            xids.ser()?
+        } else {
+            xids.into_iter()
+                .map(u32::try_from)
+                .collect::<Result<Vec<_>, _>>()?
+                .ser()?
+        };
         self.tasks
-            .push(AnyImportTask::SingleKey(ImportSingleKeyTask::new(
-                TWOPHASEDIR_KEY,
-                Bytes::from(twophasedir_buf),
-            )));
+            .push(ImportSingleKeyTask::new(TWOPHASEDIR_KEY, Bytes::from(twophasedir_buf)).into());
 
         // Controlfile, checkpoint
         self.tasks
@@ -223,11 +243,7 @@ impl Planner {
                 self.control_file.control_file_buf().clone(),
             )));
 
-        let checkpoint_buf = self
-            .control_file
-            .control_file_data()
-            .checkPointCopy
-            .encode()?;
+        let checkpoint_buf = self.control_file.checkpoint_bytes();
         self.tasks
             .push(AnyImportTask::SingleKey(ImportSingleKeyTask::new(
                 CHECKPOINT_KEY,
@@ -357,36 +373,48 @@ impl Planner {
     async fn import_slru(&mut self, kind: SlruKind, path: &RemotePath) -> anyhow::Result<()> {
         assert!(self.shard.is_shard_zero());
 
-        let segments = self.storage.listfilesindir(path).await?;
-        let segments: Vec<(String, u32, usize)> = segments
-            .into_iter()
-            .filter_map(|(path, size)| {
-                let filename = path.object_name()?;
-                let segno = u32::from_str_radix(filename, 16).ok()?;
-                Some((filename.to_string(), segno, size))
-            })
-            .collect();
+        let version = self.control_file.pg_version();
+        let wide = postgres_ffi::has_wide_xids(version);
+        let mut segments = Vec::new();
+        for (entry, size) in self.storage.listfilesindir(path).await? {
+            let Some(name) = entry.object_name() else {
+                continue;
+            };
+            // Ignore unrelated objects but never drop a numeric segment name
+            // merely because its value or width exceeds the selected ABI.
+            if !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let segno = kind
+                .parse_segment(wide, name)
+                .with_context(|| format!("invalid {kind} segment {name}"))?;
+            ensure!(
+                size % BLCKSZ as usize == 0
+                    && size / BLCKSZ as usize
+                        <= postgres_ffi::pg_constants::SLRU_PAGES_PER_SEGMENT as usize,
+                "invalid {kind} segment size {size}"
+            );
+            segments.push((entry, segno, size));
+        }
 
         // Write SlruDir
         let slrudir_key = slru_dir_to_key(kind);
-        let segnos: HashSet<u32> = segments
+        let segnos: HashSet<u64> = segments
             .iter()
             .map(|(_path, segno, _size)| *segno)
             .collect();
+        ensure!(segnos.len() == segments.len(), "duplicate {kind} segment");
         let slrudir = SlruSegmentDirectory { segments: segnos };
-        let slrudir_buf = SlruSegmentDirectory::ser(&slrudir)?;
+        let slrudir_buf = slrudir.encode(kind, version)?;
         self.tasks
             .push(AnyImportTask::SingleKey(ImportSingleKeyTask::new(
                 slrudir_key,
                 Bytes::from(slrudir_buf),
             )));
 
-        for (segpath, segno, size) in segments {
+        for (p, segno, size) in segments {
             // SlruSegBlocks for each segment
-            let p = path.join(&segpath);
-            let file_size = size;
-            ensure!(file_size % 8192 == 0);
-            let nblocks = u32::try_from(file_size / 8192)?;
+            let nblocks = u32::try_from(size / BLCKSZ as usize)?;
             let start_key = slru_block_to_key(kind, segno, 0);
             let end_key = slru_block_to_key(kind, segno, nblocks);
             debug!(%p, segno=%segno, %size, %start_key, %end_key, "scheduling SLRU segment");

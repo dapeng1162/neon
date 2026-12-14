@@ -9,16 +9,16 @@
 
 use super::super::waldecoder::WalStreamDecoder;
 use super::bindings::{
-    CheckPoint, ControlFileData, DBState_DB_SHUTDOWNED, FullTransactionId, TimeLineID,
-    XLogLongPageHeaderData, XLogPageHeaderData, XLogRecPtr, XLogRecord, XLogSegNo, XLOG_PAGE_MAGIC,
-    MY_PGVERSION
+    CheckPoint, ControlFileData, DBState_DB_SHUTDOWNED, FullTransactionId, MY_PGVERSION,
+    TimeLineID, XLOG_PAGE_MAGIC, XLogLongPageHeaderData, XLogPageHeaderData, XLogRecPtr,
+    XLogRecord, XLogSegNo,
 };
-use postgres_ffi_types::TimestampTz;
 use super::wal_generator::LogicalMessageGenerator;
-use crate::pg_constants;
 use crate::PG_TLI;
-use crate::{uint32, uint64, Oid};
+use crate::pg_constants;
+use crate::{Oid, uint32, uint64};
 use crate::{WAL_SEGMENT_SIZE, XLOG_BLCKSZ};
+use postgres_ffi_types::TimestampTz;
 
 use bytes::BytesMut;
 use bytes::{Buf, Bytes};
@@ -26,9 +26,9 @@ use bytes::{Buf, Bytes};
 use serde::Serialize;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
-use std::io::prelude::*;
 use std::io::ErrorKind;
 use std::io::SeekFrom;
+use std::io::prelude::*;
 use std::path::Path;
 use std::time::SystemTime;
 use utils::bin_ser::DeserializeError;
@@ -40,7 +40,7 @@ pub const XLOG_FNAME_LEN: usize = 24;
 pub const XLP_BKP_REMOVABLE: u16 = 0x0004;
 pub const XLP_FIRST_IS_CONTRECORD: u16 = 0x0001;
 pub const XLP_REM_LEN_OFFS: usize = 2 + 2 + 4 + 8;
-pub const XLOG_RECORD_CRC_OFFS: usize = 4 + 4 + 8 + 1 + 1 + 2;
+pub const XLOG_RECORD_CRC_OFFS: usize = std::mem::offset_of!(XLogRecord, xl_crc);
 
 pub const XLOG_SIZE_OF_XLOG_SHORT_PHD: usize = size_of::<XLogPageHeaderData>();
 pub const XLOG_SIZE_OF_XLOG_LONG_PHD: usize = size_of::<XLogLongPageHeaderData>();
@@ -175,7 +175,11 @@ pub fn generate_pg_control(
     pg_control.checkPointCopy = checkpoint;
     pg_control.state = DBState_DB_SHUTDOWNED;
 
-    Ok((pg_control.encode(), pg_control.system_identifier, was_shutdown))
+    Ok((
+        pg_control.encode(),
+        pg_control.system_identifier,
+        was_shutdown,
+    ))
 }
 
 pub fn get_current_timestamp() -> TimestampTz {
@@ -247,7 +251,8 @@ pub fn find_end_of_wal(
                 // no more segments
                 tracing::debug!(
                     "find_end_of_wal reached end at {:?}, segment {:?} doesn't exist",
-                    result, seg_file_path
+                    result,
+                    seg_file_path
                 );
                 return Ok(result);
             }
@@ -276,7 +281,8 @@ pub fn find_end_of_wal(
                             Err(e) => {
                                 tracing::debug!(
                                     "find_end_of_wal reached end at {:?}, decode error: {:?}",
-                                    result, e
+                                    result,
+                                    e
                                 );
                                 return Ok(result);
                             }
@@ -314,12 +320,19 @@ fn open_wal_segment(seg_file_path: &Path) -> anyhow::Result<Option<File>> {
 impl XLogRecord {
     pub fn from_slice(buf: &[u8]) -> Result<XLogRecord, DeserializeError> {
         use utils::bin_ser::LeSer;
+        // xl_reserved is part of the dedicated PG17 header. An original
+        // header would store the low 32-bit XID in these four bytes.
+        if crate::has_wide_xids(MY_PGVERSION) && buf.get(4..8) != Some(&[0; 4]) {
+            return Err(DeserializeError::BadInput);
+        }
         XLogRecord::des(buf)
     }
 
     pub fn from_bytes<B: Buf>(buf: &mut B) -> Result<XLogRecord, DeserializeError> {
-        use utils::bin_ser::LeSer;
-        XLogRecord::des_from(&mut buf.reader())
+        if buf.remaining() < XLOG_SIZE_OF_XLOG_RECORD {
+            return Err(DeserializeError::BadInput);
+        }
+        Self::from_slice(&buf.copy_to_bytes(XLOG_SIZE_OF_XLOG_RECORD))
     }
 
     pub fn encode(&self) -> Result<Bytes, SerializeError> {
@@ -375,7 +388,21 @@ impl CheckPoint {
     /// XID wraparound correctly.
     ///
     /// Returns 'true' if the XID was updated.
-    pub fn update_next_xid(&mut self, xid: u32) -> bool {
+    pub fn update_next_xid(&mut self, xid: crate::WalXid) -> bool {
+        let xid = crate::wal_xid_value(xid);
+        if crate::has_wide_xids(MY_PGVERSION) {
+            if xid < self.nextXid.value {
+                return false;
+            }
+            // Never wrap or invent an epoch. Saturate at exhaustion, so the
+            // server can refuse allocation rather than reuse a previous XID.
+            let next = xid.saturating_add(1);
+            self.nextXid.value = next
+                .checked_next_multiple_of(u64::from(XID_CHECKPOINT_INTERVAL))
+                .unwrap_or(next);
+            return true;
+        }
+        let xid = u32::try_from(xid).expect("XID does not fit legacy PostgreSQL ABI");
         // nextXid should be greater than any XID in WAL, so increment provided XID and check for wraparround.
         let mut new_xid = std::cmp::max(
             xid.wrapping_add(1),

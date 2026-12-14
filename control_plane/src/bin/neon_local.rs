@@ -1257,7 +1257,12 @@ async fn handle_timeline(cmd: &TimelineCmd, env: &mut local_env::LocalEnv) -> Re
                     },
                     new_members: None,
                 };
-                let pg_version = PgVersionId::from(args.pg_version);
+                anyhow::ensure!(
+                    timeline_info.pg_version == args.pg_version,
+                    "unexpected imported PostgreSQL version"
+                );
+                let pg_version =
+                    PgVersionId::for_wal(timeline_info.pg_version, timeline_info.pg17_xid64)?;
                 let req = safekeeper_api::models::TimelineCreateRequest {
                     tenant_id,
                     timeline_id,

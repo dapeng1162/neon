@@ -514,6 +514,7 @@ async fn build_timeline_info_common(
         last_received_msg_lsn,
         last_received_msg_ts,
         pg_version: timeline.pg_version,
+        pg17_xid64: postgres_ffi::has_wide_xids(timeline.pg_version),
 
         state,
         is_archived: Some(is_archived),
@@ -3587,9 +3588,9 @@ async fn put_tenant_timeline_import_wal(
         // Read the end of the tar archive.
         read_tar_eof(body).await.map_err(ApiError::InternalServerError)?;
 
-        // TODO Does it make sense to overshoot?
-        if timeline.get_last_record_lsn() < end_lsn {
-            return Err(ApiError::InternalServerError(anyhow::anyhow!("Cannot import WAL from Lsn {start_lsn} because timeline does not start from the same lsn: {last_record_lsn}")));
+        let imported_lsn = timeline.get_last_record_lsn();
+        if imported_lsn != end_lsn {
+            return Err(ApiError::InternalServerError(anyhow::anyhow!("WAL import stopped at {imported_lsn}, expected {end_lsn}")));
         }
 
         // Flush data to disk, then upload to s3. No need for a forced checkpoint.

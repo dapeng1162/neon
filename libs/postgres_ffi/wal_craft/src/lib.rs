@@ -10,7 +10,7 @@ use postgres::Client;
 use postgres::types::PgLsn;
 use postgres_ffi::{
     PgMajorVersion, WAL_SEGMENT_SIZE, XLOG_BLCKSZ, XLOG_SIZE_OF_XLOG_LONG_PHD,
-    XLOG_SIZE_OF_XLOG_RECORD, XLOG_SIZE_OF_XLOG_SHORT_PHD,
+    XLOG_SIZE_OF_XLOG_SHORT_PHD,
 };
 
 macro_rules! xlog_utils_test {
@@ -337,6 +337,18 @@ impl Crafter for LastWalRecordXlogSwitchEndsOnPageBoundary {
 
         client.execute("CREATE table t(x int)", &[])?;
 
+        let major: i32 = client
+            .query_one(
+                "SELECT current_setting('server_version_num')::int / 10000",
+                &[],
+            )?
+            .get(0);
+        let record_size = if major == 17 {
+            postgres_ffi::v17::xlog_utils::XLOG_SIZE_OF_XLOG_RECORD
+        } else {
+            postgres_ffi::XLOG_SIZE_OF_XLOG_RECORD
+        };
+
         // Add padding so the XLOG_SWITCH record ends exactly on XLOG_BLCKSZ boundary.  We
         // will use carefully-sized logical messages to advance WAL insert location such
         // that there is just enough space on the page for the XLOG_SWITCH record.
@@ -364,7 +376,7 @@ impl Crafter for LastWalRecordXlogSwitchEndsOnPageBoundary {
             // Is there enough space on the page for another logical message and an
             // XLOG_SWITCH? If not, start over.
             let page_remain = XLOG_BLCKSZ as u64 - u64::from(after_lsn) % XLOG_BLCKSZ as u64;
-            if page_remain < base_size + XLOG_SIZE_OF_XLOG_RECORD as u64 {
+            if page_remain < base_size + record_size as u64 {
                 continue;
             }
 
@@ -372,7 +384,7 @@ impl Crafter for LastWalRecordXlogSwitchEndsOnPageBoundary {
             // record, there will be space for exactly one XLOG_SWITCH. How large should
             // the logical message's payload be? An XLOG_SWITCH record has no data => its
             // size is exactly XLOG_SIZE_OF_XLOG_RECORD.
-            let repeats = page_remain - base_size - XLOG_SIZE_OF_XLOG_RECORD as u64;
+            let repeats = page_remain - base_size - record_size as u64;
 
             client.execute(
                 "SELECT pg_logical_emit_message(false, 'swch', REPEAT('a', $1))",
@@ -381,7 +393,7 @@ impl Crafter for LastWalRecordXlogSwitchEndsOnPageBoundary {
             info!(
                 "current_wal_insert_lsn={}, XLOG_SIZE_OF_XLOG_RECORD={}",
                 client.pg_current_wal_insert_lsn()?,
-                XLOG_SIZE_OF_XLOG_RECORD
+                record_size
             );
 
             // Emit the XLOG_SWITCH

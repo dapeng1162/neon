@@ -19,7 +19,7 @@ use safekeeper_client::mgmt_api;
 use safekeeper_client::mgmt_api::Client;
 use serde::Deserialize;
 use tokio::fs::OpenOptions;
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task;
 use tokio::time::sleep;
@@ -695,6 +695,7 @@ async fn pull_timeline(
     mconf: Option<membership::Configuration>,
 ) -> Result<PullTimelineResponse> {
     let ttid = TenantTimelineId::new(status.tenant_id, status.timeline_id);
+    crate::state::validate_wal_version(status.pg_info.pg_version)?;
     info!(
         "pulling timeline {} from safekeeper {}, commit_lsn={}, flush_lsn={}, term={}, epoch={}",
         ttid,
@@ -722,6 +723,7 @@ async fn pull_timeline(
     // Extract it on the fly to the disk. We don't use simple unpack() to fsync
     // files.
     let mut entries = Archive::new(bb_reader).entries()?;
+    let mut received_control = false;
     while let Some(base_tar_entry) = entries.next().await {
         let mut entry = base_tar_entry?;
         let header = entry.header();
@@ -730,14 +732,41 @@ async fn pull_timeline(
             tokio_tar::EntryType::Regular => {
                 let utf8_file_path =
                     Utf8PathBuf::from_path_buf(file_path).expect("non-Unicode path");
+                // Both resident and offloaded donors send the control file first.
+                // Check its actual ABI against the advertised one before installing
+                // even a partial WAL file in the temporary timeline.
+                let control = if !received_control {
+                    if utf8_file_path.as_str() != CONTROL_FILE_NAME {
+                        bail!("missing initial safekeeper control file");
+                    }
+                    let mut bytes = Vec::new();
+                    entry.read_to_end(&mut bytes).await?;
+                    let state = crate::control_file::FileStorage::parse_control_file(&bytes)?;
+                    crate::state::check_wal_versions(
+                        status.pg_info.pg_version,
+                        state.server.pg_version,
+                    )?;
+                    if state.tenant_id != status.tenant_id
+                        || state.timeline_id != status.timeline_id
+                    {
+                        bail!("safekeeper snapshot timeline does not match donor");
+                    }
+                    received_control = true;
+                    Some(bytes)
+                } else {
+                    None
+                };
                 let dst_path = tli_dir_path.join(utf8_file_path);
                 let mut f = OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
+                    .create_new(true)
                     .write(true)
                     .open(&dst_path)
                     .await?;
-                tokio::io::copy(&mut entry, &mut f).await?;
+                if let Some(bytes) = control {
+                    f.write_all(&bytes).await?;
+                } else {
+                    tokio::io::copy(&mut entry, &mut f).await?;
+                }
                 // fsync the file
                 f.sync_all().await?;
             }
