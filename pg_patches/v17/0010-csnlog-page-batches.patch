@@ -1,0 +1,793 @@
+diff --git a/contrib/amcheck/verify_heapam.c b/contrib/amcheck/verify_heapam.c
+index 139fe09..bf894de 100644
+--- a/contrib/amcheck/verify_heapam.c
++++ b/contrib/amcheck/verify_heapam.c
+@@ -1054,26 +1054,26 @@ check_tuple_visibility(HeapCheckContext *ctx, bool *xmin_commit_status_ok,
+ 			*xmin_commit_status = xmin_status;
+ 			break;
+ 		case XID_IN_FUTURE:
+ 			report_corruption(ctx,
+-							  psprintf("xmin " UINT64_FORMAT " equals or exceeds next valid transaction ID %u:" UINT64_FORMAT,
++							  psprintf("xmin " UINT64_FORMAT " equals or exceeds next valid transaction ID %u:%u",
+ 									   xmin,
+ 									   EpochFromFullTransactionId(ctx->next_fxid),
+-									   XidFromFullTransactionId(ctx->next_fxid)));
++									   (uint32) XidFromFullTransactionId(ctx->next_fxid)));
+ 			return false;
+ 		case XID_PRECEDES_CLUSTERMIN:
+ 			report_corruption(ctx,
+-							  psprintf("xmin " UINT64_FORMAT " precedes oldest valid transaction ID %u:" UINT64_FORMAT,
++							  psprintf("xmin " UINT64_FORMAT " precedes oldest valid transaction ID %u:%u",
+ 									   xmin,
+ 									   EpochFromFullTransactionId(ctx->oldest_fxid),
+-									   XidFromFullTransactionId(ctx->oldest_fxid)));
++									   (uint32) XidFromFullTransactionId(ctx->oldest_fxid)));
+ 			return false;
+ 		case XID_PRECEDES_RELMIN:
+ 			report_corruption(ctx,
+-							  psprintf("xmin " UINT64_FORMAT " precedes relation freeze threshold %u:" UINT64_FORMAT,
++							  psprintf("xmin " UINT64_FORMAT " precedes relation freeze threshold %u:%u",
+ 									   xmin,
+ 									   EpochFromFullTransactionId(ctx->relfrozenfxid),
+-									   XidFromFullTransactionId(ctx->relfrozenfxid)));
++									   (uint32) XidFromFullTransactionId(ctx->relfrozenfxid)));
+ 			return false;
+ 	}
+ 
+ 	/*
+@@ -1095,26 +1095,26 @@ check_tuple_visibility(HeapCheckContext *ctx, bool *xmin_commit_status_ok,
+ 									  pstrdup("old-style VACUUM FULL transaction ID for moved off tuple is invalid"));
+ 					return false;
+ 				case XID_IN_FUTURE:
+ 					report_corruption(ctx,
+-									  psprintf("old-style VACUUM FULL transaction ID " UINT64_FORMAT " for moved off tuple equals or exceeds next valid transaction ID %u:" UINT64_FORMAT,
++									  psprintf("old-style VACUUM FULL transaction ID " UINT64_FORMAT " for moved off tuple equals or exceeds next valid transaction ID %u:%u",
+ 											   xvac,
+ 											   EpochFromFullTransactionId(ctx->next_fxid),
+-											   XidFromFullTransactionId(ctx->next_fxid)));
++											   (uint32) XidFromFullTransactionId(ctx->next_fxid)));
+ 					return false;
+ 				case XID_PRECEDES_RELMIN:
+ 					report_corruption(ctx,
+-									  psprintf("old-style VACUUM FULL transaction ID " UINT64_FORMAT " for moved off tuple precedes relation freeze threshold %u:" UINT64_FORMAT,
++									  psprintf("old-style VACUUM FULL transaction ID " UINT64_FORMAT " for moved off tuple precedes relation freeze threshold %u:%u",
+ 											   xvac,
+ 											   EpochFromFullTransactionId(ctx->relfrozenfxid),
+-											   XidFromFullTransactionId(ctx->relfrozenfxid)));
++											   (uint32) XidFromFullTransactionId(ctx->relfrozenfxid)));
+ 					return false;
+ 				case XID_PRECEDES_CLUSTERMIN:
+ 					report_corruption(ctx,
+-									  psprintf("old-style VACUUM FULL transaction ID " UINT64_FORMAT " for moved off tuple precedes oldest valid transaction ID %u:" UINT64_FORMAT,
++									  psprintf("old-style VACUUM FULL transaction ID " UINT64_FORMAT " for moved off tuple precedes oldest valid transaction ID %u:%u",
+ 											   xvac,
+ 											   EpochFromFullTransactionId(ctx->oldest_fxid),
+-											   XidFromFullTransactionId(ctx->oldest_fxid)));
++											   (uint32) XidFromFullTransactionId(ctx->oldest_fxid)));
+ 					return false;
+ 				case XID_BOUNDS_OK:
+ 					break;
+ 			}
+@@ -1164,26 +1164,26 @@ check_tuple_visibility(HeapCheckContext *ctx, bool *xmin_commit_status_ok,
+ 									  pstrdup("old-style VACUUM FULL transaction ID for moved in tuple is invalid"));
+ 					return false;
+ 				case XID_IN_FUTURE:
+ 					report_corruption(ctx,
+-									  psprintf("old-style VACUUM FULL transaction ID " UINT64_FORMAT " for moved in tuple equals or exceeds next valid transaction ID %u:" UINT64_FORMAT,
++									  psprintf("old-style VACUUM FULL transaction ID " UINT64_FORMAT " for moved in tuple equals or exceeds next valid transaction ID %u:%u",
+ 											   xvac,
+ 											   EpochFromFullTransactionId(ctx->next_fxid),
+-											   XidFromFullTransactionId(ctx->next_fxid)));
++											   (uint32) XidFromFullTransactionId(ctx->next_fxid)));
+ 					return false;
+ 				case XID_PRECEDES_RELMIN:
+ 					report_corruption(ctx,
+-									  psprintf("old-style VACUUM FULL transaction ID " UINT64_FORMAT " for moved in tuple precedes relation freeze threshold %u:" UINT64_FORMAT,
++									  psprintf("old-style VACUUM FULL transaction ID " UINT64_FORMAT " for moved in tuple precedes relation freeze threshold %u:%u",
+ 											   xvac,
+ 											   EpochFromFullTransactionId(ctx->relfrozenfxid),
+-											   XidFromFullTransactionId(ctx->relfrozenfxid)));
++											   (uint32) XidFromFullTransactionId(ctx->relfrozenfxid)));
+ 					return false;
+ 				case XID_PRECEDES_CLUSTERMIN:
+ 					report_corruption(ctx,
+-									  psprintf("old-style VACUUM FULL transaction ID " UINT64_FORMAT " for moved in tuple precedes oldest valid transaction ID %u:" UINT64_FORMAT,
++									  psprintf("old-style VACUUM FULL transaction ID " UINT64_FORMAT " for moved in tuple precedes oldest valid transaction ID %u:%u",
+ 											   xvac,
+ 											   EpochFromFullTransactionId(ctx->oldest_fxid),
+-											   XidFromFullTransactionId(ctx->oldest_fxid)));
++											   (uint32) XidFromFullTransactionId(ctx->oldest_fxid)));
+ 					return false;
+ 				case XID_BOUNDS_OK:
+ 					break;
+ 			}
+@@ -1325,26 +1325,26 @@ check_tuple_visibility(HeapCheckContext *ctx, bool *xmin_commit_status_ok,
+ 								  pstrdup("update xid is invalid"));
+ 				return true;
+ 			case XID_IN_FUTURE:
+ 				report_corruption(ctx,
+-								  psprintf("update xid " UINT64_FORMAT " equals or exceeds next valid transaction ID %u:" UINT64_FORMAT,
++								  psprintf("update xid " UINT64_FORMAT " equals or exceeds next valid transaction ID %u:%u",
+ 										   xmax,
+ 										   EpochFromFullTransactionId(ctx->next_fxid),
+-										   XidFromFullTransactionId(ctx->next_fxid)));
++										   (uint32) XidFromFullTransactionId(ctx->next_fxid)));
+ 				return true;
+ 			case XID_PRECEDES_RELMIN:
+ 				report_corruption(ctx,
+-								  psprintf("update xid " UINT64_FORMAT " precedes relation freeze threshold %u:" UINT64_FORMAT,
++								  psprintf("update xid " UINT64_FORMAT " precedes relation freeze threshold %u:%u",
+ 										   xmax,
+ 										   EpochFromFullTransactionId(ctx->relfrozenfxid),
+-										   XidFromFullTransactionId(ctx->relfrozenfxid)));
++										   (uint32) XidFromFullTransactionId(ctx->relfrozenfxid)));
+ 				return true;
+ 			case XID_PRECEDES_CLUSTERMIN:
+ 				report_corruption(ctx,
+-								  psprintf("update xid " UINT64_FORMAT " precedes oldest valid transaction ID %u:" UINT64_FORMAT,
++								  psprintf("update xid " UINT64_FORMAT " precedes oldest valid transaction ID %u:%u",
+ 										   xmax,
+ 										   EpochFromFullTransactionId(ctx->oldest_fxid),
+-										   XidFromFullTransactionId(ctx->oldest_fxid)));
++										   (uint32) XidFromFullTransactionId(ctx->oldest_fxid)));
+ 				return true;
+ 			case XID_BOUNDS_OK:
+ 				break;
+ 		}
+@@ -1390,26 +1390,26 @@ check_tuple_visibility(HeapCheckContext *ctx, bool *xmin_commit_status_ok,
+ 			ctx->tuple_could_be_pruned = false;
+ 			return true;
+ 		case XID_IN_FUTURE:
+ 			report_corruption(ctx,
+-							  psprintf("xmax " UINT64_FORMAT " equals or exceeds next valid transaction ID %u:" UINT64_FORMAT,
++							  psprintf("xmax " UINT64_FORMAT " equals or exceeds next valid transaction ID %u:%u",
+ 									   xmax,
+ 									   EpochFromFullTransactionId(ctx->next_fxid),
+-									   XidFromFullTransactionId(ctx->next_fxid)));
++									   (uint32) XidFromFullTransactionId(ctx->next_fxid)));
+ 			return false;		/* corrupt */
+ 		case XID_PRECEDES_RELMIN:
+ 			report_corruption(ctx,
+-							  psprintf("xmax " UINT64_FORMAT " precedes relation freeze threshold %u:" UINT64_FORMAT,
++							  psprintf("xmax " UINT64_FORMAT " precedes relation freeze threshold %u:%u",
+ 									   xmax,
+ 									   EpochFromFullTransactionId(ctx->relfrozenfxid),
+-									   XidFromFullTransactionId(ctx->relfrozenfxid)));
++									   (uint32) XidFromFullTransactionId(ctx->relfrozenfxid)));
+ 			return false;		/* corrupt */
+ 		case XID_PRECEDES_CLUSTERMIN:
+ 			report_corruption(ctx,
+-							  psprintf("xmax " UINT64_FORMAT " precedes oldest valid transaction ID %u:" UINT64_FORMAT,
++							  psprintf("xmax " UINT64_FORMAT " precedes oldest valid transaction ID %u:%u",
+ 									   xmax,
+ 									   EpochFromFullTransactionId(ctx->oldest_fxid),
+-									   XidFromFullTransactionId(ctx->oldest_fxid)));
++									   (uint32) XidFromFullTransactionId(ctx->oldest_fxid)));
+ 			return false;		/* corrupt */
+ 		case XID_BOUNDS_OK:
+ 			break;
+ 	}
+diff --git a/contrib/pageinspect/btreefuncs.c b/contrib/pageinspect/btreefuncs.c
+index b2bcfc1..f93bf62 100644
+--- a/contrib/pageinspect/btreefuncs.c
++++ b/contrib/pageinspect/btreefuncs.c
+@@ -141,11 +141,11 @@ GetBTPageStatistics(BlockNumber blkno, Buffer buffer, BTPageStat *stat)
+ 		if (P_HAS_FULLXID(opaque))
+ 		{
+ 			FullTransactionId safexid = BTPageGetDeleteXid(page);
+ 
+-			elog(DEBUG2, "deleted page from block %u has safexid %u:" UINT64_FORMAT,
++			elog(DEBUG2, "deleted page from block %u has safexid %u:%u",
+ 				 blkno, EpochFromFullTransactionId(safexid),
+-				 XidFromFullTransactionId(safexid));
++				 (uint32) XidFromFullTransactionId(safexid));
+ 		}
+ 		else
+ 			elog(DEBUG2, "deleted page from block %u has safexid %u",
+ 				 blkno, opaque->btpo_level);
+diff --git a/src/backend/access/heap/heapam_visibility.c b/src/backend/access/heap/heapam_visibility.c
+index 95c3499..f112119 100644
+--- a/src/backend/access/heap/heapam_visibility.c
++++ b/src/backend/access/heap/heapam_visibility.c
+@@ -948,18 +948,16 @@ HeapTupleSatisfiesDirty(HeapTuple htup, Snapshot snapshot,
+ static inline bool
+ HeapXidInSnapshot(TransactionId xid, Snapshot snapshot)
+ {
+ 	XLogRecPtr	csn;
+-	FullTransactionId next;
+ 
+ 	if (!snapshot->csnRead || (snapshot->takenDuringRecovery && !snapshot->csnAP))
+ 		return XidInMVCCSnapshot(xid, snapshot);
+ 	if (TransactionIdPrecedes(xid, snapshot->xmin))
+ 		return false;
+ 	if (TransactionIdFollowsOrEquals(xid, snapshot->xmax))
+ 		return true;
+-	next = FullTransactionIdFromU64(snapshot->csnXmax);
+-	csn = CsnLookup(FullTransactionIdFromAllowableAt(next, xid));
++	csn = CsnLookup(xid);
+ 	if (!csn)
+ 		return snapshot->csnAP || XidInMVCCSnapshot(xid, snapshot);
+ 	if (csn <= snapshot->csnSafe)
+ 		return false;
+diff --git a/src/backend/access/transam/csnlog.c b/src/backend/access/transam/csnlog.c
+index 0207a2b..d5347ed 100644
+--- a/src/backend/access/transam/csnlog.c
++++ b/src/backend/access/transam/csnlog.c
+@@ -91,51 +91,79 @@ CsnSyncFileTag(const FileTag *tag, char *path)
+ /* Reuse the WAL-logged CLOG retention horizon and its truncation interlock. */
+ void
+ CsnTruncate(TransactionId oldest)
+ {
+-	FullTransactionId cutoff = FullTransactionIdFromAllowableAt(ReadNextFullTransactionId(), oldest);
+-
+-	SimpleLruTruncate(&CsnCtl, U64FromFullTransactionId(cutoff) / CSNS_PER_PAGE);
++	SimpleLruTruncate(&CsnCtl, oldest / CSNS_PER_PAGE);
+ }
+ 
+-static void
+-CsnSet(FullTransactionId next, TransactionId xid, XLogRecPtr end)
++/*
++ * Apply one run of consecutive array entries on the same page.  Commit
++ * records already contain full XIDs, so this path needs neither XidGenLock
++ * nor an epoch lookup.  Never hold a bank lock while acquiring another.
++ */
++static int
++CsnSetPage(const TransactionId *xids, int n, XLogRecPtr end)
+ {
+-	uint64		value = U64FromFullTransactionId(FullTransactionIdFromAllowableAt(next, xid));
+-	int64		page = value / CSNS_PER_PAGE;
++	int64		page = xids[0] / CSNS_PER_PAGE;
+ 	LWLock	   *lock = SimpleLruGetBankLock(&CsnCtl, page);
+-	int			slot;
+ 	SlruShared	shared = CsnCtl.shared;
++	XLogRecPtr *entries;
++	int			slot;
++	int			i = 0;
++	bool		changed = false;
+ 
++	Assert(n > 0 && !XLogRecPtrIsInvalid(end));
+ 	LWLockAcquire(lock, LW_EXCLUSIVE);
+-	slot = SimpleLruReadPage(&CsnCtl, page, false, xid);
+-	((XLogRecPtr *) shared->page_buffer[slot])[value % CSNS_PER_PAGE] = end;
+-	shared->group_lsn[slot] = Max(shared->group_lsn[slot], end);
+-	shared->page_dirty[slot] = true;
++	slot = SimpleLruReadPage(&CsnCtl, page, false, xids[0]);
++	entries = (XLogRecPtr *) shared->page_buffer[slot];
++	do
++	{
++		TransactionId xid = xids[i];
++		XLogRecPtr *entry = &entries[xid % CSNS_PER_PAGE];
++
++		if (unlikely(!TransactionIdIsNormal(xid)))
++			elog(PANIC, "invalid transaction ID in commit tree");
++		if (XLogRecPtrIsInvalid(*entry))
++		{
++			*entry = end;
++			changed = true;
++		}
++		else if (unlikely(*entry != end))
++			elog(PANIC, "conflicting CSNs %X/%X and %X/%X for transaction " UINT64_FORMAT,
++				 LSN_FORMAT_ARGS(*entry), LSN_FORMAT_ARGS(end), xid);
++		i++;
++	} while (i < n && xids[i] / CSNS_PER_PAGE == page);
++
++	if (changed)
++	{
++		shared->group_lsn[slot] = Max(shared->group_lsn[slot], end);
++		shared->page_dirty[slot] = true;
++	}
+ 	LWLockRelease(lock);
++	return i;
+ }
+ 
+ void
+ CsnCommitTree(TransactionId xid, int n, TransactionId *children, XLogRecPtr end)
+ {
+-	FullTransactionId next = ReadNextFullTransactionId();
++	int			i = 0;
+ 
+ 	if (!TransactionIdIsNormal(xid))
+ 		return;
+-	for (int i = 0; i < n; i++)
+-		CsnSet(next, children[i], end);
+-	CsnSet(next, xid, end);
++	while (i < n)
++		i += CsnSetPage(children + i, n - i, end);
++	/* Publish the parent last, even if children span several banks. */
++	CsnSetPage(&xid, 1, end);
+ }
+ 
+ XLogRecPtr
+-CsnLookup(FullTransactionId xid)
++CsnLookup(TransactionId xid)
+ {
+-	uint64		value = U64FromFullTransactionId(xid);
+-	int64		page = value / CSNS_PER_PAGE;
++	int64		page = xid / CSNS_PER_PAGE;
+ 	int			slot;
+ 	XLogRecPtr	result;
+ 
+-	slot = SimpleLruReadPage_ReadOnly(&CsnCtl, page, XidFromFullTransactionId(xid));
+-	result = ((XLogRecPtr *) CsnCtl.shared->page_buffer[slot])[value % CSNS_PER_PAGE];
++	slot = SimpleLruReadPage_ReadOnly(&CsnCtl, page, xid);
++	result = ((XLogRecPtr *) CsnCtl.shared->page_buffer[slot])[xid % CSNS_PER_PAGE];
+ 	LWLockRelease(SimpleLruGetBankLock(&CsnCtl, page));
+ 	return result;
+ }
+diff --git a/src/backend/access/transam/multixact.c b/src/backend/access/transam/multixact.c
+index fca2e95..f38ad57 100644
+--- a/src/backend/access/transam/multixact.c
++++ b/src/backend/access/transam/multixact.c
+@@ -498,9 +498,9 @@ MultiXactIdExpand(MultiXactId multi, TransactionId xid, MultiXactStatus status)
+ 
+ 	/* MultiXactIdSetOldestMember() must have been called already. */
+ 	Assert(MultiXactIdIsValid(OldestMemberMXactId[MyProcNumber]));
+ 
+-	debug_elog5(DEBUG2, "Expand: received multi %u, xid %u status %s",
++	debug_elog5(DEBUG2, "Expand: received multi %u, xid " UINT64_FORMAT " status %s",
+ 				multi, xid, mxstatus_to_string(status));
+ 
+ 	/*
+ 	 * Note: we don't allow for old multis here.  The reason is that the only
+diff --git a/src/backend/access/transam/slru.c b/src/backend/access/transam/slru.c
+index bd8ac38..824b902 100644
+--- a/src/backend/access/transam/slru.c
++++ b/src/backend/access/transam/slru.c
+@@ -65,8 +65,9 @@
+ #include "access/slru.h"
+ #include "access/transam.h"
+ #include "access/xlog.h"
+ #include "access/xlogutils.h"
++#include "common/file_utils.h"
+ #include "miscadmin.h"
+ #include "pgstat.h"
+ #include "storage/fd.h"
+ #include "storage/shmem.h"
+@@ -741,15 +742,16 @@ SimpleLruWritePage(SlruCtl ctl, int slotno)
+  * install. The pageserver includes all still-writable segments in the
+  * basebackup. Only immutable historical segments arrive here.
+  */
+ static bool
+-SlruInstallDownload(const char *path, const char *buffer, int len)
++SlruInstallDownload(SlruCtl ctl, const char *path, const char *buffer, int len)
+ {
+ 	char		temp[MAXPGPATH + 32];
+ 	int			fd;
+ 	bool		ok = true;
+ 
+-	snprintf(temp, sizeof(temp), "%s.tmp.%d", path, MyProcPid);
++	/* Exclude partial downloads from physical backups, including after a crash. */
++	snprintf(temp, sizeof(temp), "%s/" PG_TEMP_FILE_PREFIX "%d", ctl->Dir, MyProcPid);
+ 	/* A previous process with the same PID might have crashed. */
+ 	unlink(temp);
+ 	fd = OpenTransientFile(temp, O_WRONLY | O_CREAT | O_EXCL | PG_BINARY);
+ 	if (fd < 0)
+@@ -818,9 +820,9 @@ SimpleLruDownloadSegment(SlruCtl ctl, int64 pageno, const char *path)
+ 	nblocks = smgr_read_slru_segment(&dummy_smgr_rel, path, segno, buffer);
+ 	if (buffer != NULL)
+ 	{
+ 		bool		ok = nblocks <= 0 ||
+-			SlruInstallDownload(path, buffer, nblocks * BLCKSZ);
++			SlruInstallDownload(ctl, path, buffer, nblocks * BLCKSZ);
+ 
+ 		pfree(buffer);
+ 		if (!ok)
+ 			return SLRU_DOWNLOAD_ERROR;
+diff --git a/src/backend/access/transam/varsup.c b/src/backend/access/transam/varsup.c
+index f5d3bf2..54f170f 100644
+--- a/src/backend/access/transam/varsup.c
++++ b/src/backend/access/transam/varsup.c
+@@ -12,17 +12,15 @@
+  */
+ 
+ #include "postgres.h"
+ 
+-#include "access/csnlog.h"
+-
+ #include "access/clog.h"
+ #include "access/commit_ts.h"
++#include "access/csnlog.h"
+ #include "access/subtrans.h"
+ #include "access/transam.h"
+ #include "access/xact.h"
+ #include "access/xlogutils.h"
+-#include "commands/dbcommands.h"
+ #include "miscadmin.h"
+ #include "postmaster/autovacuum.h"
+ #include "storage/pmsignal.h"
+ #include "storage/proc.h"
+@@ -63,18 +61,24 @@ VarsupShmemInit(void)
+ 		Assert(found);
+ }
+ 
+ /*
+- * Allocate the next FullTransactionId for a new transaction or
+- * subtransaction.
+- *
+- * The new XID is also stored into MyProc->xid/ProcGlobal->xids[] before
+- * returning.
+- *
+- * Note: when this is called, we are actually already inside a valid
+- * transaction, since XIDs are now not allocated until the transaction
+- * does something.  So it is safe to do a database lookup if we want to
+- * issue a warning about XID wrap.
++ * The cluster has one monotonically increasing ID space. Freezing protects
++ * the heap's short-XID window, but can never reclaim native transaction IDs.
++ */
++static void
++WarnAboutXidExhaustion(TransactionId xid, TransactionId stop)
++{
++	ereport(WARNING,
++			(errmsg("64-bit transaction ID space is nearly exhausted"),
++			 errdetail(UINT64_FORMAT " transaction IDs remain before normal allocation stops.",
++					   xid < stop ? stop - xid : (TransactionId) 0),
++			 errhint("Dump the databases and restore them into a new cluster.")));
++}
++
++/*
++ * Allocate a full transaction ID and publish it in the process array before
++ * returning it to the transaction or subtransaction.
+  */
+ FullTransactionId
+ GetNewTransactionId(bool isSubXact)
+ {
+@@ -108,91 +112,39 @@ GetNewTransactionId(bool isSubXact)
+ 
+ 	full_xid = TransamVariables->nextXid;
+ 	xid = XidFromFullTransactionId(full_xid);
+ 
+-	/*----------
+-	 * Check to see if it's safe to assign another XID.  This protects against
+-	 * catastrophic data loss due to XID wraparound.  The basic rules are:
+-	 *
+-	 * If we're past xidVacLimit, start trying to force autovacuum cycles.
+-	 * If we're past xidWarnLimit, start issuing warnings.
+-	 * If we're past xidStopLimit, refuse to execute transactions, unless
+-	 * we are running in single-user mode (which gives an escape hatch
+-	 * to the DBA who somehow got past the earlier defenses).
+-	 *
+-	 * Note that this coding also appears in GetNewMultiXactId.
+-	 *----------
++	/*
++	 * Keep signaling the launcher to retire old short heap XIDs. The
++	 * warning and stop thresholds are absolute, independent of VACUUM.
++	 * Drop XidGenLock before signaling or issuing a warning.
+ 	 */
+ 	if (TransactionIdFollowsOrEquals(xid, TransamVariables->xidVacLimit))
+ 	{
+-		/*
+-		 * For safety's sake, we release XidGenLock while sending signals,
+-		 * warnings, etc.  This is not so much because we care about
+-		 * preserving concurrency in this situation, as to avoid any
+-		 * possibility of deadlock while doing get_database_name(). First,
+-		 * copy all the shared values we'll need in this path.
+-		 */
+ 		TransactionId xidWarnLimit = TransamVariables->xidWarnLimit;
+ 		TransactionId xidStopLimit = TransamVariables->xidStopLimit;
+-		TransactionId xidWrapLimit = TransamVariables->xidWrapLimit;
+-		Oid			oldest_datoid = TransamVariables->oldestXidDB;
+ 
+ 		LWLockRelease(XidGenLock);
+ 
+-		/*
+-		 * To avoid swamping the postmaster with signals, we issue the autovac
+-		 * request only once per 64K transaction starts.  This still gives
+-		 * plenty of chances before we get into real trouble.
+-		 */
+ 		if (IsUnderPostmaster && (xid % 65536) == 0)
+ 			SendPostmasterSignal(PMSIGNAL_START_AUTOVAC_LAUNCHER);
+ 
+-		if (IsUnderPostmaster &&
+-			TransactionIdFollowsOrEquals(xid, xidStopLimit))
+-		{
+-			char	   *oldest_datname = get_database_name(oldest_datoid);
+-
+-			/* complain even if that DB has disappeared */
+-			if (oldest_datname)
+-				ereport(ERROR,
+-						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+-						 errmsg("database is not accepting commands that assign new transaction IDs to avoid wraparound data loss in database \"%s\"",
+-								oldest_datname),
+-						 errhint("Execute a database-wide VACUUM in that database.\n"
+-								 "You might also need to commit or roll back old prepared transactions, or drop stale replication slots.")));
+-			else
+-				ereport(ERROR,
+-						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+-						 errmsg("database is not accepting commands that assign new transaction IDs to avoid wraparound data loss in database with OID %u",
+-								oldest_datoid),
+-						 errhint("Execute a database-wide VACUUM in that database.\n"
+-								 "You might also need to commit or roll back old prepared transactions, or drop stale replication slots.")));
+-		}
+-		else if (TransactionIdFollowsOrEquals(xid, xidWarnLimit))
+-		{
+-			char	   *oldest_datname = get_database_name(oldest_datoid);
+-
+-			/* complain even if that DB has disappeared */
+-			if (oldest_datname)
+-				ereport(WARNING,
+-						(errmsg("database \"%s\" must be vacuumed within " UINT64_FORMAT " transactions",
+-								oldest_datname,
+-								xidWrapLimit - xid),
+-						 errhint("To avoid transaction ID assignment failures, execute a database-wide VACUUM in that database.\n"
+-								 "You might also need to commit or roll back old prepared transactions, or drop stale replication slots.")));
+-			else
+-				ereport(WARNING,
+-						(errmsg("database with OID %u must be vacuumed within " UINT64_FORMAT " transactions",
+-								oldest_datoid,
+-								xidWrapLimit - xid),
+-						 errhint("To avoid XID assignment failures, execute a database-wide VACUUM in that database.\n"
+-								 "You might also need to commit or roll back old prepared transactions, or drop stale replication slots.")));
+-		}
++		if (xid >= xidWarnLimit && xid < xidStopLimit)
++			WarnAboutXidExhaustion(xid, xidStopLimit);
+ 
+-		/* Re-acquire lock and start over */
++		/* A concurrent allocator may have crossed the stop threshold. */
+ 		LWLockAcquire(XidGenLock, LW_EXCLUSIVE);
+ 		full_xid = TransamVariables->nextXid;
+ 		xid = XidFromFullTransactionId(full_xid);
++		if (unlikely((IsUnderPostmaster && xid >= xidStopLimit) ||
++					 xid == MaxTransactionId))
++		{
++			LWLockRelease(XidGenLock);
++			ereport(ERROR,
++					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
++					 errmsg("64-bit transaction ID allocation limit reached"),
++					 errhint("Dump the databases and restore them into a new cluster.")));
++		}
+ 	}
+ 
+ 	/*
+ 	 * If we are allocating the first XID of a new page of the commit log,
+@@ -202,13 +154,8 @@ GetNewTransactionId(bool isSubXact)
+ 	 * holds 32K or more transactions, so we don't have to do this very often.
+ 	 *
+ 	 * Extend pg_subtrans and pg_commit_ts too.
+ 	 */
+-	if (unlikely(xid == MaxTransactionId))
+-		ereport(ERROR,
+-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+-				 errmsg("transaction ID space exhausted")));
+-
+ 	ExtendCLOG(xid);
+ 	CsnExtend(full_xid);
+ 	ExtendCommitTs(xid);
+ 	ExtendSUBTRANS(xid);
+@@ -360,11 +307,10 @@ AdvanceOldestClogXid(TransactionId oldest_datfrozenxid)
+ 	LWLockRelease(XactTruncationLock);
+ }
+ 
+ /*
+- * Determine the last safe XID to allocate using the currently oldest
+- * datfrozenxid (ie, the oldest XID that might exist in any database
+- * of our cluster), and the OID of the (or a) database with that value.
++ * Use the oldest datfrozenxid to schedule freezing.  The last safe native
++ * XID is the same for all databases and independent of that horizon.
+  */
+ void
+ SetTransactionIdLimit(TransactionId oldest_datfrozenxid, Oid oldest_datoid)
+ {
+@@ -399,10 +345,10 @@ SetTransactionIdLimit(TransactionId oldest_datfrozenxid, Oid oldest_datoid)
+ 	LWLockRelease(XidGenLock);
+ 
+ 	/* Log the info */
+ 	ereport(DEBUG1,
+-			(errmsg_internal("transaction ID wrap limit is " UINT64_FORMAT ", limited by database with OID %u",
+-							 xidWrapLimit, oldest_datoid)));
++			(errmsg_internal("transaction ID vacuum limit is " UINT64_FORMAT ", limited by database with OID %u",
++							 xidVacLimit, oldest_datoid)));
+ 
+ 	/*
+ 	 * If past the autovacuum force point, immediately signal an autovac
+ 	 * request.  The reason for this is that autovac only processes one
+@@ -413,54 +359,16 @@ SetTransactionIdLimit(TransactionId oldest_datfrozenxid, Oid oldest_datoid)
+ 	if (TransactionIdFollowsOrEquals(curXid, xidVacLimit) &&
+ 		IsUnderPostmaster && !InRecovery)
+ 		SendPostmasterSignal(PMSIGNAL_START_AUTOVAC_LAUNCHER);
+ 
+-	/* Give an immediate warning if past the wrap warn point */
+ 	if (TransactionIdFollowsOrEquals(curXid, xidWarnLimit) && !InRecovery)
+-	{
+-		char	   *oldest_datname;
+-
+-		/*
+-		 * We can be called when not inside a transaction, for example during
+-		 * StartupXLOG().  In such a case we cannot do database access, so we
+-		 * must just report the oldest DB's OID.
+-		 *
+-		 * Note: it's also possible that get_database_name fails and returns
+-		 * NULL, for example because the database just got dropped.  We'll
+-		 * still warn, even though the warning might now be unnecessary.
+-		 */
+-		if (IsTransactionState())
+-			oldest_datname = get_database_name(oldest_datoid);
+-		else
+-			oldest_datname = NULL;
+-
+-		if (oldest_datname)
+-			ereport(WARNING,
+-					(errmsg("database \"%s\" must be vacuumed within " UINT64_FORMAT " transactions",
+-							oldest_datname,
+-							xidWrapLimit - curXid),
+-					 errhint("To avoid XID assignment failures, execute a database-wide VACUUM in that database.\n"
+-							 "You might also need to commit or roll back old prepared transactions, or drop stale replication slots.")));
+-		else
+-			ereport(WARNING,
+-					(errmsg("database with OID %u must be vacuumed within " UINT64_FORMAT " transactions",
+-							oldest_datoid,
+-							xidWrapLimit - curXid),
+-					 errhint("To avoid XID assignment failures, execute a database-wide VACUUM in that database.\n"
+-							 "You might also need to commit or roll back old prepared transactions, or drop stale replication slots.")));
+-	}
++		WarnAboutXidExhaustion(curXid, xidStopLimit);
+ }
+ 
+ 
+ /*
+- * ForceTransactionIdLimitUpdate -- does the XID wrap-limit data need updating?
+- *
+- * We primarily check whether oldestXidDB is valid.  The cases we have in
+- * mind are that that database was dropped, or the field was reset to zero
+- * by pg_resetwal.  In either case we should force recalculation of the
+- * wrap limit.  Also do it if oldestXid is old enough to be forcing
+- * autovacuums or other actions; this ensures we update our state as soon
+- * as possible once extra overhead is being incurred.
++ * Refresh the freeze threshold if its database was dropped, its OID was
++ * reset by pg_resetwal, or the threshold is already forcing autovacuums.
+  */
+ bool
+ ForceTransactionIdLimitUpdate(void)
+ {
+diff --git a/src/backend/storage/ipc/procarray.c b/src/backend/storage/ipc/procarray.c
+index cdf0f11..8384a6c 100644
+--- a/src/backend/storage/ipc/procarray.c
++++ b/src/backend/storage/ipc/procarray.c
+@@ -2423,14 +2423,8 @@ GetSnapshotData(Snapshot snapshot)
+ 	/* Retirement cannot race the snapshot or the xmin handoff to PGPROC. */
+ 	snapshot->csnSafe = CsnSafe(NULL, &xmin);
+ 	snapshot->csnRead = CsnTail();
+ 	snapshot->csnAP = false;
+-	{
+-		FullTransactionId next = latest_completed;
+-
+-		FullTransactionIdAdvance(&next);
+-		snapshot->csnXmax = U64FromFullTransactionId(next);
+-	}
+ 
+ 	if (!TransactionIdIsValid(MyProc->xmin))
+ 		MyProc->xmin = TransactionXmin = xmin;
+ 
+diff --git a/src/backend/utils/adt/xid8funcs.c b/src/backend/utils/adt/xid8funcs.c
+index 1ee46ba..cab1921 100644
+--- a/src/backend/utils/adt/xid8funcs.c
++++ b/src/backend/utils/adt/xid8funcs.c
+@@ -84,15 +84,11 @@ StaticAssertDecl(MAX_BACKENDS * 2 <= PG_SNAPSHOT_MAX_NXIP,
+ 				 "possible overflow in pg_current_snapshot()");
+ 
+ 
+ /*
+- * Helper to get a TransactionId from a 64-bit xid with wraparound detection.
+- *
+- * It is an ERROR if the xid is in the future.  Otherwise, returns true if
+- * the transaction is still new enough that we can determine whether it
+- * committed and false otherwise.  If *extracted_xid is not NULL, it is set
+- * to the low 32 bits of the transaction ID (i.e. the actual XID, without the
+- * epoch).
++ * Check whether this full XID is still covered by the transaction logs.
++ * Reject future IDs. Return the complete native ID through extracted_xid
++ * when requested, including special transaction IDs.
+  *
+  * The caller must hold XactTruncationLock since it's dealing with arbitrary
+  * XIDs, and must continue to hold it until it's done with any clog lookups
+  * relating to those XIDs.
+@@ -112,9 +108,9 @@ TransactionIdInRecentPast(FullTransactionId fxid, TransactionId *extracted_xid)
+ 
+ 	if (!TransactionIdIsValid(xid))
+ 		return false;
+ 
+-	/* For non-normal transaction IDs, we can ignore the epoch. */
++	/* Bootstrap and frozen IDs do not require a CLOG lookup. */
+ 	if (!TransactionIdIsNormal(xid))
+ 		return true;
+ 
+ 	/* If the transaction ID is in the future, throw an error. */
+@@ -645,13 +641,10 @@ pg_snapshot_xip(PG_FUNCTION_ARGS)
+ 	}
+ }
+ 
+ /*
+- * Report the status of a recent transaction ID, or null for wrapped,
+- * truncated away or otherwise too old XIDs.
+- *
+- * The passed epoch-qualified xid is treated as a normal xid, not a
+- * multixact id.
++ * Report the status of a recent transaction ID, or null if truncated.
++ * The argument is a transaction ID, not a MultiXactId.
+  *
+  * If it points to a committed subxact the result is the subxact status even
+  * though the parent xact may still be in progress or may have aborted.
+  */
+@@ -710,9 +703,9 @@ pg_xact_csn(PG_FUNCTION_ARGS)
+ 
+ 	LWLockAcquire(XactTruncationLock, LW_SHARED);
+ 	if (TransactionIdInRecentPast(fxid, &xid) && TransactionIdIsNormal(xid) &&
+ 		!TransactionIdIsInProgress(xid) && TransactionIdDidCommit(xid))
+-		end = CsnLookup(fxid);
++		end = CsnLookup(xid);
+ 	LWLockRelease(XactTruncationLock);
+ 	if (XLogRecPtrIsInvalid(end))
+ 		PG_RETURN_NULL();
+ 	PG_RETURN_LSN(end);
+diff --git a/src/backend/utils/time/snapmgr.c b/src/backend/utils/time/snapmgr.c
+index 6fb1fcc..a9a4b6e 100644
+--- a/src/backend/utils/time/snapmgr.c
++++ b/src/backend/utils/time/snapmgr.c
+@@ -204,9 +204,8 @@ typedef struct SerializedSnapshotData
+ 	TimestampTz whenTaken;
+ 	XLogRecPtr	lsn;
+ 	XLogRecPtr	csnSafe;
+ 	XLogRecPtr	csnRead;
+-	uint64		csnXmax;
+ 	bool		csnAP;
+ } SerializedSnapshotData;
+ 
+ bool		csn_read_safe = false;
+@@ -539,9 +538,8 @@ SetTransactionSnapshot(Snapshot sourcesnap, VirtualTransactionId *sourcevxid,
+ 
+ 	CurrentSnapshot->snapXactCompletionCount = 0;
+ 	CurrentSnapshot->csnSafe = sourcesnap->csnSafe;
+ 	CurrentSnapshot->csnRead = sourcesnap->csnRead;
+-	CurrentSnapshot->csnXmax = sourcesnap->csnXmax;
+ 	CurrentSnapshot->csnAP = sourcesnap->csnAP;
+ 
+ 	/*
+ 	 * Now we have to fix what GetSnapshotData did with MyProc->xmin and
+@@ -1764,9 +1762,8 @@ SerializeSnapshot(Snapshot snapshot, char *start_address)
+ 	serialized_snapshot.suboverflowed = snapshot->suboverflowed;
+ 	serialized_snapshot.takenDuringRecovery = snapshot->takenDuringRecovery;
+ 	serialized_snapshot.csnSafe = snapshot->csnSafe;
+ 	serialized_snapshot.csnRead = snapshot->csnRead;
+-	serialized_snapshot.csnXmax = snapshot->csnXmax;
+ 	serialized_snapshot.csnAP = snapshot->csnAP;
+ 	serialized_snapshot.curcid = snapshot->curcid;
+ 	serialized_snapshot.whenTaken = snapshot->whenTaken;
+ 	serialized_snapshot.lsn = snapshot->lsn;
+@@ -1842,9 +1839,8 @@ RestoreSnapshot(char *start_address)
+ 	snapshot->suboverflowed = serialized_snapshot.suboverflowed;
+ 	snapshot->takenDuringRecovery = serialized_snapshot.takenDuringRecovery;
+ 	snapshot->csnSafe = serialized_snapshot.csnSafe;
+ 	snapshot->csnRead = serialized_snapshot.csnRead;
+-	snapshot->csnXmax = serialized_snapshot.csnXmax;
+ 	snapshot->csnAP = serialized_snapshot.csnAP;
+ 	snapshot->curcid = serialized_snapshot.curcid;
+ 	snapshot->whenTaken = serialized_snapshot.whenTaken;
+ 	snapshot->lsn = serialized_snapshot.lsn;
+diff --git a/src/include/access/csnlog.h b/src/include/access/csnlog.h
+index f9568fb..ae9e51d 100644
+--- a/src/include/access/csnlog.h
++++ b/src/include/access/csnlog.h
+@@ -18,9 +18,9 @@ extern void CsnCheckpoint(void);
+ extern void CsnTruncate(TransactionId oldest);
+ extern int CsnSyncFileTag(const FileTag *tag, char *path);
+ extern void CsnCommitTree(TransactionId xid, int n, TransactionId *children,
+ 						  XLogRecPtr end);
+-extern XLogRecPtr CsnLookup(FullTransactionId xid);
++extern XLogRecPtr CsnLookup(TransactionId xid);
+ 
+ extern void CsnReserve(uint64 endpos, TimestampTz started);
+ extern void CsnRetire(ProcNumber procno, TransactionId xid);
+ extern void CsnReplay(XLogRecPtr end);
+diff --git a/src/include/utils/snapshot.h b/src/include/utils/snapshot.h
+index b87d048..5838950 100644
+--- a/src/include/utils/snapshot.h
++++ b/src/include/utils/snapshot.h
+@@ -216,9 +216,8 @@ typedef struct SnapshotData
+ 	uint64		snapXactCompletionCount;
+ 	/* Zeroed for imported and historic snapshots using the legacy XID arrays. */
+ 	XLogRecPtr	csnSafe;
+ 	XLogRecPtr	csnRead;
+-	uint64		csnXmax;
+ 	bool		csnAP;
+ } SnapshotData;
+ 
+ #endif							/* SNAPSHOT_H */

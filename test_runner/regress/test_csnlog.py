@@ -188,6 +188,7 @@ def test_csnlog_lazy_segments(csn_env):
     for path in historical:
         assert path.stat().st_size == 8192 * 32
         assert not list(path.parent.glob("*.tmp.*"))
+        assert not list(path.parent.glob("pgsql_tmp*"))
     verify(restored, list(range(len(probes))), probes[-1][0], Lsn(probes[-1][1]))
 
 

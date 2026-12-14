@@ -72,11 +72,15 @@ postgres-check-csn-unit-v17: postgres-csn-v17
 	"$(CSN_BUILD)/test-heapxidbase"
 ifeq ($(UNAME_S),Linux)
 	$(MAKE) -C "$(CSN_BUILD)/v17/src/backend" -f Makefile \
-		-f "$(ROOT_PROJECT_DIR)pg_patches/v17/tests/xid.mk" check-sql-xid
+		-f "$(ROOT_PROJECT_DIR)pg_patches/v17/tests/xid.mk" check-sql-xid test-csn-postgres
 endif
 
 # Requires a non-root build user and the project's psycopg2 dependency.
 postgres-check-csn-v17: postgres-check-csn-unit-v17
+ifeq ($(UNAME_S),Linux)
+	python3 "$(ROOT_PROJECT_DIR)pg_patches/v17/tests/prepublish.py" "$(CSN_BIN)" \
+		"$(CSN_BUILD)/v17/src/backend/test-csn-postgres"
+endif
 	python3 "$(ROOT_PROJECT_DIR)pg_patches/v17/tests/csn.py" "$(CSN_BIN)"
 	python3 "$(ROOT_PROJECT_DIR)pg_patches/v17/tests/xid64.py" "$(CSN_BIN)"
 	PG_CONFIG="$(CSN_BIN)/pg_config" "$(CSN_SRC)/test/heapxidbase_wal.sh"

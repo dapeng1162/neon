@@ -4,6 +4,7 @@ import argparse
 import io
 import os
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +25,78 @@ def eventually(cur, sql: str) -> None:
             return
         time.sleep(0.02)
     raise AssertionError(sql)
+
+
+def commit_tree(cur):
+    cur.execute("CREATE TABLE tree (i int PRIMARY KEY)")
+    cur.execute("CHECKPOINT")
+    first = scalar(cur, "SELECT pg_current_wal_insert_lsn()")
+    cur.execute("BEGIN")
+    top = scalar(cur, "INSERT INTO tree VALUES (0) RETURNING xmin::text")
+    committed = [top]
+    aborted = []
+    for i in range(1, 2051):
+        # Leave gaps between siblings. A page update must not fill the
+        # interval from its first XID to its last indiscriminately.
+        if i in (512, 1024, 1536):
+            cur.execute("SAVEPOINT discard")
+            aborted.append(scalar(cur, f"INSERT INTO tree VALUES (-{i}) RETURNING xmin::text"))
+            cur.execute("ROLLBACK TO discard; RELEASE discard")
+        cur.execute("SAVEPOINT child")
+        committed.append(scalar(cur, f"INSERT INTO tree VALUES ({i}) RETURNING xmin::text"))
+        cur.execute("RELEASE child")
+    cur.execute("COMMIT")
+    assert len(set(committed + aborted)) == 2054
+    assert len({int(xid) // 1024 for xid in committed[1:]}) >= 3
+    cur.execute(f"""
+        SELECT end_lsn FROM pg_get_wal_records_info('{first}', pg_current_wal_flush_lsn())
+        WHERE xid = '{top}' AND record_type = 'COMMIT'
+    """)
+    [(end,)] = cur.fetchall()
+    return committed, aborted, end
+
+
+def verify_tree(cur, committed, aborted, end):
+    eventually(cur, f"SELECT pg_safe_csn() >= '{end}'::pg_lsn")
+    cur.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    cur.execute("SET LOCAL csn_read_safe=on")
+    cur.execute("""
+        SELECT i, xmin::text, pg_xact_csn(xmin::text::xid8), pg_xact_status(xmin::text::xid8)
+        FROM tree ORDER BY i
+    """)
+    assert cur.fetchall() == [(i, xid, end, "committed") for i, xid in enumerate(committed)]
+    for xid in aborted:
+        cur.execute(f"SELECT pg_xact_status('{xid}'), pg_xact_csn('{xid}')")
+        assert cur.fetchone() == ("aborted", None), xid
+    cur.execute("COMMIT")
+
+
+def verify_tree_files(data, committed, aborted, end):
+    # pg_xact_csn checks CLOG before CSNLOG, so SQL alone cannot detect
+    # accidental CSN writes to the aborted siblings. Inspect the stopped DB.
+    hi, lo = end.split("/")
+    csn = (int(hi, 16) << 32) | int(lo, 16)
+    segments = {}
+    for xids, value in ((committed, csn), (aborted, 0)):
+        for xid in xids:
+            segno, slot = divmod(int(xid), 32 * 1024)
+            if segno not in segments:
+                segments[segno] = (data / "pg_csnlog" / f"{segno:015X}").read_bytes()
+            entry = segments[segno][slot * 8 : (slot + 1) * 8]
+            assert entry == value.to_bytes(8, sys.byteorder), (xid, entry, value)
+
+
+def verify_exhaustion(cur):
+    for sql in ("SELECT pg_current_xact_id()", "INSERT INTO exhaustion VALUES (2)"):
+        try:
+            cur.execute(sql)
+        except psycopg2.Error as exc:
+            assert exc.pgcode == "54000", exc
+            assert "64-bit transaction ID allocation limit reached" in str(exc), exc
+            assert "vacuum" not in str(exc).lower(), exc
+        else:
+            raise AssertionError(f"allocated an XID at the absolute stop limit: {sql}")
+    assert scalar(cur, "SELECT array_agg(i) FROM exhaustion") == [1]
 
 
 def check(bindir: Path, root: Path) -> None:
@@ -229,6 +302,35 @@ bgwriter_lru_maxpages = 0
             tp.execute("COMMIT")
             print(f"Native XID, 2PC, COPY, rebase, MXID, VACUUM, CLUSTER and pg_dump passed at XID {updated}")
             print(f"Full unsigned XID {top} and child {sub} recovered at COMMIT end {end}")
+
+            tree = commit_tree(tp)
+            verify_tree(tp, *tree)
+            stop("immediate")
+            tp = start()
+            verify_tree(tp, *tree)
+            tp.execute("CREATE TABLE exhaustion (i int)")
+            stop()
+            verify_tree_files(data, *tree)
+            print(f"2050 released and 3 aborted subtransactions recovered at COMMIT end {tree[2]}")
+
+            # Forced autovacuum can still consume XIDs. Enter each region
+            # independently instead of racing another backend for the last ID.
+            warn_limit = 2**64 - 1 - 40_000_000
+            stop_limit = 2**64 - 1 - 3_000_000
+            reset("-x", str(warn_limit))
+            tp = start()
+            tp.execute("SET client_min_messages = warning")
+            tp.connection.notices.clear()
+            warned = scalar(tp, "INSERT INTO exhaustion VALUES (1) RETURNING xmin::text")
+            assert warn_limit <= int(warned) < stop_limit, warned
+            notices = "".join(tp.connection.notices)
+            assert "64-bit transaction ID space is nearly exhausted" in notices, notices
+            assert "vacuum" not in notices.lower(), notices
+            stop()
+            reset("-x", str(stop_limit))
+            tp = start()
+            verify_exhaustion(tp)
+            print(f"XID {warned} warned and committed, allocation stopped at {stop_limit}")
     except BaseException:
         print(log.read_text()[-3000:])
         raise
