@@ -269,7 +269,7 @@ def test_vm_bit_clear_on_heap_lock_blackbox(neon_env_builder: NeonEnvBuilder):
     for _ in range(1000):
         cur.execute("select test_consume_xids(10000);")
     for _ in range(1000):
-        cur.execute("select min(datfrozenxid::text::int) from pg_database")
+        cur.execute("select min(datfrozenxid::text::numeric) from pg_database")
         datfrozenxid = int(cur.fetchall()[0][0])
         log.info(f"datfrozenxid {datfrozenxid} locking_xid: {locking_xid}")
         if datfrozenxid > locking_xid + 3000000:

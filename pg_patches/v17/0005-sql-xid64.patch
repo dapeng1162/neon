@@ -1,0 +1,943 @@
+diff --git a/src/backend/access/common/heaptuple.c b/src/backend/access/common/heaptuple.c
+index 9e3407b..5f72368 100644
+--- a/src/backend/access/common/heaptuple.c
++++ b/src/backend/access/common/heaptuple.c
+@@ -57,6 +57,8 @@
+ 
+ #include "postgres.h"
+ 
++#include "access/transam.h"
++
+ #include "access/heaptoast.h"
+ #include "access/sysattr.h"
+ #include "access/tupdesc_details.h"
+@@ -736,10 +738,13 @@ heap_getsysattr(HeapTuple tup, int attnum, TupleDesc tupleDesc, bool *isnull)
+ 			result = PointerGetDatum(&(tup->t_self));
+ 			break;
+ 		case MinTransactionIdAttributeNumber:
+-			result = TransactionIdGetDatum(HeapTupleHeaderGetRawXmin(tup->t_data));
++			result = LocalXidGetDatum(HeapTupleHeaderGetRawXmin(tup->t_data));
+ 			break;
+ 		case MaxTransactionIdAttributeNumber:
+-			result = TransactionIdGetDatum(HeapTupleHeaderGetRawXmax(tup->t_data));
++			if (tup->t_data->t_infomask & HEAP_XMAX_IS_MULTI)
++				result = MultiXactIdGetDatum(HeapTupleHeaderGetRawXmax(tup->t_data));
++			else
++				result = LocalXidGetDatum(HeapTupleHeaderGetRawXmax(tup->t_data));
+ 			break;
+ 		case MinCommandIdAttributeNumber:
+ 		case MaxCommandIdAttributeNumber:
+diff --git a/src/backend/access/hash/hashvalidate.c b/src/backend/access/hash/hashvalidate.c
+index 40164e2..42f5cf7 100644
+--- a/src/backend/access/hash/hashvalidate.c
++++ b/src/backend/access/hash/hashvalidate.c
+@@ -318,10 +318,10 @@ check_hash_func_signature(Oid funcid, int16 amprocnum, Oid argtype)
+ 		 */
+ 		if ((funcid == F_HASHINT4 || funcid == F_HASHINT4EXTENDED) &&
+ 			(argtype == DATEOID ||
+-			 argtype == XIDOID || argtype == CIDOID))
++			 argtype == CIDOID))
+ 			 /* okay, allowed use of hashint4() */ ;
+ 		else if ((funcid == F_HASHINT8 || funcid == F_HASHINT8EXTENDED) &&
+-				 (argtype == XID8OID))
++				 (argtype == XIDOID || argtype == XID8OID))
+ 			 /* okay, allowed use of hashint8() */ ;
+ 		else if ((funcid == F_TIMESTAMP_HASH ||
+ 				  funcid == F_TIMESTAMP_HASH_EXTENDED) &&
+diff --git a/src/backend/access/transam/commit_ts.c b/src/backend/access/transam/commit_ts.c
+index 77e1899..66c1bde 100644
+--- a/src/backend/access/transam/commit_ts.c
++++ b/src/backend/access/transam/commit_ts.c
+@@ -390,17 +390,31 @@ error_commit_ts_disabled(void)
+ 					 "track_commit_timestamp")));
+ }
+ 
++/* A full SQL XID must refer to the same local epoch as its short ID. */
++static bool
++CommitTsSqlXidMatches(SqlTransactionId value)
++{
++	FullTransactionId next = ReadNextFullTransactionId();
++	TransactionId xid = (TransactionId) value;
++
++	if (!TransactionIdIsNormal(xid))
++		return value == xid;
++	return value < U64FromFullTransactionId(next) &&
++		U64FromFullTransactionId(next) - value <= PG_INT32_MAX;
++}
++
+ /*
+  * SQL-callable wrapper to obtain commit time of a transaction
+  */
+ Datum
+ pg_xact_commit_timestamp(PG_FUNCTION_ARGS)
+ {
+-	TransactionId xid = PG_GETARG_TRANSACTIONID(0);
++	SqlTransactionId xid = PG_GETARG_TRANSACTIONID(0);
+ 	TimestampTz ts;
+ 	bool		found;
+ 
+-	found = TransactionIdGetCommitTsData(xid, &ts, NULL);
++	found = CommitTsSqlXidMatches(xid) &&
++		TransactionIdGetCommitTsData((TransactionId) xid, &ts, NULL);
+ 
+ 	if (!found)
+ 		PG_RETURN_NULL();
+@@ -439,7 +453,7 @@ pg_last_committed_xact(PG_FUNCTION_ARGS)
+ 	}
+ 	else
+ 	{
+-		values[0] = TransactionIdGetDatum(xid);
++		values[0] = LocalXidGetDatum(xid);
+ 		nulls[0] = false;
+ 
+ 		values[1] = TimestampTzGetDatum(ts);
+@@ -463,7 +477,7 @@ pg_last_committed_xact(PG_FUNCTION_ARGS)
+ Datum
+ pg_xact_commit_timestamp_origin(PG_FUNCTION_ARGS)
+ {
+-	TransactionId xid = PG_GETARG_TRANSACTIONID(0);
++	SqlTransactionId xid = PG_GETARG_TRANSACTIONID(0);
+ 	RepOriginId nodeid;
+ 	TimestampTz ts;
+ 	Datum		values[2];
+@@ -472,7 +486,8 @@ pg_xact_commit_timestamp_origin(PG_FUNCTION_ARGS)
+ 	HeapTuple	htup;
+ 	bool		found;
+ 
+-	found = TransactionIdGetCommitTsData(xid, &ts, &nodeid);
++	found = CommitTsSqlXidMatches(xid) &&
++		TransactionIdGetCommitTsData((TransactionId) xid, &ts, &nodeid);
+ 
+ 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+ 		elog(ERROR, "return type must be a row type");
+diff --git a/src/backend/access/transam/multixact.c b/src/backend/access/transam/multixact.c
+index b7b47ef..43e5ecb 100644
+--- a/src/backend/access/transam/multixact.c
++++ b/src/backend/access/transam/multixact.c
+@@ -3511,6 +3511,10 @@ pg_get_multixact_members(PG_FUNCTION_ARGS)
+ 	mxact	   *multi;
+ 	FuncCallContext *funccxt;
+ 
++	if (PG_GETARG_TRANSACTIONID(0) > PG_UINT32_MAX)
++		ereport(ERROR,
++				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
++				 errmsg("MultiXactId is out of range")));
+ 	if (mxid < FirstMultiXactId)
+ 		ereport(ERROR,
+ 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+@@ -3547,7 +3551,8 @@ pg_get_multixact_members(PG_FUNCTION_ARGS)
+ 		HeapTuple	tuple;
+ 		char	   *values[2];
+ 
+-		values[0] = psprintf("%u", multi->members[multi->iter].xid);
++		values[0] = psprintf(UINT64_FORMAT,
++							 SqlXidFromLocal(multi->members[multi->iter].xid));
+ 		values[1] = mxstatus_to_string(multi->members[multi->iter].status);
+ 
+ 		tuple = BuildTupleFromCStrings(funccxt->attinmeta, values);
+diff --git a/src/backend/access/transam/twophase.c b/src/backend/access/transam/twophase.c
+index 1fbbddf..c8d4106 100644
+--- a/src/backend/access/transam/twophase.c
++++ b/src/backend/access/transam/twophase.c
+@@ -776,7 +776,7 @@ pg_prepared_xact(PG_FUNCTION_ARGS)
+ 		 * Form tuple with appropriate data.
+ 		 */
+ 
+-		values[0] = TransactionIdGetDatum(proc->xid);
++		values[0] = LocalXidGetDatum(proc->xid);
+ 		values[1] = CStringGetTextDatum(gxact->gid);
+ 		values[2] = TimestampTzGetDatum(gxact->prepared_at);
+ 		values[3] = ObjectIdGetDatum(gxact->owner);
+diff --git a/src/backend/bootstrap/bootstrap.c b/src/backend/bootstrap/bootstrap.c
+index e80f011..0807513 100644
+--- a/src/backend/bootstrap/bootstrap.c
++++ b/src/backend/bootstrap/bootstrap.c
+@@ -117,7 +117,7 @@ static const struct typinfo TypInfo[] = {
+ 	F_OIDIN, F_OIDOUT},
+ 	{"tid", TIDOID, 0, 6, false, TYPALIGN_SHORT, TYPSTORAGE_PLAIN, InvalidOid,
+ 	F_TIDIN, F_TIDOUT},
+-	{"xid", XIDOID, 0, 4, true, TYPALIGN_INT, TYPSTORAGE_PLAIN, InvalidOid,
++	{"xid", XIDOID, 0, 8, true, TYPALIGN_DOUBLE, TYPSTORAGE_PLAIN, InvalidOid,
+ 	F_XIDIN, F_XIDOUT},
+ 	{"cid", CIDOID, 0, 4, true, TYPALIGN_INT, TYPSTORAGE_PLAIN, InvalidOid,
+ 	F_CIDIN, F_CIDOUT},
+diff --git a/src/backend/catalog/Catalog.pm b/src/backend/catalog/Catalog.pm
+index 8e70952..7b4d2cb 100644
+--- a/src/backend/catalog/Catalog.pm
++++ b/src/backend/catalog/Catalog.pm
+@@ -34,6 +34,7 @@ sub ParseHeader
+ 		'Oid' => 'oid',
+ 		'NameData' => 'name',
+ 		'TransactionId' => 'xid',
++		'SqlTransactionId' => 'xid',
+ 		'XLogRecPtr' => 'pg_lsn');
+ 
+ 	my %catalog;
+diff --git a/src/backend/catalog/heap.c b/src/backend/catalog/heap.c
+index 2d66639..71942ef 100644
+--- a/src/backend/catalog/heap.c
++++ b/src/backend/catalog/heap.c
+@@ -157,12 +157,12 @@ static const FormData_pg_attribute a1 = {
+ static const FormData_pg_attribute a2 = {
+ 	.attname = {"xmin"},
+ 	.atttypid = XIDOID,
+-	.attlen = sizeof(TransactionId),
++	.attlen = sizeof(SqlTransactionId),
+ 	.attnum = MinTransactionIdAttributeNumber,
+ 	.attcacheoff = -1,
+ 	.atttypmod = -1,
+ 	.attbyval = true,
+-	.attalign = TYPALIGN_INT,
++	.attalign = TYPALIGN_DOUBLE,
+ 	.attstorage = TYPSTORAGE_PLAIN,
+ 	.attnotnull = true,
+ 	.attislocal = true,
+@@ -185,12 +185,12 @@ static const FormData_pg_attribute a3 = {
+ static const FormData_pg_attribute a4 = {
+ 	.attname = {"xmax"},
+ 	.atttypid = XIDOID,
+-	.attlen = sizeof(TransactionId),
++	.attlen = sizeof(SqlTransactionId),
+ 	.attnum = MaxTransactionIdAttributeNumber,
+ 	.attcacheoff = -1,
+ 	.atttypmod = -1,
+ 	.attbyval = true,
+-	.attalign = TYPALIGN_INT,
++	.attalign = TYPALIGN_DOUBLE,
+ 	.attstorage = TYPSTORAGE_PLAIN,
+ 	.attnotnull = true,
+ 	.attislocal = true,
+@@ -998,7 +998,7 @@ AddNewRelationTuple(Relation pg_class_desc,
+ 		new_rel_reltup->reltuples = 1;
+ 	}
+ 
+-	new_rel_reltup->relfrozenxid = relfrozenxid;
++	new_rel_reltup->relfrozenxid = SqlXidFromLocal(relfrozenxid);
+ 	new_rel_reltup->relminmxid = relminmxid;
+ 	new_rel_reltup->relowner = relowner;
+ 	new_rel_reltup->reltype = new_type_oid;
+diff --git a/src/backend/commands/cluster.c b/src/backend/commands/cluster.c
+index 78f9678..fa9f87b 100644
+--- a/src/backend/commands/cluster.c
++++ b/src/backend/commands/cluster.c
+@@ -1215,7 +1215,7 @@ swap_relation_files(Oid r1, Oid r2, bool target_is_pg_class,
+ 	{
+ 		Assert(!TransactionIdIsValid(frozenXid) ||
+ 			   TransactionIdIsNormal(frozenXid));
+-		relform1->relfrozenxid = frozenXid;
++		relform1->relfrozenxid = SqlXidFromLocal(frozenXid);
+ 		relform1->relminmxid = cutoffMulti;
+ 	}
+ 
+@@ -1536,7 +1536,7 @@ finish_heap_swap(Oid OIDOldHeap, Oid OIDNewHeap,
+ 			elog(ERROR, "cache lookup failed for relation %u", OIDOldHeap);
+ 		relform = (Form_pg_class) GETSTRUCT(reltup);
+ 
+-		relform->relfrozenxid = frozenXid;
++		relform->relfrozenxid = SqlXidFromLocal(frozenXid);
+ 		relform->relminmxid = cutoffMulti;
+ 
+ 		CatalogTupleUpdate(relRelation, &reltup->t_self, reltup);
+diff --git a/src/backend/commands/dbcommands.c b/src/backend/commands/dbcommands.c
+index a8478e6..f789ec7 100644
+--- a/src/backend/commands/dbcommands.c
++++ b/src/backend/commands/dbcommands.c
+@@ -1427,7 +1427,7 @@ createdb(ParseState *pstate, const CreatedbStmt *stmt)
+ 	new_record[Anum_pg_database_datallowconn - 1] = BoolGetDatum(dballowconnections);
+ 	new_record[Anum_pg_database_dathasloginevt - 1] = BoolGetDatum(src_hasloginevt);
+ 	new_record[Anum_pg_database_datconnlimit - 1] = Int32GetDatum(dbconnlimit);
+-	new_record[Anum_pg_database_datfrozenxid - 1] = TransactionIdGetDatum(src_frozenxid);
++	new_record[Anum_pg_database_datfrozenxid - 1] = LocalXidGetDatum(src_frozenxid);
+ 	new_record[Anum_pg_database_datminmxid - 1] = TransactionIdGetDatum(src_minmxid);
+ 	new_record[Anum_pg_database_dattablespace - 1] = ObjectIdGetDatum(dst_deftablespace);
+ 	new_record[Anum_pg_database_datcollate - 1] = CStringGetTextDatum(dbcollate);
+diff --git a/src/backend/commands/vacuum.c b/src/backend/commands/vacuum.c
+index 9f3af7a..32ccad5 100644
+--- a/src/backend/commands/vacuum.c
++++ b/src/backend/commands/vacuum.c
+@@ -1501,7 +1501,7 @@ vac_update_relstats(Relation relation,
+ 
+ 		if (update)
+ 		{
+-			pgcform->relfrozenxid = frozenxid;
++			pgcform->relfrozenxid = SqlXidFromLocal(frozenxid);
+ 			dirty = true;
+ 			if (frozenxid_updated)
+ 				*frozenxid_updated = true;
+@@ -1734,11 +1734,11 @@ vac_update_datfrozenxid(void)
+ 	 * datfrozenxid go backward; but if it's "in the future" then it must be
+ 	 * corrupt and it seems best to overwrite it.
+ 	 */
+-	if (dbform->datfrozenxid != newFrozenXid &&
++	if ((TransactionId) dbform->datfrozenxid != newFrozenXid &&
+ 		(TransactionIdPrecedes(dbform->datfrozenxid, newFrozenXid) ||
+ 		 TransactionIdPrecedes(lastSaneFrozenXid, dbform->datfrozenxid)))
+ 	{
+-		dbform->datfrozenxid = newFrozenXid;
++		dbform->datfrozenxid = SqlXidFromLocal(newFrozenXid);
+ 		dirty = true;
+ 	}
+ 	else
+diff --git a/src/backend/replication/logical/logicalfuncs.c b/src/backend/replication/logical/logicalfuncs.c
+index 6a5a116..edac081 100644
+--- a/src/backend/replication/logical/logicalfuncs.c
++++ b/src/backend/replication/logical/logicalfuncs.c
+@@ -74,7 +74,7 @@ LogicalOutputWrite(LogicalDecodingContext *ctx, XLogRecPtr lsn, TransactionId xi
+ 
+ 	memset(nulls, 0, sizeof(nulls));
+ 	values[0] = LSNGetDatum(lsn);
+-	values[1] = TransactionIdGetDatum(xid);
++	values[1] = LocalXidGetDatum(xid);
+ 
+ 	/*
+ 	 * Assert ctx->out is in database encoding when we're writing textual
+diff --git a/src/backend/replication/slotfuncs.c b/src/backend/replication/slotfuncs.c
+index 01e98bc..9e05c5b 100644
+--- a/src/backend/replication/slotfuncs.c
++++ b/src/backend/replication/slotfuncs.c
+@@ -303,12 +303,12 @@ pg_get_replication_slots(PG_FUNCTION_ARGS)
+ 			nulls[i++] = true;
+ 
+ 		if (slot_contents.data.xmin != InvalidTransactionId)
+-			values[i++] = TransactionIdGetDatum(slot_contents.data.xmin);
++			values[i++] = LocalXidGetDatum(slot_contents.data.xmin);
+ 		else
+ 			nulls[i++] = true;
+ 
+ 		if (slot_contents.data.catalog_xmin != InvalidTransactionId)
+-			values[i++] = TransactionIdGetDatum(slot_contents.data.catalog_xmin);
++			values[i++] = LocalXidGetDatum(slot_contents.data.catalog_xmin);
+ 		else
+ 			nulls[i++] = true;
+ 
+diff --git a/src/backend/utils/adt/pgstatfuncs.c b/src/backend/utils/adt/pgstatfuncs.c
+index 2575dba..a3d1323 100644
+--- a/src/backend/utils/adt/pgstatfuncs.c
++++ b/src/backend/utils/adt/pgstatfuncs.c
+@@ -349,12 +349,12 @@ pg_stat_get_activity(PG_FUNCTION_ARGS)
+ 			nulls[3] = true;
+ 
+ 		if (TransactionIdIsValid(local_beentry->backend_xid))
+-			values[15] = TransactionIdGetDatum(local_beentry->backend_xid);
++			values[15] = LocalXidGetDatum(local_beentry->backend_xid);
+ 		else
+ 			nulls[15] = true;
+ 
+ 		if (TransactionIdIsValid(local_beentry->backend_xmin))
+-			values[16] = TransactionIdGetDatum(local_beentry->backend_xmin);
++			values[16] = LocalXidGetDatum(local_beentry->backend_xmin);
+ 		else
+ 			nulls[16] = true;
+ 
+diff --git a/src/backend/utils/adt/xid.c b/src/backend/utils/adt/xid.c
+index ae273b1..68499c5 100644
+--- a/src/backend/utils/adt/xid.c
++++ b/src/backend/utils/adt/xid.c
+@@ -32,19 +32,19 @@ Datum
+ xidin(PG_FUNCTION_ARGS)
+ {
+ 	char	   *str = PG_GETARG_CSTRING(0);
+-	TransactionId result;
++	SqlTransactionId result;
+ 
+-	result = uint32in_subr(str, NULL, "xid", fcinfo->context);
++	result = uint64in_subr(str, NULL, "xid", fcinfo->context);
+ 	PG_RETURN_TRANSACTIONID(result);
+ }
+ 
+ Datum
+ xidout(PG_FUNCTION_ARGS)
+ {
+-	TransactionId transactionId = PG_GETARG_TRANSACTIONID(0);
+-	char	   *result = (char *) palloc(16);
++	SqlTransactionId transactionId = PG_GETARG_TRANSACTIONID(0);
++	char	   *result = (char *) palloc(21);
+ 
+-	snprintf(result, 16, "%lu", (unsigned long) transactionId);
++	snprintf(result, 21, UINT64_FORMAT, transactionId);
+ 	PG_RETURN_CSTRING(result);
+ }
+ 
+@@ -56,7 +56,7 @@ xidrecv(PG_FUNCTION_ARGS)
+ {
+ 	StringInfo	buf = (StringInfo) PG_GETARG_POINTER(0);
+ 
+-	PG_RETURN_TRANSACTIONID((TransactionId) pq_getmsgint(buf, sizeof(TransactionId)));
++	PG_RETURN_TRANSACTIONID((SqlTransactionId) pq_getmsgint64(buf));
+ }
+ 
+ /*
+@@ -65,11 +65,11 @@ xidrecv(PG_FUNCTION_ARGS)
+ Datum
+ xidsend(PG_FUNCTION_ARGS)
+ {
+-	TransactionId arg1 = PG_GETARG_TRANSACTIONID(0);
++	SqlTransactionId arg1 = PG_GETARG_TRANSACTIONID(0);
+ 	StringInfoData buf;
+ 
+ 	pq_begintypsend(&buf);
+-	pq_sendint32(&buf, arg1);
++	pq_sendint64(&buf, arg1);
+ 	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+ }
+ 
+@@ -79,8 +79,8 @@ xidsend(PG_FUNCTION_ARGS)
+ Datum
+ xideq(PG_FUNCTION_ARGS)
+ {
+-	TransactionId xid1 = PG_GETARG_TRANSACTIONID(0);
+-	TransactionId xid2 = PG_GETARG_TRANSACTIONID(1);
++	SqlTransactionId xid1 = PG_GETARG_TRANSACTIONID(0);
++	SqlTransactionId xid2 = PG_GETARG_TRANSACTIONID(1);
+ 
+ 	PG_RETURN_BOOL(TransactionIdEquals(xid1, xid2));
+ }
+@@ -91,8 +91,8 @@ xideq(PG_FUNCTION_ARGS)
+ Datum
+ xidneq(PG_FUNCTION_ARGS)
+ {
+-	TransactionId xid1 = PG_GETARG_TRANSACTIONID(0);
+-	TransactionId xid2 = PG_GETARG_TRANSACTIONID(1);
++	SqlTransactionId xid1 = PG_GETARG_TRANSACTIONID(0);
++	SqlTransactionId xid2 = PG_GETARG_TRANSACTIONID(1);
+ 
+ 	PG_RETURN_BOOL(!TransactionIdEquals(xid1, xid2));
+ }
+@@ -103,14 +103,19 @@ xidneq(PG_FUNCTION_ARGS)
+ Datum
+ xid_age(PG_FUNCTION_ARGS)
+ {
+-	TransactionId xid = PG_GETARG_TRANSACTIONID(0);
+-	TransactionId now = GetStableLatestTransactionId();
++	SqlTransactionId xid = PG_GETARG_TRANSACTIONID(0);
++	TransactionId stable = GetStableLatestTransactionId();
++	uint64		now = U64FromFullTransactionId(
++		FullTransactionIdFromAllowableAt(ReadNextFullTransactionId(), stable));
+ 
+-	/* Permanent XIDs are always infinitely old */
++	/* age(xid) has a signed int4 result. Saturate instead of wrapping. */
+ 	if (!TransactionIdIsNormal(xid))
+ 		PG_RETURN_INT32(INT_MAX);
+-
+-	PG_RETURN_INT32((int32) (now - xid));
++	if (xid <= now)
++		PG_RETURN_INT32((int32) Min(now - xid, (uint64) INT_MAX));
++	if (xid - now > INT_MAX)
++		PG_RETURN_INT32(INT_MIN);
++	PG_RETURN_INT32(-((int32) (xid - now)));
+ }
+ 
+ /*
+@@ -119,9 +124,13 @@ xid_age(PG_FUNCTION_ARGS)
+ Datum
+ mxid_age(PG_FUNCTION_ARGS)
+ {
+-	TransactionId xid = PG_GETARG_TRANSACTIONID(0);
++	SqlTransactionId xid = PG_GETARG_TRANSACTIONID(0);
+ 	MultiXactId now = ReadNextMultiXactId();
+ 
++	if (xid > PG_UINT32_MAX)
++		ereport(ERROR,
++				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
++				 errmsg("MultiXactId is out of range")));
+ 	if (!MultiXactIdIsValid(xid))
+ 		PG_RETURN_INT32(INT_MAX);
+ 
+@@ -175,7 +184,7 @@ xid8toxid(PG_FUNCTION_ARGS)
+ {
+ 	FullTransactionId fxid = PG_GETARG_FULLTRANSACTIONID(0);
+ 
+-	PG_RETURN_TRANSACTIONID(XidFromFullTransactionId(fxid));
++	PG_RETURN_TRANSACTIONID(U64FromFullTransactionId(fxid));
+ }
+ 
+ Datum
+@@ -374,3 +383,16 @@ cideq(PG_FUNCTION_ARGS)
+ 
+ 	PG_RETURN_BOOL(arg1 == arg2);
+ }
++
++/* Preserve the prior unsigned interpretation of an int4 operand. */
++Datum
++xideqint4(PG_FUNCTION_ARGS)
++{
++	PG_RETURN_BOOL(PG_GETARG_TRANSACTIONID(0) == (uint32) PG_GETARG_INT32(1));
++}
++
++Datum
++xidneqint4(PG_FUNCTION_ARGS)
++{
++	PG_RETURN_BOOL(PG_GETARG_TRANSACTIONID(0) != (uint32) PG_GETARG_INT32(1));
++}
+diff --git a/src/backend/utils/cache/relcache.c b/src/backend/utils/cache/relcache.c
+index f5f0d60..10bc7aa 100644
+--- a/src/backend/utils/cache/relcache.c
++++ b/src/backend/utils/cache/relcache.c
+@@ -3902,7 +3902,7 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
+ 		Assert(relation->rd_rel->relkind == RELKIND_INDEX);
+ 
+ 		/* Since we're not updating pg_class, these had better not change */
+-		Assert(classform->relfrozenxid == freezeXid);
++		Assert(classform->relfrozenxid == SqlXidFromLocal(freezeXid));
+ 		Assert(classform->relminmxid == minmulti);
+ 		Assert(classform->relpersistence == persistence);
+ 
+@@ -3935,7 +3935,7 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
+ 			classform->reltuples = -1;
+ 			classform->relallvisible = 0;
+ 		}
+-		classform->relfrozenxid = freezeXid;
++		classform->relfrozenxid = SqlXidFromLocal(freezeXid);
+ 		classform->relminmxid = minmulti;
+ 		classform->relpersistence = persistence;
+ 
+diff --git a/src/backend/utils/misc/pg_controldata.c b/src/backend/utils/misc/pg_controldata.c
+index 98c932d..fa17c1f 100644
+--- a/src/backend/utils/misc/pg_controldata.c
++++ b/src/backend/utils/misc/pg_controldata.c
+@@ -130,13 +130,15 @@ pg_control_checkpoint(PG_FUNCTION_ARGS)
+ 	values[9] = TransactionIdGetDatum(ControlFile->checkPointCopy.nextMultiOffset);
+ 	nulls[9] = false;
+ 
+-	values[10] = TransactionIdGetDatum(ControlFile->checkPointCopy.oldestXid);
++	values[10] = TransactionIdGetDatum(SqlXidAt(ControlFile->checkPointCopy.nextXid,
++												  ControlFile->checkPointCopy.oldestXid));
+ 	nulls[10] = false;
+ 
+ 	values[11] = ObjectIdGetDatum(ControlFile->checkPointCopy.oldestXidDB);
+ 	nulls[11] = false;
+ 
+-	values[12] = TransactionIdGetDatum(ControlFile->checkPointCopy.oldestActiveXid);
++	values[12] = TransactionIdGetDatum(SqlXidAt(ControlFile->checkPointCopy.nextXid,
++												  ControlFile->checkPointCopy.oldestActiveXid));
+ 	nulls[12] = false;
+ 
+ 	values[13] = TransactionIdGetDatum(ControlFile->checkPointCopy.oldestMulti);
+@@ -145,10 +147,12 @@ pg_control_checkpoint(PG_FUNCTION_ARGS)
+ 	values[14] = ObjectIdGetDatum(ControlFile->checkPointCopy.oldestMultiDB);
+ 	nulls[14] = false;
+ 
+-	values[15] = TransactionIdGetDatum(ControlFile->checkPointCopy.oldestCommitTsXid);
++	values[15] = TransactionIdGetDatum(SqlXidAt(ControlFile->checkPointCopy.nextXid,
++												  ControlFile->checkPointCopy.oldestCommitTsXid));
+ 	nulls[15] = false;
+ 
+-	values[16] = TransactionIdGetDatum(ControlFile->checkPointCopy.newestCommitTsXid);
++	values[16] = TransactionIdGetDatum(SqlXidAt(ControlFile->checkPointCopy.nextXid,
++												  ControlFile->checkPointCopy.newestCommitTsXid));
+ 	nulls[16] = false;
+ 
+ 	values[17] = TimestampTzGetDatum(time_t_to_timestamptz(ControlFile->checkPointCopy.time));
+diff --git a/src/bin/pg_resetwal/pg_resetwal.c b/src/bin/pg_resetwal/pg_resetwal.c
+index e9dcb5a..db0e074 100644
+--- a/src/bin/pg_resetwal/pg_resetwal.c
++++ b/src/bin/pg_resetwal/pg_resetwal.c
+@@ -112,6 +112,7 @@ main(int argc, char *argv[])
+ 	int			c;
+ 	bool		force = false;
+ 	bool		noupdate = false;
++	uint64		originalNext;
+ 	MultiXactId set_oldestmxid = 0;
+ 	char	   *endptr;
+ 	char	   *endptr2;
+@@ -410,6 +411,7 @@ main(int argc, char *argv[])
+ 	 * Adjust fields if required by switches.  (Do this now so that printout,
+ 	 * if any, includes these values.)
+ 	 */
++	originalNext = U64FromFullTransactionId(ControlFile.checkPointCopy.nextXid);
+ 	if (set_xid_epoch != -1)
+ 		ControlFile.checkPointCopy.nextXid =
+ 			FullTransactionIdFromEpochAndXid(set_xid_epoch,
+@@ -488,6 +490,27 @@ main(int argc, char *argv[])
+ 		exit(1);
+ 	}
+ 
++	/*
++	 * CsnExtend initializes a new page only at its first allocatable XID.
++	 * Refuse arbitrary jumps into the middle of an uninitialized page.
++	 * In particular, changing the epoch changes the CSN segment number.
++	 */
++	if (set_xid_epoch != -1 || set_xid != 0)
++	{
++		FullTransactionId next = ControlFile.checkPointCopy.nextXid;
++
++		uint64		value = U64FromFullTransactionId(next);
++		uint64		perPage = BLCKSZ / sizeof(XLogRecPtr);
++
++		if (value != originalNext &&
++			!(value > originalNext && originalNext % perPage != 0 &&
++			  value / perPage == originalNext / perPage) &&
++			value % perPage != 0 &&
++			XidFromFullTransactionId(next) != FirstNormalTransactionId)
++			pg_fatal("new transaction ID must begin a CSNLOG page (multiple of %d)",
++					 (int) (BLCKSZ / sizeof(XLogRecPtr)));
++	}
++
+ 	/*
+ 	 * Else, do the dirty deed.
+ 	 */
+diff --git a/src/include/access/transam.h b/src/include/access/transam.h
+index 07b9be6..bce629d 100644
+--- a/src/include/access/transam.h
++++ b/src/include/access/transam.h
+@@ -413,6 +413,38 @@ FullTransactionIdFromAllowableAt(FullTransactionId nextFullXid,
+ 	return FullTransactionIdFromEpochAndXid(epoch, xid);
+ }
+ 
++/*
++ * Expand a local short XID while the allocator and heap still use PG17's
++ * half-epoch visibility window. Only valid for live local identifiers.
++ * Remote XIDs, MultiXactIds and already wide SQL values must not use this.
++ */
++static inline SqlTransactionId
++SqlXidAt(FullTransactionId next, TransactionId xid)
++{
++	if (sizeof(TransactionId) == sizeof(SqlTransactionId) ||
++		!TransactionIdIsNormal(xid))
++		return xid;
++	/* Raw xmax may be obsolete, e.g. a lock with an invalid hint bit. */
++	if (TransactionIdFollows(xid, XidFromFullTransactionId(next)) ||
++		(xid > XidFromFullTransactionId(next) && EpochFromFullTransactionId(next) == 0))
++		return xid;
++	return U64FromFullTransactionId(FullTransactionIdFromAllowableAt(next, xid));
++}
++
++static inline SqlTransactionId
++SqlXidFromLocal(TransactionId xid)
++{
++	if (!TransactionIdIsNormal(xid))
++		return xid;
++	return SqlXidAt(ReadNextFullTransactionId(), xid);
++}
++
++static inline Datum
++LocalXidGetDatum(TransactionId xid)
++{
++	return TransactionIdGetDatum(SqlXidFromLocal(xid));
++}
++
+ #endif							/* FRONTEND */
+ 
+ #endif							/* TRANSAM_H */
+diff --git a/src/include/c.h b/src/include/c.h
+index bc26c6a..dc5326b 100644
+--- a/src/include/c.h
++++ b/src/include/c.h
+@@ -651,6 +651,9 @@ typedef regproc RegProcedure;
+ 
+ typedef uint32 TransactionId;
+ 
++/* SQL xid and fixed-width catalog columns use the full, unsigned domain. */
++typedef uint64 SqlTransactionId;
++
+ typedef uint32 LocalTransactionId;
+ 
+ typedef uint32 SubTransactionId;
+diff --git a/src/include/catalog/catversion.h b/src/include/catalog/catversion.h
+index a7d994b..d2d5f76 100644
+--- a/src/include/catalog/catversion.h
++++ b/src/include/catalog/catversion.h
+@@ -57,6 +57,6 @@
+  */
+ 
+ /*							yyyymmddN */
+-#define CATALOG_VERSION_NO	202406282
++#define CATALOG_VERSION_NO	202406283
+ 
+ #endif
+diff --git a/src/include/catalog/pg_amproc.dat b/src/include/catalog/pg_amproc.dat
+index f639c3a..0fddc2c 100644
+--- a/src/include/catalog/pg_amproc.dat
++++ b/src/include/catalog/pg_amproc.dat
+@@ -401,9 +401,9 @@
+   amprocrighttype => 'bytea', amprocnum => '2',
+   amproc => 'hashvarlenaextended' },
+ { amprocfamily => 'hash/xid_ops', amproclefttype => 'xid',
+-  amprocrighttype => 'xid', amprocnum => '1', amproc => 'hashint4' },
++  amprocrighttype => 'xid', amprocnum => '1', amproc => 'hashint8' },
+ { amprocfamily => 'hash/xid_ops', amproclefttype => 'xid',
+-  amprocrighttype => 'xid', amprocnum => '2', amproc => 'hashint4extended' },
++  amprocrighttype => 'xid', amprocnum => '2', amproc => 'hashint8extended' },
+ { amprocfamily => 'hash/xid8_ops', amproclefttype => 'xid8',
+   amprocrighttype => 'xid8', amprocnum => '1', amproc => 'hashint8' },
+ { amprocfamily => 'hash/xid8_ops', amproclefttype => 'xid8',
+diff --git a/src/include/catalog/pg_class.h b/src/include/catalog/pg_class.h
+index 0fc2c09..4475b60 100644
+--- a/src/include/catalog/pg_class.h
++++ b/src/include/catalog/pg_class.h
+@@ -123,10 +123,10 @@ CATALOG(pg_class,1259,RelationRelationId) BKI_BOOTSTRAP BKI_ROWTYPE_OID(83,Relat
+ 	Oid			relrewrite BKI_DEFAULT(0) BKI_LOOKUP_OPT(pg_class);
+ 
+ 	/* all Xids < this are frozen in this rel */
+-	TransactionId relfrozenxid BKI_DEFAULT(3);	/* FirstNormalTransactionId */
++	SqlTransactionId relfrozenxid BKI_DEFAULT(3);	/* FirstNormalTransactionId */
+ 
+ 	/* all multixacts in this rel are >= this; it is really a MultiXactId */
+-	TransactionId relminmxid BKI_DEFAULT(1);	/* FirstMultiXactId */
++	SqlTransactionId relminmxid BKI_DEFAULT(1);	/* FirstMultiXactId */
+ 
+ #ifdef CATALOG_VARLEN			/* variable-length fields start here */
+ 	/* NOTE: These fields are not present in a relcache entry's rd_rel field. */
+@@ -143,7 +143,7 @@ CATALOG(pg_class,1259,RelationRelationId) BKI_BOOTSTRAP BKI_ROWTYPE_OID(83,Relat
+ 
+ /* Size of fixed part of pg_class tuples, not counting var-length fields */
+ #define CLASS_TUPLE_SIZE \
+-	 (offsetof(FormData_pg_class,relminmxid) + sizeof(TransactionId))
++	 (offsetof(FormData_pg_class,relminmxid) + sizeof(SqlTransactionId))
+ 
+ /* ----------------
+  *		Form_pg_class corresponds to a pointer to a tuple with
+diff --git a/src/include/catalog/pg_database.h b/src/include/catalog/pg_database.h
+index dbd4379..3a9dd48 100644
+--- a/src/include/catalog/pg_database.h
++++ b/src/include/catalog/pg_database.h
+@@ -59,10 +59,10 @@ CATALOG(pg_database,1262,DatabaseRelationId) BKI_SHARED_RELATION BKI_ROWTYPE_OID
+ 	int32		datconnlimit;
+ 
+ 	/* all Xids < this are frozen in this DB */
+-	TransactionId datfrozenxid;
++	SqlTransactionId datfrozenxid;
+ 
+ 	/* all multixacts in the DB are >= this */
+-	TransactionId datminmxid;
++	SqlTransactionId datminmxid;
+ 
+ 	/* default table space for this DB */
+ 	Oid			dattablespace BKI_LOOKUP(pg_tablespace);
+diff --git a/src/include/catalog/pg_proc.dat b/src/include/catalog/pg_proc.dat
+index 7b2bde5..df0e9b7 100644
+--- a/src/include/catalog/pg_proc.dat
++++ b/src/include/catalog/pg_proc.dat
+@@ -2752,10 +2752,10 @@
+ 
+ { oid => '1319',
+   proname => 'xideqint4', proleakproof => 't', prorettype => 'bool',
+-  proargtypes => 'xid int4', prosrc => 'xideq' },
++  proargtypes => 'xid int4', prosrc => 'xideqint4' },
+ { oid => '3309',
+   proname => 'xidneqint4', proleakproof => 't', prorettype => 'bool',
+-  proargtypes => 'xid int4', prosrc => 'xidneq' },
++  proargtypes => 'xid int4', prosrc => 'xidneqint4' },
+ 
+ { oid => '1326',
+   proname => 'interval_div', prorettype => 'interval',
+diff --git a/src/include/catalog/pg_type.dat b/src/include/catalog/pg_type.dat
+index ceff66c..a06608b 100644
+--- a/src/include/catalog/pg_type.dat
++++ b/src/include/catalog/pg_type.dat
+@@ -95,9 +95,9 @@
+   typinput => 'tidin', typoutput => 'tidout', typreceive => 'tidrecv',
+   typsend => 'tidsend', typalign => 's' },
+ { oid => '28', array_type_oid => '1011', descr => 'transaction id',
+-  typname => 'xid', typlen => '4', typbyval => 't', typcategory => 'U',
++  typname => 'xid', typlen => '8', typbyval => 't', typcategory => 'U',
+   typinput => 'xidin', typoutput => 'xidout', typreceive => 'xidrecv',
+-  typsend => 'xidsend', typalign => 'i' },
++  typsend => 'xidsend', typalign => 'd' },
+ { oid => '29', array_type_oid => '1012',
+   descr => 'command identifier type, sequence in transaction id',
+   typname => 'cid', typlen => '4', typbyval => 't', typcategory => 'U',
+diff --git a/src/include/pg_config_manual.h b/src/include/pg_config_manual.h
+index 4a5c596..0a39c65 100644
+--- a/src/include/pg_config_manual.h
++++ b/src/include/pg_config_manual.h
+@@ -57,7 +57,7 @@
+  * version.  Example: "ACME Postgres/1.2".  Note that the string will appear
+  * in a user-facing error message if an ABI mismatch is detected.
+  */
+-#define FMGR_ABI_EXTRA		"Neon Postgres"
++#define FMGR_ABI_EXTRA		"Neon CSN17 xid64"
+ 
+ /*
+  * Maximum number of columns in an index.  There is little point in making
+diff --git a/src/include/postgres.h b/src/include/postgres.h
+index 5d5fd78..ae6b247 100644
+--- a/src/include/postgres.h
++++ b/src/include/postgres.h
+@@ -258,10 +258,13 @@ ObjectIdGetDatum(Oid X)
+  * DatumGetTransactionId
+  *		Returns transaction identifier value of a datum.
+  */
+-static inline TransactionId
++StaticAssertDecl(sizeof(Datum) == sizeof(SqlTransactionId),
++				 "64-bit SQL xid requires a 64-bit Datum");
++
++static inline SqlTransactionId
+ DatumGetTransactionId(Datum X)
+ {
+-	return (TransactionId) X;
++	return (SqlTransactionId) X;
+ }
+ 
+ /*
+@@ -269,7 +272,7 @@ DatumGetTransactionId(Datum X)
+  *		Returns datum representation for a transaction identifier.
+  */
+ static inline Datum
+-TransactionIdGetDatum(TransactionId X)
++TransactionIdGetDatum(SqlTransactionId X)
+ {
+ 	return (Datum) X;
+ }
+diff --git a/src/test/recovery/t/003_recovery_targets.pl b/src/test/recovery/t/003_recovery_targets.pl
+index 58241a6..e4ca4d9 100644
+--- a/src/test/recovery/t/003_recovery_targets.pl
++++ b/src/test/recovery/t/003_recovery_targets.pl
+@@ -57,7 +57,8 @@ $node_primary->init(has_archiving => 1, allows_streaming => 1);
+ 
+ # Bump the transaction ID epoch.  This is useful to stress the portability
+ # of recovery_target_xid parsing.
+-system_or_bail('pg_resetwal', '--epoch', '1', $node_primary->data_dir);
++system_or_bail('pg_resetwal', '--epoch', '1', '-x', '4096',
++	$node_primary->data_dir);
+ 
+ # Start it
+ $node_primary->start;
+diff --git a/src/test/regress/expected/opr_sanity.out b/src/test/regress/expected/opr_sanity.out
+index 9d047b2..62becdd 100644
+--- a/src/test/regress/expected/opr_sanity.out
++++ b/src/test/regress/expected/opr_sanity.out
+@@ -197,12 +197,11 @@ WHERE p1.oid != p2.oid AND
+ ORDER BY 1, 2;
+          proargtypes         |       proargtypes        
+ -----------------------------+--------------------------
+- integer                     | xid
+  timestamp without time zone | timestamp with time zone
+  bit                         | bit varying
+  txid_snapshot               | pg_snapshot
+  anyrange                    | anymultirange
+-(5 rows)
++(4 rows)
+ 
+ SELECT DISTINCT p1.proargtypes[2]::regtype, p2.proargtypes[2]::regtype
+ FROM pg_proc AS p1, pg_proc AS p2
+diff --git a/src/test/regress/expected/xid.out b/src/test/regress/expected/xid.out
+index 835077e..4c49427 100644
+--- a/src/test/regress/expected/xid.out
++++ b/src/test/regress/expected/xid.out
+@@ -8,9 +8,9 @@ select '010'::xid,
+ 	   '42'::xid8,
+ 	   '0xffffffffffffffff'::xid8,
+ 	   '-1'::xid8;
+- xid | xid |    xid     |    xid     | xid8 | xid8 |         xid8         |         xid8         
+------+-----+------------+------------+------+------+----------------------+----------------------
+-   8 |  42 | 4294967295 | 4294967295 |    8 |   42 | 18446744073709551615 | 18446744073709551615
++ xid | xid |    xid     |         xid          | xid8 | xid8 |         xid8         |         xid8         
++-----+-----+------------+----------------------+------+------+----------------------+----------------------
++   8 |  42 | 4294967295 | 18446744073709551615 |    8 |   42 | 18446744073709551615 | 18446744073709551615
+ (1 row)
+ 
+ -- garbage values
+@@ -43,10 +43,10 @@ SELECT pg_input_is_valid('asdf', 'xid');
+  f
+ (1 row)
+ 
+-SELECT * FROM pg_input_error_info('0xffffffffff', 'xid');
+-                      message                      | detail | hint | sql_error_code 
+----------------------------------------------------+--------+------+----------------
+- value "0xffffffffff" is out of range for type xid |        |      | 22003
++SELECT * FROM pg_input_error_info('0x10000000000000000', 'xid');
++                         message                          | detail | hint | sql_error_code 
++----------------------------------------------------------+--------+------+----------------
++ value "0x10000000000000000" is out of range for type xid |        |      | 22003
+ (1 row)
+ 
+ SELECT pg_input_is_valid('42', 'xid8');
+diff --git a/src/test/regress/sql/xid.sql b/src/test/regress/sql/xid.sql
+index 9f716b3..5c005c1 100644
+--- a/src/test/regress/sql/xid.sql
++++ b/src/test/regress/sql/xid.sql
+@@ -19,7 +19,7 @@ select 'asdf'::xid8;
+ -- Also try it with non-error-throwing API
+ SELECT pg_input_is_valid('42', 'xid');
+ SELECT pg_input_is_valid('asdf', 'xid');
+-SELECT * FROM pg_input_error_info('0xffffffffff', 'xid');
++SELECT * FROM pg_input_error_info('0x10000000000000000', 'xid');
+ SELECT pg_input_is_valid('42', 'xid8');
+ SELECT pg_input_is_valid('asdf', 'xid8');
+ SELECT * FROM pg_input_error_info('0xffffffffffffffffffff', 'xid8');
+diff --git a/src/backend/utils/adt/lockfuncs.c b/src/backend/utils/adt/lockfuncs.c
+index 7588afa..f689580 100644
+--- a/src/backend/utils/adt/lockfuncs.c
++++ b/src/backend/utils/adt/lockfuncs.c
+@@ -291,7 +291,7 @@ pg_lock_status(PG_FUNCTION_ARGS)
+ 				break;
+ 			case LOCKTAG_TRANSACTION:
+ 				values[6] =
+-					TransactionIdGetDatum(instance->locktag.locktag_field1);
++					LocalXidGetDatum(instance->locktag.locktag_field1);
+ 				nulls[1] = true;
+ 				nulls[2] = true;
+ 				nulls[3] = true;
+@@ -315,7 +315,7 @@ pg_lock_status(PG_FUNCTION_ARGS)
+ 				break;
+ 			case LOCKTAG_SPECULATIVE_TOKEN:
+ 				values[6] =
+-					TransactionIdGetDatum(instance->locktag.locktag_field1);
++					LocalXidGetDatum(instance->locktag.locktag_field1);
+ 				values[8] = ObjectIdGetDatum(instance->locktag.locktag_field2);
+ 				nulls[1] = true;
+ 				nulls[2] = true;
+@@ -326,10 +326,11 @@ pg_lock_status(PG_FUNCTION_ARGS)
+ 				nulls[9] = true;
+ 				break;
+ 			case LOCKTAG_APPLY_TRANSACTION:
+-				/* Until SQL xid widens, classid carries the remote XID epoch. */
+-				values[7] = ObjectIdGetDatum(instance->locktag.locktag_field1);
++				nulls[7] = true;
+ 				values[8] = ObjectIdGetDatum(instance->locktag.locktag_field2);
+-				values[6] = TransactionIdGetDatum(instance->locktag.locktag_field3);
++				values[6] = TransactionIdGetDatum(
++					((uint64) instance->locktag.locktag_field1 << 32) |
++					instance->locktag.locktag_field3);
+ 				values[9] = Int16GetDatum(instance->locktag.locktag_field4);
+ 				nulls[1] = true;
+ 				nulls[2] = true;
+diff --git a/src/test/logicalrep_xid.sh b/src/test/logicalrep_xid.sh
+index 82f5f5c..1ddb746 100755
+--- a/src/test/logicalrep_xid.sh
++++ b/src/test/logicalrep_xid.sh
+@@ -38,8 +38,13 @@ for node in "$pub" "$sub"; do
+     mkdir "$node"
+     "$bindir/initdb" -D "$node/data" -A trust --no-locale -E UTF8 >/dev/null
+     if [[ "$node" == "$pub" ]]; then
+-        # Set only the disposable, newly initialized publisher to epoch 1.
+-        "$bindir/pg_resetwal" -e 1 "$node/data" >/dev/null
++        # Start at a fresh CSNLOG page in epoch 1 on the disposable publisher.
++        if "$bindir/pg_resetwal" -e 1 -x 1025 "$node/data" 2>"$tmp/bad_reset"; then
++            echo 'pg_resetwal accepted an unaligned CSNLOG epoch jump' >&2
++            exit 1
++        fi
++        grep -q 'must begin a CSNLOG page' "$tmp/bad_reset"
++        "$bindir/pg_resetwal" -e 1 -x 4096 "$node/data" >/dev/null
+     fi
+     cat >> "$node/data/postgresql.conf" <<CONFIG
+ listen_addresses = ''
+@@ -57,10 +62,10 @@ sql "$pub" "CREATE FUNCTION test_wire(boolean) RETURNS void AS '$tmp/test_wire.s
+     CREATE FUNCTION test_future() RETURNS void AS '$tmp/test_wire.so', 'test_logical_future_xid' LANGUAGE C;
+     CREATE PUBLICATION wirepub FOR TABLE wire"
+ locks=$(sql "$pub" "SELECT test_wire(false);
+-    SELECT string_agg(classid::text, ',' ORDER BY classid) FROM pg_locks
++    SELECT string_agg(transactionid::text, ',' ORDER BY transactionid::text) FROM pg_locks
+     WHERE locktype = 'applytransaction' AND database IS NULL AND objid = 42
+-    AND transactionid::text = '11' AND pid = pg_backend_pid(); SELECT test_wire(true)" | tail -n +2)
+-[[ "$locks" == 0,1 ]]
++    AND classid IS NULL AND pid = pg_backend_pid(); SELECT test_wire(true)" | tail -n +2)
++[[ "$locks" == 11,4294967307 ]]
+ if sql "$pub" "SELECT test_future()" 2>"$tmp/future"; then exit 1; fi
+ grep 'cannot determine epoch' "$tmp/future"
+ sql "$pub" "SELECT pg_create_logical_replication_slot('probe', 'pgoutput')"
+@@ -74,9 +79,12 @@ done
+ 
+ xid=$(sql "$pub" "BEGIN; INSERT INTO wire VALUES (1, 'initial'); SELECT pg_current_xact_id(); COMMIT")
+ [[ "$xid" -gt 4294967295 ]]
++[[ "$(sql "$pub" "SELECT age(relfrozenxid) < 100000 FROM pg_class WHERE oid='wire'::regclass")" == t ]]
++[[ "$(sql "$pub" 'SELECT xmin::text FROM wire WHERE id = 1')" == "$xid" ]]
++[[ "$(sql "$pub" "SELECT pg_xact_csn('$xid') IS NOT NULL")" == t ]]
+ frame=$(sql "$pub" "SELECT encode(substring(data from 18 for 8), 'hex')
+     FROM pg_logical_slot_peek_binary_changes('probe', NULL, NULL, 'proto_version', '170501',
+-        'publication_names', 'wirepub') WHERE get_byte(data, 0) = 66 AND length(data) = 25")
++        'publication_names', 'wirepub') WHERE get_byte(data, 0) = 66 AND length(data) = 25 AND xid::text = '$xid'")
+ [[ "$frame" == "$(printf '%016x' "$xid")" ]]
+ echo "BEGIN XID $xid encoded as $frame"
+ sql "$pub" "SELECT pg_drop_replication_slot('probe')"

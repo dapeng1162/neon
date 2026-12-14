@@ -61,6 +61,28 @@ postgres-csn-v17:
 		-C "$(abspath $(BUILD_DIR))/csn/pgxn-v17" \
 		-f "$(ROOT_PROJECT_DIR)pgxn/Makefile" neon_rmgr
 
+# The backend-only checks also work in build containers without a cluster.
+CSN_BUILD := $(abspath $(BUILD_DIR))/csn
+CSN_SRC := $(CSN_BUILD)/postgres-src/v17/src
+CSN_BIN := $(abspath $(POSTGRES_INSTALL_DIR))/csn/v17/bin
+.PHONY: postgres-check-csn-unit-v17 postgres-check-csn-v17
+postgres-check-csn-unit-v17: postgres-csn-v17
+	$(CC) -Wall -Werror -I"$$("$(CSN_BIN)/pg_config" --includedir-server)" \
+		"$(CSN_SRC)/test/heapxidbase.c" -o "$(CSN_BUILD)/test-heapxidbase"
+	"$(CSN_BUILD)/test-heapxidbase"
+ifeq ($(UNAME_S),Linux)
+	$(MAKE) -C "$(CSN_BUILD)/v17/src/backend" -f Makefile \
+		-f "$(ROOT_PROJECT_DIR)pg_patches/v17/tests/xid.mk" check-sql-xid
+endif
+
+# Requires a non-root build user and the project's psycopg2 dependency.
+postgres-check-csn-v17: postgres-check-csn-unit-v17
+	python3 "$(ROOT_PROJECT_DIR)pg_patches/v17/tests/csn.py" "$(CSN_BIN)"
+	PG_CONFIG="$(CSN_BIN)/pg_config" "$(CSN_SRC)/test/heapxidbase_wal.sh"
+	PG_CONFIG="$(CSN_BIN)/pg_config" "$(CSN_SRC)/test/logicalrep_xid.sh"
+	$(MAKE) -C "$(CSN_BUILD)/v17" MAKELEVEL=0 check
+	$(MAKE) -C "$(CSN_BUILD)/v17/src/test/isolation" MAKELEVEL=0 check
+
 # Compile and install a specific PostgreSQL version
 postgres-install-%: postgres-configure-% \
 		  postgres-headers-install-% # to prevent `make install` conflicts with neon's `postgres-headers`
