@@ -894,7 +894,7 @@ index 7588afa..f689580 100644
  				nulls[1] = true;
  				nulls[2] = true;
 diff --git a/src/test/logicalrep_xid.sh b/src/test/logicalrep_xid.sh
-index 82f5f5c..1ddb746 100755
+index 82f5f5c..69c69c0 100755
 --- a/src/test/logicalrep_xid.sh
 +++ b/src/test/logicalrep_xid.sh
 @@ -38,8 +38,13 @@ for node in "$pub" "$sub"; do
@@ -941,3 +941,26 @@ index 82f5f5c..1ddb746 100755
  [[ "$frame" == "$(printf '%016x' "$xid")" ]]
  echo "BEGIN XID $xid encoded as $frame"
  sql "$pub" "SELECT pg_drop_replication_slot('probe')"
+@@ -85,9 +93,12 @@ sql "$sub" "CREATE SUBSCRIPTION wiresub CONNECTION 'host=$pub port=5432 dbname=p
+     PUBLICATION wirepub WITH (streaming = parallel, two_phase = on)"
+ wait_for "SELECT subtwophasestate = 'e' FROM pg_subscription WHERE subname = 'wiresub'"
+ wait_for "SELECT count(*) = 1 FROM wire"
+-sql "$pub" "BEGIN; INSERT INTO wire SELECT i, md5(i::text) FROM generate_series(2, 5000) i;
++subid=$(sql "$sub" "SELECT oid FROM pg_subscription WHERE subname='wiresub'")
++subxid=$(sql "$pub" "BEGIN; INSERT INTO wire SELECT i, md5(i::text) FROM generate_series(2, 5000) i;
+     SAVEPOINT s; INSERT INTO wire SELECT i, md5(i::text) FROM generate_series(5001, 10000) i;
+-    ROLLBACK TO s; UPDATE wire SET payload='ok' WHERE id=1; COMMIT"
++    SELECT xmin FROM wire WHERE id=5001;
++    ROLLBACK TO s; UPDATE wire SET payload='ok' WHERE id=1; COMMIT")
++[[ "$subxid" -gt 4294967295 ]]
+ wait_for "SELECT count(*) = 5000 AND max(id)=5000 AND min(payload) FILTER (WHERE id=1)='ok' FROM wire"
+ prepared=$(sql "$pub" "BEGIN; INSERT INTO wire VALUES (5001, 'prepared');
+     SELECT pg_current_xact_id(); PREPARE TRANSACTION 'wire_prepared'")
+@@ -103,6 +114,6 @@ sql "$pub" "DELETE FROM wire WHERE id=1"
+ wait_for "SELECT count(*) = 5000 FROM wire"
+ sql "$pub" "TRUNCATE wire"
+ wait_for "SELECT count(*) = 0 FROM wire"
+-grep -q 'defining savepoint pg_sp_.*_429496' "$sub/server.log"
++grep -Fq "defining savepoint pg_sp_${subid}_${subxid} in logical replication parallel apply worker" "$sub/server.log"
+ sql "$sub" "DROP SUBSCRIPTION wiresub"
+ echo "Native logical replication, streaming rollback, two-phase and lock isolation passed"
