@@ -19,3 +19,4 @@
 0018-csn-detach-plancache.patch
 0019-csn-import-ddl-wait.patch
 0020-csn-checkpoint-horizon.patch
+0021-csn-snapshot-import-roots.patch

@@ -185,6 +185,7 @@ def check_visibility(connect, scalar, wait_for_replication, stop, control):
     for ap_mode in (False, True):
         for mode in ("detach", "index", "reindex"):
             check_handoff(connect, scalar, control, mode, ap_mode)
+            check_handoff(connect, scalar, control, mode, ap_mode, inherited=True)
 
 
 def check_write_skew(connect, scalar, control):
@@ -357,11 +358,12 @@ def check_tp_cached(connect, scalar, control):
             job.result(timeout=5)
 
 
-def check_handoff(connect, scalar, control, mode, ap):
+def check_handoff(connect, scalar, control, mode, ap, *, inherited=False):
     """A saved snapshot can migrate between backends after DDL enumerates VXIDs."""
-    table = f"csn_move_{mode}_{int(ap)}"
+    table = f"csn_move_{mode}_{int(ap)}_{int(inherited)}"
     ddl, source, target, last, fresh = (connect() for _ in range(5))
     pin = connect("template1")
+    readers = [source, target, last, fresh, pin]
     if mode == "detach":
         control.execute(f"CREATE TABLE {table}(i int) PARTITION BY LIST(i)")
         control.execute(f"CREATE TABLE {table}_one PARTITION OF {table} FOR VALUES IN (1)")
@@ -395,6 +397,14 @@ def check_handoff(connect, scalar, control, mode, ap):
         fresh.execute("COMMIT")
     source.execute("COMMIT")
     snapshot(source, ap)
+    if inherited:
+        # The original exporter is gone before DDL sees its first holder.
+        root, relay = connect(), connect()
+        readers.extend((root, relay))
+        snapshot(root, ap)
+        original = scalar(root, "SELECT pg_export_snapshot()")
+        source.execute("SET TRANSACTION SNAPSHOT %s", (original,))
+        root.execute("COMMIT")
     token = scalar(source, "SELECT pg_export_snapshot()")
     if mode != "detach":
         control.execute(f"DELETE FROM {table} WHERE i=1")
@@ -406,6 +416,25 @@ def check_handoff(connect, scalar, control, mode, ap):
             # database.  It must not extend the DDL wait after the first pass.
             snapshot(fresh, False)
             assert scalar(fresh, "SELECT pg_snapshot_xmin(pg_current_snapshot())::text") == xmin
+            if inherited:
+                # Reuse the original backend for a new snapshot. Hand it off
+                # twice and keep the last importer open until DDL finishes.
+                snapshot(root, ap)
+                newer = scalar(root, "SELECT pg_export_snapshot()")
+                for sender, receiver in ((root, relay), (relay, root)):
+                    snapshot(receiver, ap)
+                    receiver.execute("SET TRANSACTION SNAPSHOT %s", (newer,))
+                    newer = scalar(receiver, "SELECT pg_export_snapshot()")
+                    sender.execute("COMMIT")
+                pid = root.connection.get_backend_pid()
+                assert (
+                    scalar(
+                        control, f"SELECT backend_xmin::text FROM pg_stat_activity WHERE pid={pid}"
+                    )
+                    == xmin
+                )
+                boundary = "pg_snapshot_csn()" if ap else "pg_snapshot_xmax(pg_current_snapshot())"
+                assert scalar(root, f"SELECT {boundary}") != scalar(source, f"SELECT {boundary}")
             for exporter, importer in ((source, target), (target, last)):
                 snapshot(importer, ap)
                 importer.execute("SET TRANSACTION SNAPSHOT %s", (token,))
@@ -418,12 +447,14 @@ def check_handoff(connect, scalar, control, mode, ap):
             last.execute(rows)
             assert last.fetchall() == [(1,), (2,)]
             last.execute("COMMIT")
+            if inherited and wait_on(control, scalar, ddl, root, job):
+                raise AssertionError(f"{mode} followed an unrelated new snapshot")
             job.result(timeout=5)
             control.execute(rows)
             assert control.fetchall() == ([(1,)] if mode == "detach" else [(2,)])
         finally:
-            for cur in (source, target, last, fresh, pin):
+            for cur in readers:
                 cur.execute("ROLLBACK")
             job.result(timeout=5)
-            for cur in (source, target, last, fresh, pin, ddl):
+            for cur in (*readers, ddl):
                 cur.connection.close()

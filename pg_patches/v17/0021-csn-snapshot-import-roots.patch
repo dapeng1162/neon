@@ -1,0 +1,273 @@
+diff --git a/src/backend/commands/indexcmds.c b/src/backend/commands/indexcmds.c
+--- a/src/backend/commands/indexcmds.c
++++ b/src/backend/commands/indexcmds.c
+@@ -45,6 +45,7 @@
+ #include "commands/progress.h"
+ #include "commands/tablecmds.h"
+ #include "commands/tablespace.h"
++#include "common/int.h"
+ #include "mb/pg_wchar.h"
+ #include "miscadmin.h"
+ #include "nodes/makefuncs.h"
+@@ -441,7 +442,27 @@
+ 	WaitForOlderSnapshots(limits.xminLimit, true);
+ }
+ 
+-static int	WaitForSnapshotBatch(TransactionId limitXmin, bool progress, int done);
++static int
++CompareSnapshotVXIDs(const void *a, const void *b)
++{
++	const VirtualTransactionId *left = a;
++	const VirtualTransactionId *right = b;
++	int			cmp = pg_cmp_s32(left->procNumber, right->procNumber);
++
++	return cmp ? cmp : pg_cmp_u64(left->localTransactionId, right->localTransactionId);
++}
++
++/* Buffers reused across the initial scan, rechecks and snapshot handoffs. */
++typedef struct SnapshotWait
++{
++	VirtualTransactionId *holders;
++	VirtualTransactionId *scratch;
++	VirtualTransactionId *roots;
++	int			nroots;
++} SnapshotWait;
++
++static int	WaitForSnapshotBatch(TransactionId limitXmin, bool progress,
++								 int done, SnapshotWait *state);
+ 
+ /*
+  * WaitForOlderSnapshots
+@@ -482,33 +503,65 @@
+ void
+ WaitForOlderSnapshots(TransactionId limitXmin, bool progress)
+ {
++	SnapshotWait state = {0};
+ 	int			done = 0;
+ 	int			count;
+ 
+ 	/*
+-	 * A reader can export its old snapshot and hand it to a new VXID
+-	 * while we are waiting for the original list.  Repeat for importers
+-	 * only, since ordinary later snapshots cannot need the old state.
+-	 * ProcArrayInstallImportedXmin serializes each handoff with the scan.
+-	 * Keep the original limit even across a chain of imports.
++	 * A reader can pass an old snapshot to another VXID while we wait.
++	 * Follow only the original scan's export chains.  A different database
++	 * can keep xmin low even for a snapshot taken after the scan.
+ 	 */
+-	while ((count = WaitForSnapshotBatch(limitXmin, progress, done)) > 0)
++	state.holders = palloc_array(VirtualTransactionId, GetMaxSnapshotXidCount());
++	state.scratch = palloc_array(VirtualTransactionId, GetMaxSnapshotXidCount());
++	while ((count = WaitForSnapshotBatch(limitXmin, progress, done, &state)) > 0)
+ 	{
+ 		CHECK_FOR_INTERRUPTS();
+ 		done += count;
+ 	}
++	if (state.roots)
++		pfree(state.roots);
++	pfree(state.scratch);
++	pfree(state.holders);
+ }
+ 
+ static int
+-WaitForSnapshotBatch(TransactionId limitXmin, bool progress, int done)
++WaitForSnapshotBatch(TransactionId limitXmin, bool progress, int done,
++					 SnapshotWait *state)
+ {
++	const int	exclude = PROC_IS_AUTOVACUUM | PROC_IN_VACUUM | PROC_IN_SAFE_IC;
++	VirtualTransactionId *old_snapshots = state->holders;
+ 	int			n_old_snapshots;
+ 	int			i;
+-	VirtualTransactionId *old_snapshots;
+ 
+-	old_snapshots = GetCurrentVirtualXIDsWithStatus(limitXmin, true, false,
+-													PROC_IS_AUTOVACUUM | PROC_IN_VACUUM | PROC_IN_SAFE_IC,
+-													done ? PROC_IMPORTED_SNAPSHOT : 0, &n_old_snapshots);
++	n_old_snapshots = GetCurrentVirtualXIDsWithStatus(limitXmin, true, false, exclude,
++													 done ? PROC_IMPORTED_SNAPSHOT : 0,
++													 old_snapshots, state->scratch);
++	if (!done && n_old_snapshots > 0)
++	{
++		/*
++		 * Freeze the root set outside ProcArrayLock.  An initial holder
++		 * might itself be an importer whose original exporter has exited.
++		 * Rechecking the live VXID list below must not invalidate its root.
++		 */
++		state->nroots = n_old_snapshots;
++		state->roots = palloc_array(VirtualTransactionId, state->nroots);
++		memcpy(state->roots, state->scratch, sizeof(VirtualTransactionId) * state->nroots);
++		qsort(state->roots, state->nroots, sizeof(VirtualTransactionId),
++			  CompareSnapshotVXIDs);
++	}
++	else if (done)
++	{
++		int			kept = 0;
++
++		for (i = 0; i < n_old_snapshots; i++)
++		{
++			if (bsearch(&state->scratch[i], state->roots, state->nroots,
++						sizeof(VirtualTransactionId), CompareSnapshotVXIDs))
++				old_snapshots[kept++] = old_snapshots[i];
++		}
++		n_old_snapshots = kept;
++	}
+ 	if (progress)
+ 		pgstat_progress_update_param(PROGRESS_WAITFOR_TOTAL, done + n_old_snapshots);
+ 
+@@ -519,31 +572,21 @@
+ 
+ 		if (i > 0)
+ 		{
+-			/* see if anything's changed ... */
+-			VirtualTransactionId *newer_snapshots;
+-			int			n_newer_snapshots;
++			/* Recheck the remaining holders, not just their roots. */
++			int			nlive;
+ 			int			j;
+-			int			k;
+ 
+-			newer_snapshots = GetCurrentVirtualXIDs(limitXmin,
+-													true, false,
+-													PROC_IS_AUTOVACUUM | PROC_IN_VACUUM
+-													| PROC_IN_SAFE_IC,
+-													&n_newer_snapshots);
++			nlive = GetCurrentVirtualXIDsWithStatus(limitXmin, true, false, exclude,
++												   0, state->scratch, NULL);
++			qsort(state->scratch, nlive, sizeof(VirtualTransactionId),
++				  CompareSnapshotVXIDs);
+ 			for (j = i; j < n_old_snapshots; j++)
+ 			{
+-				if (!VirtualTransactionIdIsValid(old_snapshots[j]))
+-					continue;	/* found uninteresting in previous cycle */
+-				for (k = 0; k < n_newer_snapshots; k++)
+-				{
+-					if (VirtualTransactionIdEquals(old_snapshots[j],
+-												   newer_snapshots[k]))
+-						break;
+-				}
+-				if (k >= n_newer_snapshots) /* not there anymore */
++				if (VirtualTransactionIdIsValid(old_snapshots[j]) &&
++					!bsearch(&old_snapshots[j], state->scratch, nlive,
++							 sizeof(VirtualTransactionId), CompareSnapshotVXIDs))
+ 					SetInvalidVirtualTransactionId(old_snapshots[j]);
+ 			}
+-			pfree(newer_snapshots);
+ 		}
+ 
+ 		if (VirtualTransactionIdIsValid(old_snapshots[i]))
+@@ -564,7 +607,6 @@
+ 			pgstat_progress_update_param(PROGRESS_WAITFOR_DONE, done + i + 1);
+ 	}
+ 
+-	pfree(old_snapshots);
+ 	return n_old_snapshots;
+ }
+ 
+diff --git a/src/backend/storage/ipc/procarray.c b/src/backend/storage/ipc/procarray.c
+--- a/src/backend/storage/ipc/procarray.c
++++ b/src/backend/storage/ipc/procarray.c
+@@ -2625,6 +2625,9 @@
+ 		 * we don't check that.)
+ 		 */
+ 		MyProc->xmin = TransactionXmin = xmin;
++		/* Preserve the original VXID even if an earlier exporter exits. */
++		MyProc->importedSnapshotRoot = (statusFlags & PROC_IMPORTED_SNAPSHOT) ?
++			proc->importedSnapshotRoot : *sourcevxid;
+ 		MyProc->statusFlags |= PROC_IMPORTED_SNAPSHOT;
+ 		ProcGlobal->statusFlags[MyProc->pgxactoff] = MyProc->statusFlags;
+ 
+@@ -3358,25 +3361,27 @@
+ 					  bool allDbs, int excludeVacuum,
+ 					  int *nvxids)
+ {
+-	return GetCurrentVirtualXIDsWithStatus(limitXmin, excludeXmin0, allDbs,
+-										   excludeVacuum, 0, nvxids);
++	VirtualTransactionId *vxids = palloc_array(VirtualTransactionId, GetMaxSnapshotXidCount());
++
++	*nvxids = GetCurrentVirtualXIDsWithStatus(limitXmin, excludeXmin0, allDbs,
++											 excludeVacuum, 0, vxids, NULL);
++	return vxids;
+ }
+ 
+-/* Optional status filter, tested in the same lock interval as each xmin. */
+-VirtualTransactionId *
++/*
++ * Fill caller-provided arrays of GetMaxSnapshotXidCount() entries.  If
++ * requested, collect each holder's original exporter in the same scan as
++ * its VXID and xmin.  This serializes with ProcArrayInstallImportedXmin.
++ */
++int
+ GetCurrentVirtualXIDsWithStatus(TransactionId limitXmin, bool excludeXmin0,
+-								bool allDbs, int excludeVacuum,
+-								int requiredFlags, int *nvxids)
++							   bool allDbs, int excludeVacuum, int requiredFlags,
++							   VirtualTransactionId *vxids, VirtualTransactionId *roots)
+ {
+-	VirtualTransactionId *vxids;
+ 	ProcArrayStruct *arrayP = procArray;
+ 	int			count = 0;
+ 	int			index;
+ 
+-	/* allocate what's certainly enough result space */
+-	vxids = (VirtualTransactionId *)
+-		palloc(sizeof(VirtualTransactionId) * arrayP->maxProcs);
+-
+ 	LWLockAcquire(ProcArrayLock, LW_SHARED);
+ 
+ 	for (index = 0; index < arrayP->numProcs; index++)
+@@ -3411,15 +3416,19 @@
+ 
+ 				GET_VXID_FROM_PGPROC(vxid, *proc);
+ 				if (VirtualTransactionIdIsValid(vxid))
++				{
++					if (roots)
++						roots[count] = (statusFlags & PROC_IMPORTED_SNAPSHOT) ?
++							proc->importedSnapshotRoot : vxid;
+ 					vxids[count++] = vxid;
++				}
+ 			}
+ 		}
+ 	}
+ 
+ 	LWLockRelease(ProcArrayLock);
+ 
+-	*nvxids = count;
+-	return vxids;
++	return count;
+ }
+ 
+ /*
+diff --git a/src/include/storage/proc.h b/src/include/storage/proc.h
+--- a/src/include/storage/proc.h
++++ b/src/include/storage/proc.h
+@@ -310,6 +310,12 @@
+ 	PGPROC	   *lockGroupLeader;	/* lock group leader, if I'm a member */
+ 	dlist_head	lockGroupMembers;	/* list of members, if I'm a leader */
+ 	dlist_node	lockGroupLink;	/* my member link, if I'm a member */
++
++	/*
++	 * Original exporter, valid only while PROC_IMPORTED_SNAPSHOT is set.
++	 * Unlike the live vxid, this copy is always protected by ProcArrayLock.
++	 */
++	VirtualTransactionId importedSnapshotRoot;
+ };
+ 
+ /* NOTE: "typedef struct PGPROC PGPROC" appears in storage/lock.h. */
+diff --git a/src/include/storage/procarray.h b/src/include/storage/procarray.h
+--- a/src/include/storage/procarray.h
++++ b/src/include/storage/procarray.h
+@@ -76,9 +76,10 @@
+ extern VirtualTransactionId *GetCurrentVirtualXIDs(TransactionId limitXmin,
+ 												   bool excludeXmin0, bool allDbs, int excludeVacuum,
+ 												   int *nvxids);
+-extern VirtualTransactionId *GetCurrentVirtualXIDsWithStatus(TransactionId limitXmin,
+-															 bool excludeXmin0, bool allDbs, int excludeVacuum,
+-															 int requiredFlags, int *nvxids);
++extern int	GetCurrentVirtualXIDsWithStatus(TransactionId limitXmin,
++											bool excludeXmin0, bool allDbs, int excludeVacuum,
++											int requiredFlags, VirtualTransactionId *vxids,
++											VirtualTransactionId *roots);
+ extern VirtualTransactionId *GetConflictingVirtualXIDs(TransactionId limitXmin, Oid dbOid);
+ extern pid_t CancelVirtualTransaction(VirtualTransactionId vxid, ProcSignalReason sigmode);
+ extern pid_t SignalVirtualTransaction(VirtualTransactionId vxid, ProcSignalReason sigmode,
