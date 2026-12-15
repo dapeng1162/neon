@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -21,9 +22,11 @@ from fixtures.neon_fixtures import (
 from fixtures.pg_version import PgVersion
 from fixtures.remote_storage import s3_storage
 from fixtures.utils import skip_in_debug_build
+from psycopg2.extensions import TRANSACTION_STATUS_IDLE, TRANSACTION_STATUS_INTRANS
 
 if TYPE_CHECKING:
     from fixtures.neon_fixtures import PgBin
+    from psycopg2.extensions import connection as PgConnection
     from pytest import CaptureFixture
 
 
@@ -434,85 +437,78 @@ def test_tx_abort_with_many_relations(
     n = 5000
     step = 2500
 
-    def create():
-        # Create many relations
-        log.info(f"Creating {n} relations...")
-        begin = 0
-        while True:
-            end = begin + step
-            ep.safe_psql_many(
-                [
-                    "BEGIN",
-                    f"""DO $$
-                DECLARE
-                    i INT;
-                    table_name TEXT;
-                BEGIN
-                    FOR i IN {begin}..{end} LOOP
-                        table_name := 'table_' || i;
-                        EXECUTE 'CREATE TABLE IF NOT EXISTS ' || table_name || ' (id SERIAL PRIMARY KEY, data TEXT)';
-                    END LOOP;
-                END $$;
-                """,
-                    "COMMIT",
-                ]
-            )
-            begin = end
-            if begin >= n:
-                break
+    # PL/pgSQL includes both ends of the loop.
+    batches = [(first, min(first + step, n) - 1) for first in range(0, n, step)]
 
-    def truncate():
-        # Truncate relations, then roll back the transaction containing the truncations
-        log.info(f"Truncating {n} relations...")
-        begin = 0
-        while True:
-            end = begin + step
-            ep.safe_psql_many(
-                [
-                    "BEGIN",
-                    f"""DO $$
-                DECLARE
-                    i INT;
-                    table_name TEXT;
-                BEGIN
-                    FOR i IN {begin}..{end} LOOP
-                        table_name := 'table_' || i;
-                        EXECUTE 'TRUNCATE ' || table_name ;
-                    END LOOP;
-                END $$;
-                """,
-                ]
-            )
-            begin = end
-            if begin >= n:
-                break
+    def batch_sql(first: int, last: int, command: str) -> str:
+        return f"""
+            DO $$
+            BEGIN
+                FOR i IN {first}..{last} LOOP
+                    EXECUTE format('{command}', i);
+                END LOOP;
+            END $$;
+        """
 
-    def rollback_and_wait():
-        log.info(f"Rolling back after truncating {n} relations...")
-        ep.safe_psql("ROLLBACK")
+    log.info(f"Creating {n} relations...")
+    for first, last in batches:
+        # Each DO commits independently.
+        ep.safe_psql(
+            batch_sql(first, last, "CREATE TABLE table_%s (id SERIAL PRIMARY KEY, data TEXT)")
+        )
 
-        # Restart the endpoint: this ensures that we can read back what we just wrote, i.e. pageserver
-        # ingest has caught up.
+    sentinels = [i for batch in batches for i in batch]
+    ep.safe_psql_many([f"INSERT INTO table_{i} (id) VALUES ({i})" for i in sentinels])
+    probe = " UNION ALL ".join(f"SELECT id FROM table_{i}" for i in sentinels) + " ORDER BY id"
+    expected = [(i,) for i in sentinels]
+    assert ep.safe_psql(probe) == expected
+
+    timeout = 15 if reldir_type == "v1" else 30
+
+    def rollback_and_wait(conn: PgConnection, started: float) -> None:
+        # The worker owns the connection and opens its own cursor.
+        with closing(conn), conn.cursor() as cur:
+            assert conn.get_transaction_status() == TRANSACTION_STATUS_INTRANS
+            rollback_start = time.monotonic()
+            cur.execute("ROLLBACK")
+            assert conn.get_transaction_status() == TRANSACTION_STATUS_IDLE
+            log.info(f"Rolled back {n} truncations in {time.monotonic() - rollback_start:.3f}s")
+
+        # Restart to ensure pageserver ingest has caught up.
+        restart_start = time.monotonic()
         ep.stop()
-        log.info(f"Starting endpoint after truncating {n} relations...")
         ep.start()
-        log.info(f"Started endpoint after truncating {n} relations...")
+        finished = time.monotonic()
+        elapsed = finished - started
+        log.info(
+            f"Endpoint restarted in {finished - restart_start:.3f}s, "
+            f"rollback and restart took {elapsed:.3f}s"
+        )
+        # A delayed caller may observe an already completed, overdue future.
+        assert elapsed <= timeout, (elapsed, timeout)
 
-    # Actual create & truncate phases may be slow, these involves lots of WAL records.  We do not
-    # apply a special timeout, they are expected to complete within general test timeout
-    create()
-    truncate()
-
-    # Run in a thread because the failure case is to take pathologically long time, and we don't want
-    # to block the test executor on that.
-    with ThreadPoolExecutor(max_workers=1) as exec:
+    # Join the worker before fixture teardown, including after a timeout.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        conn = ep.connect()
         try:
-            # Rollback phase should be fast: this is one WAL record that we should process efficiently
-            fut = exec.submit(rollback_and_wait)
-            fut.result(timeout=15 if reldir_type == "v1" else 30)
-        except:
-            exec.shutdown(wait=False, cancel_futures=True)
+            log.info(f"Truncating {n} relations...")
+            with conn.cursor() as cur:
+                cur.execute("BEGIN")
+                for first, last in batches:
+                    cur.execute(batch_sql(first, last, "TRUNCATE table_%s"))
+                cur.execute(probe)
+                assert cur.fetchall() == []
+
+            # Only the rollback and restart count towards the deadline.
+            log.info(f"Rolling back after truncating {n} relations...")
+            started = time.monotonic()
+            job = pool.submit(rollback_and_wait, conn, started)
+        except BaseException:
+            conn.close()
             raise
+        job.result(timeout=max(0, started + timeout - time.monotonic()))
+
+    assert ep.safe_psql(probe) == expected
 
     # Do the check after everything is done, because the reldirv2 transition won't happen until create table.
     if reldir_type == "v1":
