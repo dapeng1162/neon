@@ -33,7 +33,7 @@ def psql(cur, sql):
     return cur.fetchone()[0]
 
 
-def quantiles(logs: Path, expected: int) -> dict[str, int]:
+def quantiles(logs: Path, expected: int, hist_file: Path | None = None) -> dict[str, int]:
     histogram: Counter[int] = Counter()
     for path in logs.glob("txn.*"):
         with path.open("rb") as samples:
@@ -43,11 +43,15 @@ def quantiles(logs: Path, expected: int) -> dict[str, int]:
         raise ValueError(f"expected {expected} pgbench samples, saw {histogram.total()}")
     result: dict[str, int] = {}
     cumulative = 0
-    for usec, n in sorted(histogram.items()):
+    bins = sorted(histogram.items())
+    for usec, n in bins:
         cumulative += n
         for pct in (50, 95, 99):
             if cumulative >= math.ceil(expected * pct / 100):
                 result.setdefault(f"p{pct}_us", usec)
+    # Preserve exact microsecond counts before the per-transaction logs disappear.
+    if hist_file is not None:
+        hist_file.write_text(json.dumps(bins, separators=(",", ":")) + "\n")
     return result
 
 
@@ -236,7 +240,7 @@ def trial(args, mode, clients, iteration, work: Path, logs: Path):
                     "samples": samples,
                     "transactions": count,
                     "tps": float(pgbench_field(output, r"tps = ([0-9.]+)")),
-                    **quantiles(logs, count),
+                    **quantiles(logs, count, args.output / f"{label}.hist.json"),
                     "wal_per_tx": (after["wal"] - before["wal"]) / count,
                     "footprint": sizes,
                     "before": before,
