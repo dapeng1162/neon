@@ -20,3 +20,4 @@
 0019-csn-import-ddl-wait.patch
 0020-csn-checkpoint-horizon.patch
 0021-csn-snapshot-import-roots.patch
+0022-csn-recovery-split-header.patch

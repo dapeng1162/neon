@@ -1,0 +1,213 @@
+diff --git a/src/test/recovery/t/039_end_of_wal.pl b/src/test/recovery/t/039_end_of_wal.pl
+--- a/src/test/recovery/t/039_end_of_wal.pl
++++ b/src/test/recovery/t/039_end_of_wal.pl
+@@ -109,6 +109,67 @@
+ 		$BIG_ENDIAN ? $xlp_pageaddr : 0, $xlp_rem_len);
+ }
+ 
++# Position an unsplit record followed by an ordinary page header.  If
++# that page would start a new segment, move ahead by a page and retry.
++sub advance_wal_for_page_error
++{
++	my ($node) = @_;
++	my ($start_lsn, $end_lsn);
++
++	$node->emit_wal(0);
++	while (1)
++	{
++		$start_lsn =
++		  $node->advance_wal_out_of_record_splitting_zone($WAL_BLOCK_SIZE);
++		$end_lsn = $node->emit_wal(0);
++		last if start_of_next_page($end_lsn) % $WAL_SEGMENT_SIZE != 0;
++		$node->emit_wal($WAL_BLOCK_SIZE);
++	}
++	$node->stop('immediate');
++
++	# The WAL writer can insert CSN_PUBLISH between sampling the insert
++	# position and emitting the message.  Use the actual message start
++	# as xl_prev for the fake record that will overwrite its successor.
++	my $wal;
++	run_log(
++		[
++			'pg_waldump', '-p', $node->data_dir . '/pg_wal',
++			'-t', $TLI, '-r', 'LogicalMessage',
++			'-s', sprintf('0/%X', $start_lsn),
++			'-e', sprintf('0/%X', $end_lsn)
++		],
++		'>', \$wal)
++	  or die "could not read WAL before test record";
++	my @messages = ($wal =~ /lsn: 0\/([0-9A-F]+),/g);
++	die "could not find logical message in WAL" unless @messages;
++	return (hex($messages[-1]), $end_lsn);
++}
++
++# Write only the part of a split record header that fits on this page.
++# The following page starts with its own header, not the rest of xl_prev.
++# Return its address so callers can construct the desired page error.
++sub write_split_record_header
++{
++	my ($node, $header) = @_;
++	my $lsn;
++	my $next_page;
++
++	# Keep both pages in one segment.  The next segment might not exist
++	# yet, and its first page would require a long page header.
++	do
++	{
++		$node->emit_wal(0);
++		$lsn = $node->advance_wal_to_record_splitting_zone($WAL_BLOCK_SIZE);
++		$next_page = start_of_next_page($lsn);
++	} while ($next_page % $WAL_SEGMENT_SIZE == 0);
++	$node->stop('immediate');
++	my $prefix = $next_page - $lsn;
++	die "record header does not span pages" if $prefix >= length($header);
++	$node->write_wal($TLI, $lsn, $WAL_SEGMENT_SIZE,
++		substr($header, 0, $prefix));
++	return $next_page;
++}
++
+ # Setup a new node.  The configuration chosen here minimizes the number
+ # of arbitrary records that could get generated in a cluster.  Enlarging
+ # checkpoint_timeout avoids noise with checkpoint activity.  wal_level
+@@ -168,10 +229,7 @@
+ 
+ # xl_tot_len in final position, not big enough to span into a new page but
+ # also not eligible for regular record header validation
+-$node->emit_wal(0);
+-$end_lsn = $node->advance_wal_to_record_splitting_zone($WAL_BLOCK_SIZE);
+-$node->stop('immediate');
+-$node->write_wal($TLI, $end_lsn, $WAL_SEGMENT_SIZE, build_record_header(1));
++write_split_record_header($node, build_record_header(1));
+ $log_size = -s $node->logfile;
+ $node->start;
+ ok( $node->log_contains(
+@@ -214,22 +272,18 @@
+ # written to WAL.
+ 
+ # Good xl_prev, we hit zero page next (zero magic).
+-$node->emit_wal(0);
+-$prev_lsn = $node->advance_wal_out_of_record_splitting_zone($WAL_BLOCK_SIZE);
+-$end_lsn = $node->emit_wal(0);
+-$node->stop('immediate');
++($prev_lsn, $end_lsn) = advance_wal_for_page_error($node);
+ $node->write_wal($TLI, $end_lsn, $WAL_SEGMENT_SIZE,
+ 	build_record_header(2 * 1024 * 1024 * 1024, 0, $prev_lsn));
++$node->write_wal($TLI, start_of_next_page($end_lsn),
++	$WAL_SEGMENT_SIZE, build_page_header(0));
+ $log_size = -s $node->logfile;
+ $node->start;
+ ok($node->log_contains("invalid magic number 0000 .* LSN .*", $log_size),
+ 	"xlp_magic zero");
+ 
+ # Good xl_prev, we hit garbage page next (bad magic).
+-$node->emit_wal(0);
+-$prev_lsn = $node->advance_wal_out_of_record_splitting_zone($WAL_BLOCK_SIZE);
+-$end_lsn = $node->emit_wal(0);
+-$node->stop('immediate');
++($prev_lsn, $end_lsn) = advance_wal_for_page_error($node);
+ $node->write_wal($TLI, $end_lsn, $WAL_SEGMENT_SIZE,
+ 	build_record_header(2 * 1024 * 1024 * 1024, 0, $prev_lsn));
+ $node->write_wal($TLI, start_of_next_page($end_lsn),
+@@ -241,10 +295,7 @@
+ 
+ # Good xl_prev, we hit typical recycled page (good xlp_magic, bad
+ # xlp_pageaddr).
+-$node->emit_wal(0);
+-$prev_lsn = $node->advance_wal_out_of_record_splitting_zone($WAL_BLOCK_SIZE);
+-$end_lsn = $node->emit_wal(0);
+-$node->stop('immediate');
++($prev_lsn, $end_lsn) = advance_wal_for_page_error($node);
+ $node->write_wal($TLI, $end_lsn, $WAL_SEGMENT_SIZE,
+ 	build_record_header(2 * 1024 * 1024 * 1024, 0, $prev_lsn));
+ $node->write_wal($TLI, start_of_next_page($end_lsn),
+@@ -256,10 +307,7 @@
+ 	"xlp_pageaddr bad");
+ 
+ # Good xl_prev, xlp_magic, xlp_pageaddr, but bogus xlp_info.
+-$node->emit_wal(0);
+-$prev_lsn = $node->advance_wal_out_of_record_splitting_zone($WAL_BLOCK_SIZE);
+-$end_lsn = $node->emit_wal(0);
+-$node->stop('immediate');
++($prev_lsn, $end_lsn) = advance_wal_for_page_error($node);
+ $node->write_wal($TLI, $end_lsn, $WAL_SEGMENT_SIZE,
+ 	build_record_header(2 * 1024 * 1024 * 1024, 42, $prev_lsn));
+ $node->write_wal(
+@@ -275,10 +323,7 @@
+ 
+ # Good xl_prev, xlp_magic, xlp_pageaddr, but xlp_info doesn't mention
+ # continuation record.
+-$node->emit_wal(0);
+-$prev_lsn = $node->advance_wal_out_of_record_splitting_zone($WAL_BLOCK_SIZE);
+-$end_lsn = $node->emit_wal(0);
+-$node->stop('immediate');
++($prev_lsn, $end_lsn) = advance_wal_for_page_error($node);
+ $node->write_wal($TLI, $end_lsn, $WAL_SEGMENT_SIZE,
+ 	build_record_header(2 * 1024 * 1024 * 1024, 42, $prev_lsn));
+ $node->write_wal($TLI, start_of_next_page($end_lsn),
+@@ -291,10 +336,7 @@
+ 
+ # Good xl_prev, xlp_magic, xlp_pageaddr, xlp_info but xlp_rem_len doesn't add
+ # up.
+-$node->emit_wal(0);
+-$prev_lsn = $node->advance_wal_out_of_record_splitting_zone($WAL_BLOCK_SIZE);
+-$end_lsn = $node->emit_wal(0);
+-$node->stop('immediate');
++($prev_lsn, $end_lsn) = advance_wal_for_page_error($node);
+ $node->write_wal($TLI, $end_lsn, $WAL_SEGMENT_SIZE,
+ 	build_record_header(2 * 1024 * 1024 * 1024, 42, $prev_lsn));
+ $node->write_wal(
+@@ -317,26 +359,18 @@
+ ###########################################################################
+ 
+ # xl_prev is bad and xl_tot_len is too big, but we'll check xlp_magic first.
+-$node->emit_wal(0);
+-$end_lsn = $node->advance_wal_to_record_splitting_zone($WAL_BLOCK_SIZE);
+-$node->stop('immediate');
+-$node->write_wal($TLI, $end_lsn, $WAL_SEGMENT_SIZE,
+-	build_record_header(2 * 1024 * 1024 * 1024, 0, 0xdeadbeef));
++my $bad_header = build_record_header(2 * 1024 * 1024 * 1024, 0, 0xdeadbeef);
++my $next_page = write_split_record_header($node, $bad_header);
++$node->write_wal($TLI, $next_page, $WAL_SEGMENT_SIZE, build_page_header(0));
+ $log_size = -s $node->logfile;
+ $node->start;
+ ok($node->log_contains("invalid magic number 0000 .* LSN .*", $log_size),
+ 	"xlp_magic zero (split record header)");
+ 
+ # And we'll also check xlp_pageaddr before any header checks.
+-$node->emit_wal(0);
+-$end_lsn = $node->advance_wal_to_record_splitting_zone($WAL_BLOCK_SIZE);
+-$node->stop('immediate');
+-$node->write_wal($TLI, $end_lsn, $WAL_SEGMENT_SIZE,
+-	build_record_header(2 * 1024 * 1024 * 1024, 0, 0xdeadbeef));
++$next_page = write_split_record_header($node, $bad_header);
+ $node->write_wal(
+-	$TLI,
+-	start_of_next_page($end_lsn),
+-	$WAL_SEGMENT_SIZE,
++	$TLI, $next_page, $WAL_SEGMENT_SIZE,
+ 	build_page_header(
+ 		$XLP_PAGE_MAGIC, $XLP_FIRST_IS_CONTRECORD, 1, 0xbaaaaaad));
+ $log_size = -s $node->logfile;
+@@ -347,19 +381,12 @@
+ 
+ # We'll also discover that xlp_rem_len doesn't add up before any
+ # header checks,
+-$node->emit_wal(0);
+-$end_lsn = $node->advance_wal_to_record_splitting_zone($WAL_BLOCK_SIZE);
+-$node->stop('immediate');
+-$node->write_wal($TLI, $end_lsn, $WAL_SEGMENT_SIZE,
+-	build_record_header(2 * 1024 * 1024 * 1024, 0, 0xdeadbeef));
++$next_page = write_split_record_header($node, $bad_header);
+ $node->write_wal(
+-	$TLI,
+-	start_of_next_page($end_lsn),
+-	$WAL_SEGMENT_SIZE,
++	$TLI, $next_page, $WAL_SEGMENT_SIZE,
+ 	build_page_header(
+ 		$XLP_PAGE_MAGIC, $XLP_FIRST_IS_CONTRECORD,
+-		1, start_of_next_page($end_lsn),
+-		123456));
++		1, $next_page, 123456));
+ $log_size = -s $node->logfile;
+ $node->start;
+ ok( $node->log_contains(
