@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 import pytest
@@ -122,6 +123,42 @@ def test_readonly_node(neon_simple_env: NeonEnv):
             endpoint_id="ep-readonly_node_preinitdb",
             lsn=Lsn("0/42"),
         )
+
+
+@pytest.mark.parametrize("grpc", [False, True], ids=["libpq", "grpc"])
+def test_static_lease_retry_after_zero_ttl(neon_env_builder: NeonEnvBuilder, grpc: bool):
+    """A static endpoint must back off on a zero lease and resume renewal once enabled."""
+    env = neon_env_builder.init_start(initial_tenant_conf={"lsn_lease_length": "0s"})
+    tenant, timeline = env.initial_tenant, env.initial_timeline
+    writer = env.endpoints.create_start("main")
+    writer.safe_psql("CREATE TABLE lease_test(i int)")
+    writer.safe_psql("INSERT INTO lease_test VALUES (1)")
+    cut = last_flush_lsn_upload(env, writer, tenant, timeline)
+    writer.safe_psql("INSERT INTO lease_test VALUES (2)")
+
+    with env.endpoints.create_start("main", endpoint_id="static", lsn=cut, grpc=grpc) as static:
+        retry = "lsn_lease_bg_task.*No usable LSN lease for GC protection"
+        success = "lsn_lease_bg_task.*Request succeeded"
+        first_line, first = wait_until(lambda: static.assert_log_contains(retry), timeout=15)
+        second_line, second = wait_until(
+            lambda: static.assert_log_contains(retry, offset=first), timeout=15
+        )
+        # Use the compute's timestamps, since the fixture may read both lines in one poll.
+        first_at = datetime.fromisoformat(first_line.split()[0].replace("Z", "+00:00"))
+        second_at = datetime.fromisoformat(second_line.split()[0].replace("Z", "+00:00"))
+        assert (second_at - first_at).total_seconds() >= 0.45
+        assert static.log_contains(success) is None
+
+        # Do not restart the endpoint or acquire a lease from the test. Observe
+        # two grants from the background thread, including a real renewal.
+        env.storage_controller.pageserver_api().patch_tenant_config(
+            tenant, {"lsn_lease_length": "4s"}
+        )
+        _, grant = wait_until(
+            lambda: static.assert_log_contains(success, offset=second), timeout=30
+        )
+        wait_until(lambda: static.assert_log_contains(success, offset=grant), timeout=15)
+        assert static.safe_psql("SELECT * FROM lease_test") == [(1,)]
 
 
 def test_readonly_node_gc(neon_env_builder: NeonEnvBuilder):
@@ -279,7 +316,7 @@ def test_readonly_node_gc(neon_env_builder: NeonEnvBuilder):
 
             renew_lease(env, lsn)
 
-            trigger_gc_and_select(
+            offset = trigger_gc_and_select(
                 env,
                 ep_static,
                 lease_lsn=lsn,
@@ -294,7 +331,14 @@ def test_readonly_node_gc(neon_env_builder: NeonEnvBuilder):
             )
             env.storage_controller.reconcile_until_idle()
 
-            # Wait for static compute to renew lease on the new pageserver.
+            # Only a grant after the configuration switch can protect the
+            # migrated shard. A successful renewal on the old server cannot.
+            _, offset = wait_until(
+                lambda: ep_static.assert_log_contains(
+                    "lsn_lease_bg_task.*Pageserver config changed", offset=offset
+                )
+            )
+            # Let the attachment grace period expire before forcing GC.
             time.sleep(LSN_LEASE_LENGTH + 3)
 
             trigger_gc_and_select(
