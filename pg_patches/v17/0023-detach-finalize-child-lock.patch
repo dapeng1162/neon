@@ -1,0 +1,172 @@
+diff --git a/src/backend/commands/tablecmds.c b/src/backend/commands/tablecmds.c
+index 5d48fd3..0fa6b7f 100644
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -19627,26 +19627,29 @@ static ObjectAddress
+ ATExecDetachPartitionFinalize(Relation rel, RangeVar *name)
+ {
+ 	Relation	partRel;
++	Oid			partrelid;
+ 	ObjectAddress address;
+ 	Snapshot	snap = GetActiveSnapshot();
+ 	TransactionId limit = snap->xmin;
++	TransactionId marker = InvalidTransactionId;
+ 
+ 	/*
+-	 * A cancelled first phase left its marker in pg_inherits.  Pin the
+-	 * partition's identity but allow AP scans to lock it until we have
+-	 * passed that same commit boundary and drained the older snapshots.
++	 * Identify the partition and its pending detach marker under lock.
++	 * Keep the parent locked, but release our lock on the child before
++	 * either wait.  An older snapshot holder could need an exclusive lock
++	 * on the child before it can finish.
+ 	 */
+ 	partRel = table_openrv(name, AccessShareLock);
++	partrelid = RelationGetRelid(partRel);
+ 	if (partRel->rd_rel->relispartition)
+-	{
+-		TransactionId marker = PartitionPendingDetachXid(RelationGetRelid(partRel));
++		marker = PartitionPendingDetachXid(partrelid);
++	table_close(partRel, AccessShareLock);
+ 
+-		/* An older marker is already safe and its CSN may be truncated. */
+-		if (TransactionIdIsNormal(marker) && TransactionIdFollowsOrEquals(marker, limit))
+-		{
+-			WaitForCsnPrefix(CsnLookup(marker), WAIT_EVENT_CSN_PARTITION_VISIBILITY);
+-			limit = marker;
+-		}
++	/* An older marker is already safe and its CSN may be truncated. */
++	if (TransactionIdIsNormal(marker) && TransactionIdFollowsOrEquals(marker, limit))
++	{
++		WaitForCsnPrefix(CsnLookup(marker), WAIT_EVENT_CSN_PARTITION_VISIBILITY);
++		limit = marker;
+ 	}
+ 
+ 	/*
+@@ -19658,11 +19661,20 @@ ATExecDetachPartitionFinalize(Relation rel, RangeVar *name)
+ 	 * inconsistent view of catalogs).
+ 	 */
+ 	WaitForOlderSnapshots(limit, false);
+-	LockRelationOid(RelationGetRelid(partRel), AccessExclusiveLock);
++
++	/*
++	 * Lock the original OID and recheck the name in case of a rename.
++	 * DetachPartitionFinalize rechecks the parent and pending flag.
++	 */
++	partRel = try_table_open(partrelid, AccessExclusiveLock);
++	if (partRel == NULL || RangeVarGetRelid(name, NoLock, true) != partrelid)
++		ereport(ERROR,
++				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
++				 errmsg("partition \"%s\" changed concurrently", name->relname)));
+ 
+ 	DetachPartitionFinalize(rel, partRel, true, InvalidOid);
+ 
+-	ObjectAddressSet(address, RelationRelationId, RelationGetRelid(partRel));
++	ObjectAddressSet(address, RelationRelationId, partrelid);
+ 
+ 	table_close(partRel, NoLock);
+ 
+diff --git a/src/test/isolation/expected/detach-partition-concurrently-3.out b/src/test/isolation/expected/detach-partition-concurrently-3.out
+index f23f46a..096bd39 100644
+--- a/src/test/isolation/expected/detach-partition-concurrently-3.out
++++ b/src/test/isolation/expected/detach-partition-concurrently-3.out
+@@ -504,3 +504,56 @@ step s2detachfinal: ALTER TABLE d3_listp DETACH PARTITION d3_listp1 FINALIZE;
+ step s1insertpart: INSERT INTO d3_listp1 VALUES (1); <waiting ...>
+ step s2commit: COMMIT;
+ step s1insertpart: <... completed>
++
++starting permutation: s2snitch s1brr s1spart s2detach s1cancel s1noop s2detachfinal s1lockpart s1c
++step s2snitch: INSERT INTO d3_pid SELECT pg_backend_pid();
++step s1brr: BEGIN ISOLATION LEVEL REPEATABLE READ;
++step s1spart: SELECT * FROM d3_listp1;
++a
++-
++1
++(1 row)
++
++step s2detach: ALTER TABLE d3_listp DETACH PARTITION d3_listp1 CONCURRENTLY; <waiting ...>
++step s1cancel: SELECT pg_cancel_backend(pid) FROM d3_pid; <waiting ...>
++step s2detach: <... completed>
++ERROR:  canceling statement due to user request
++step s1cancel: <... completed>
++pg_cancel_backend
++-----------------
++t                
++(1 row)
++
++step s1noop: 
++step s2detachfinal: ALTER TABLE d3_listp DETACH PARTITION d3_listp1 FINALIZE; <waiting ...>
++step s1lockpart: LOCK TABLE ONLY d3_listp1 IN ACCESS EXCLUSIVE MODE;
++step s1c: COMMIT;
++step s2detachfinal: <... completed>
++
++starting permutation: s2snitch s1brr s1spart s2detach s1cancel s1noop s2detachfinal s1rename s1replace s1c s2renamedfinal
++step s2snitch: INSERT INTO d3_pid SELECT pg_backend_pid();
++step s1brr: BEGIN ISOLATION LEVEL REPEATABLE READ;
++step s1spart: SELECT * FROM d3_listp1;
++a
++-
++1
++(1 row)
++
++step s2detach: ALTER TABLE d3_listp DETACH PARTITION d3_listp1 CONCURRENTLY; <waiting ...>
++step s1cancel: SELECT pg_cancel_backend(pid) FROM d3_pid; <waiting ...>
++step s2detach: <... completed>
++ERROR:  canceling statement due to user request
++step s1cancel: <... completed>
++pg_cancel_backend
++-----------------
++t                
++(1 row)
++
++step s1noop: 
++step s2detachfinal: ALTER TABLE d3_listp DETACH PARTITION d3_listp1 FINALIZE; <waiting ...>
++step s1rename: ALTER TABLE d3_listp1 RENAME TO d3_renamed;
++step s1replace: CREATE TABLE d3_listp1 (a int);
++step s1c: COMMIT;
++step s2detachfinal: <... completed>
++ERROR:  partition "d3_listp1" changed concurrently
++step s2renamedfinal: ALTER TABLE d3_listp DETACH PARTITION d3_renamed FINALIZE;
+diff --git a/src/test/isolation/specs/detach-partition-concurrently-3.spec b/src/test/isolation/specs/detach-partition-concurrently-3.spec
+index 31aa308..43b84c8 100644
+--- a/src/test/isolation/specs/detach-partition-concurrently-3.spec
++++ b/src/test/isolation/specs/detach-partition-concurrently-3.spec
+@@ -17,7 +17,7 @@ setup
+ }
+ 
+ teardown {
+-    DROP TABLE IF EXISTS d3_listp, d3_listp1, d3_listp2, d3_pid;
++    DROP TABLE IF EXISTS d3_listp, d3_listp1, d3_listp2, d3_renamed, d3_pid;
+ }
+ 
+ session s1
+@@ -25,6 +25,9 @@ step s1b			{ BEGIN; }
+ step s1brr			{ BEGIN ISOLATION LEVEL REPEATABLE READ; }
+ step s1s			{ SELECT * FROM d3_listp; }
+ step s1spart		{ SELECT * FROM d3_listp1; }
++step s1lockpart		{ LOCK TABLE ONLY d3_listp1 IN ACCESS EXCLUSIVE MODE; }
++step s1rename		{ ALTER TABLE d3_listp1 RENAME TO d3_renamed; }
++step s1replace		{ CREATE TABLE d3_listp1 (a int); }
+ step s1cancel 		{ SELECT pg_cancel_backend(pid) FROM d3_pid; }
+ step s1noop			{ }
+ step s1c			{ COMMIT; }
+@@ -45,6 +48,7 @@ step s2snitch		{ INSERT INTO d3_pid SELECT pg_backend_pid(); }
+ step s2detach		{ ALTER TABLE d3_listp DETACH PARTITION d3_listp1 CONCURRENTLY; }
+ step s2detach2		{ ALTER TABLE d3_listp DETACH PARTITION d3_listp2 CONCURRENTLY; }
+ step s2detachfinal	{ ALTER TABLE d3_listp DETACH PARTITION d3_listp1 FINALIZE; }
++step s2renamedfinal	{ ALTER TABLE d3_listp DETACH PARTITION d3_renamed FINALIZE; }
+ step s2drop			{ DROP TABLE d3_listp1; }
+ step s2commit		{ COMMIT; }
+ 
+@@ -84,3 +88,11 @@ permutation s2snitch s1b s1s s2detach s1cancel(s2detach) s1c s1b s1spart s2detac
+ permutation s2snitch s1b s1s s2detach s1cancel(s2detach) s1c s2begin s2detachfinal s2commit
+ permutation s2snitch s1b s1s s2detach s1cancel(s2detach) s1c s2begin s2detachfinal s1spart s2commit
+ permutation s2snitch s1b s1s s2detach s1cancel(s2detach) s1c s2begin s2detachfinal s1insertpart s2commit
++
++# FINALIZE waits on s1's old snapshot.  Holding even AccessShareLock on the
++# partition across the wait would deadlock with s1's request for exclusivity.
++permutation s2snitch s1brr s1spart s2detach s1cancel(s2detach) s1noop s2detachfinal s1lockpart s1c
++
++# A concurrent rename and replacement must cause FINALIZE to fail.  The
++# original partition should still be pending and finalizable by its new name.
++permutation s2snitch s1brr s1spart s2detach s1cancel(s2detach) s1noop s2detachfinal s1rename s1replace s1c s2renamedfinal

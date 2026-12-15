@@ -21,3 +21,4 @@
 0020-csn-checkpoint-horizon.patch
 0021-csn-snapshot-import-roots.patch
 0022-csn-recovery-split-header.patch
+0023-detach-finalize-child-lock.patch

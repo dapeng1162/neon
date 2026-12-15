@@ -542,10 +542,13 @@ static void
 DecodeNeonDelete(LogicalDecodingContext *ctx, XLogRecordBuffer *buf)
 {
 	XLogReaderState *r = buf->record;
+	Size		reclen = XLogRecGetDataLen(r);
 	xl_neon_heap_delete *xlrec;
 	ReorderBufferChange *change;
 	RelFileLocator target_locator;
 
+	if (reclen < SizeOfNeonHeapDelete)
+		elog(ERROR, "invalid Neon DELETE record length %zu", reclen);
 	xlrec = (xl_neon_heap_delete *) XLogRecGetData(r);
 
 	/* only interested in our database */
@@ -568,19 +571,24 @@ DecodeNeonDelete(LogicalDecodingContext *ctx, XLogRecordBuffer *buf)
 
 	memcpy(&change->data.tp.rlocator, &target_locator, sizeof(RelFileLocator));
 
-	/* old primary key stored */
+	/* An old key or full replica identity follows the DELETE record header. */
 	if (xlrec->flags & XLH_DELETE_CONTAINS_OLD)
 	{
-		Size		datalen = XLogRecGetDataLen(r) - SizeOfNeonHeapHeader;
-		Size		tuplelen = datalen - SizeOfNeonHeapHeader;
+		Size		datalen;
+		Size		tuplelen;
 
-		Assert(XLogRecGetDataLen(r) > (SizeOfNeonHeapDelete + SizeOfNeonHeapHeader));
+		if (reclen <= SizeOfNeonHeapDelete + SizeOfNeonHeapHeader)
+			elog(ERROR, "missing replica identity in Neon DELETE record");
+		datalen = reclen - SizeOfNeonHeapDelete;
+		tuplelen = datalen - SizeOfNeonHeapHeader;
 
 		change->data.tp.oldtuple =
 			ReorderBufferGetTupleBuf(ctx->reorder, tuplelen);
 
 		DecodeXLogTuple((char *) xlrec + SizeOfNeonHeapDelete,
 						datalen, change->data.tp.oldtuple);
+		Assert(change->data.tp.oldtuple->t_len - SizeofHeapTupleHeader ==
+			   reclen - SizeOfNeonHeapDelete - SizeOfNeonHeapHeader);
 	}
 
 	change->data.tp.clear_toast_afterwards = true;

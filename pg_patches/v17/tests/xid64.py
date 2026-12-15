@@ -27,6 +27,29 @@ def eventually(cur, sql: str) -> None:
     raise AssertionError(sql)
 
 
+def verify_delete_identity(cur):
+    # An assertion in DecodeNeonDelete also checks the reconstructed tuple
+    # length, since trailing bytes are invisible in test_decoding's output.
+    cur.execute("CREATE TABLE del_identity (id int PRIMARY KEY, payload text)")
+    cur.execute("INSERT INTO del_identity VALUES (1, 'key'), (2, 'full'), (3, 'none')")
+    cur.execute("SELECT pg_create_logical_replication_slot('del_slot', 'test_decoding', true)")
+    cur.execute("DELETE FROM del_identity WHERE id = 1")
+    cur.execute("ALTER TABLE del_identity REPLICA IDENTITY FULL")
+    cur.execute("DELETE FROM del_identity WHERE id = 2")
+    cur.execute("ALTER TABLE del_identity REPLICA IDENTITY NOTHING")
+    cur.execute("DELETE FROM del_identity WHERE id = 3")
+    cur.execute("""
+        SELECT data FROM pg_logical_slot_get_changes('del_slot', NULL, NULL)
+        WHERE data LIKE 'table %'
+    """)
+    assert cur.fetchall() == [
+        ("table public.del_identity: DELETE: id[integer]:1",),
+        ("table public.del_identity: DELETE: id[integer]:2 payload[text]:'full'",),
+        ("table public.del_identity: DELETE: (no-tuple-data)",),
+    ]
+    cur.execute("SELECT pg_drop_replication_slot('del_slot')")
+
+
 def commit_tree(cur):
     cur.execute("CREATE TABLE tree (i int PRIMARY KEY)")
     cur.execute("CHECKPOINT")
@@ -155,6 +178,7 @@ bgwriter_lru_maxpages = 0
             tp = start()
             for ext in ("pageinspect", "amcheck", "pg_visibility", "pgrowlocks", "pg_walinspect"):
                 tp.execute(f"CREATE EXTENSION {ext}")
+            verify_delete_identity(tp)
             tp.execute("CREATE TABLE prepared (i int)")
             tp.execute("CREATE TABLE reused (i int primary key)")
             tp.execute("INSERT INTO reused VALUES (0)")
