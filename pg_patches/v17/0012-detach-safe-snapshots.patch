@@ -1,0 +1,413 @@
+diff --git a/src/backend/access/heap/heapam_visibility.c b/src/backend/access/heap/heapam_visibility.c
+index f112119..41a1459 100644
+--- a/src/backend/access/heap/heapam_visibility.c
++++ b/src/backend/access/heap/heapam_visibility.c
+@@ -950,18 +950,18 @@ HeapXidInSnapshot(TransactionId xid, Snapshot snapshot)
+ {
+ 	XLogRecPtr	csn;
+ 
+-	if (!snapshot->csnRead || (snapshot->takenDuringRecovery && !snapshot->csnAP))
+-		return XidInMVCCSnapshot(xid, snapshot);
++	if (snapshot->csnAP || !snapshot->csnRead || snapshot->takenDuringRecovery)
++		return XidInQuerySnapshot(xid, snapshot);
+ 	if (TransactionIdPrecedes(xid, snapshot->xmin))
+ 		return false;
+ 	if (TransactionIdFollowsOrEquals(xid, snapshot->xmax))
+ 		return true;
+ 	csn = CsnLookup(xid);
+ 	if (!csn)
+-		return snapshot->csnAP || XidInMVCCSnapshot(xid, snapshot);
++		return XidInMVCCSnapshot(xid, snapshot);
+ 	if (csn <= snapshot->csnSafe)
+ 		return false;
+-	if (snapshot->csnAP || csn > snapshot->csnRead)
++	if (csn > snapshot->csnRead)
+ 		return true;
+ 	return XidInMVCCSnapshot(xid, snapshot);
+ }
+diff --git a/src/backend/access/transam/csnlog.c b/src/backend/access/transam/csnlog.c
+index d5347ed..7a70703 100644
+--- a/src/backend/access/transam/csnlog.c
++++ b/src/backend/access/transam/csnlog.c
+@@ -12,6 +12,7 @@
+ #include "access/slru.h"
+ #include "access/xloginsert.h"
+ #include "miscadmin.h"
++#include "storage/latch.h"
+ #include "storage/proc.h"
+ #include "storage/shmem.h"
+ 
+@@ -167,3 +168,27 @@ CsnLookup(TransactionId xid)
+ 	LWLockRelease(SimpleLruGetBankLock(&CsnCtl, page));
+ 	return result;
+ }
++
++/*
++ * Fence concurrent DDL at one fixed commit boundary.  A later reservation
++ * must never extend the wait.  Neither COMMIT nor query snapshots wait here.
++ */
++void
++WaitForCsnPrefix(XLogRecPtr target, uint32 wait_event)
++{
++	for (;;)
++	{
++		XLogRecPtr	safe;
++
++		CHECK_FOR_INTERRUPTS();
++		LWLockAcquire(ProcArrayLock, LW_SHARED);
++		safe = CsnSafe(NULL, NULL);
++		LWLockRelease(ProcArrayLock);
++		if (safe >= target)
++			break;
++
++		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
++						 10L, wait_event);
++		ResetLatch(MyLatch);
++	}
++}
+diff --git a/src/backend/catalog/pg_inherits.c b/src/backend/catalog/pg_inherits.c
+index c31af03..07513a6 100644
+--- a/src/backend/catalog/pg_inherits.c
++++ b/src/backend/catalog/pg_inherits.c
+@@ -148,7 +148,7 @@ find_inheritance_children_extended(Oid parentrelId, bool omit_detached,
+ 				xmin = HeapTupleHeaderGetXmin(inheritsTuple->t_data, inheritsTuple->t_xid_base);
+ 				snap = GetActiveSnapshot();
+ 
+-				if (!XidInMVCCSnapshot(xmin, snap))
++				if (!XidInQuerySnapshot(xmin, snap))
+ 				{
+ 					if (detached_xmin)
+ 					{
+@@ -612,12 +612,18 @@ DeleteInheritsTuple(Oid inhrelid, Oid inhparent, bool expect_detach_pending,
+ 	return found;
+ }
+ 
+-/*
+- * Return whether the pg_inherits tuple for a partition has the "detach
+- * pending" flag set.
+- */
+ bool
+ PartitionHasPendingDetach(Oid partoid)
++{
++	return TransactionIdIsValid(PartitionPendingDetachXid(partoid));
++}
++
++/*
++ * Return the XID of the pending detach marker, or InvalidTransactionId.
++ * A frozen marker is necessarily visible to every snapshot.
++ */
++TransactionId
++PartitionPendingDetachXid(Oid partoid)
+ {
+ 	Relation	catalogRelation;
+ 	ScanKeyData key;
+@@ -639,18 +645,19 @@ PartitionHasPendingDetach(Oid partoid)
+ 
+ 	while (HeapTupleIsValid(inheritsTuple = systable_getnext(scan)))
+ 	{
+-		bool		detached;
++		TransactionId xid = InvalidTransactionId;
+ 
+-		detached =
+-			((Form_pg_inherits) GETSTRUCT(inheritsTuple))->inhdetachpending;
++		if (((Form_pg_inherits) GETSTRUCT(inheritsTuple))->inhdetachpending)
++			xid = HeapTupleHeaderGetXmin(inheritsTuple->t_data,
++										 inheritsTuple->t_xid_base);
+ 
+ 		/* Done */
+ 		systable_endscan(scan);
+ 		table_close(catalogRelation, RowExclusiveLock);
+ 
+-		return detached;
++		return xid;
+ 	}
+ 
+ 	elog(ERROR, "relation %u is not a partition", partoid);
+-	return false;				/* keep compiler quiet */
++	return InvalidTransactionId;				/* keep compiler quiet */
+ }
+diff --git a/src/backend/commands/indexcmds.c b/src/backend/commands/indexcmds.c
+index 7b313f7..0cd1962 100644
+--- a/src/backend/commands/indexcmds.c
++++ b/src/backend/commands/indexcmds.c
+@@ -56,7 +56,6 @@
+ #include "partitioning/partdesc.h"
+ #include "pgstat.h"
+ #include "rewrite/rewriteManip.h"
+-#include "storage/latch.h"
+ #include "storage/lmgr.h"
+ #include "storage/proc.h"
+ #include "storage/procarray.h"
+@@ -437,21 +436,7 @@ WaitForIndexSnapshots(IndexSnapshotLimits limits)
+ {
+ 	Assert(!TransactionIdIsValid(MyProc->xmin));
+ 
+-	for (;;)
+-	{
+-		XLogRecPtr	safe;
+-
+-		CHECK_FOR_INTERRUPTS();
+-		LWLockAcquire(ProcArrayLock, LW_SHARED);
+-		safe = CsnSafe(NULL, NULL);
+-		LWLockRelease(ProcArrayLock);
+-		if (safe >= limits.csnRead)
+-			break;
+-
+-		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+-						 10L, WAIT_EVENT_CSN_INDEX_VISIBILITY);
+-		ResetLatch(MyLatch);
+-	}
++	WaitForCsnPrefix(limits.csnRead, WAIT_EVENT_CSN_INDEX_VISIBILITY);
+ 
+ 	WaitForOlderSnapshots(limits.xminLimit, true);
+ }
+diff --git a/src/backend/commands/tablecmds.c b/src/backend/commands/tablecmds.c
+index e6606e5..5d48fd3 100644
+--- a/src/backend/commands/tablecmds.c
++++ b/src/backend/commands/tablecmds.c
+@@ -15,6 +15,7 @@
+ #include "postgres.h"
+ 
+ #include "access/attmap.h"
++#include "access/csnlog.h"
+ #include "access/genam.h"
+ #include "access/heapam.h"
+ #include "access/heapam_xlog.h"
+@@ -106,6 +107,7 @@
+ #include "utils/timestamp.h"
+ #include "utils/typcache.h"
+ #include "utils/usercontext.h"
++#include "utils/wait_event.h"
+ 
+ /*
+  * ON COMMIT action list
+@@ -19192,6 +19194,7 @@ ATExecDetachPartition(List **wqueue, AlteredTableInfo *tab, Relation rel,
+ 		LOCKTAG		tag;
+ 		char	   *parentrelname;
+ 		char	   *partrelname;
++		TransactionId marker = GetCurrentTransactionId();
+ 
+ 		/*
+ 		 * Add a new constraint to the partition being detached, which
+@@ -19230,6 +19233,15 @@ ATExecDetachPartition(List **wqueue, AlteredTableInfo *tab, Relation rel,
+ 
+ 		StartTransactionCommand();
+ 
++		/*
++		 * A slow commit in any database can keep a later reader behind the
++		 * DETACH marker.  First protect new snapshots, then drain any old
++		 * snapshots (even ones that have not yet locked the parent).  Do
++		 * this before requesting either relation lock in the second phase.
++		 */
++		WaitForCsnPrefix(XactLastCommitEnd, WAIT_EVENT_CSN_PARTITION_VISIBILITY);
++		WaitForOlderSnapshots(marker, false);
++
+ 		/*
+ 		 * Now wait.  This ensures that all queries that were planned
+ 		 * including the partition are finished before we remove the rest of
+@@ -19617,8 +19629,25 @@ ATExecDetachPartitionFinalize(Relation rel, RangeVar *name)
+ 	Relation	partRel;
+ 	ObjectAddress address;
+ 	Snapshot	snap = GetActiveSnapshot();
++	TransactionId limit = snap->xmin;
++
++	/*
++	 * A cancelled first phase left its marker in pg_inherits.  Pin the
++	 * partition's identity but allow AP scans to lock it until we have
++	 * passed that same commit boundary and drained the older snapshots.
++	 */
++	partRel = table_openrv(name, AccessShareLock);
++	if (partRel->rd_rel->relispartition)
++	{
++		TransactionId marker = PartitionPendingDetachXid(RelationGetRelid(partRel));
+ 
+-	partRel = table_openrv(name, AccessExclusiveLock);
++		/* An older marker is already safe and its CSN may be truncated. */
++		if (TransactionIdIsNormal(marker) && TransactionIdFollowsOrEquals(marker, limit))
++		{
++			WaitForCsnPrefix(CsnLookup(marker), WAIT_EVENT_CSN_PARTITION_VISIBILITY);
++			limit = marker;
++		}
++	}
+ 
+ 	/*
+ 	 * Wait until existing snapshots are gone.  This is important if the
+@@ -19628,7 +19657,8 @@ ATExecDetachPartitionFinalize(Relation rel, RangeVar *name)
+ 	 * all such queries are complete (otherwise we would present them with an
+ 	 * inconsistent view of catalogs).
+ 	 */
+-	WaitForOlderSnapshots(snap->xmin, false);
++	WaitForOlderSnapshots(limit, false);
++	LockRelationOid(RelationGetRelid(partRel), AccessExclusiveLock);
+ 
+ 	DetachPartitionFinalize(rel, partRel, true, InvalidOid);
+ 
+diff --git a/src/backend/optimizer/util/plancat.c b/src/backend/optimizer/util/plancat.c
+index eb9a285..e5d32e3 100644
+--- a/src/backend/optimizer/util/plancat.c
++++ b/src/backend/optimizer/util/plancat.c
+@@ -2380,6 +2380,9 @@ set_relation_partition_info(PlannerInfo *root, RelOptInfo *rel,
+ 										relation);
+ 	rel->part_scheme = find_partition_scheme(root, relation);
+ 	Assert(partdesc != NULL && rel->part_scheme != NULL);
++	/* A pending DETACH can change the partition set at the AP cutoff. */
++	if (partdesc->detached_exist)
++		root->glob->transientPlan = true;
+ 	rel->boundinfo = partdesc->boundinfo;
+ 	rel->nparts = partdesc->nparts;
+ 	set_baserel_partition_key_exprs(relation, rel);
+diff --git a/src/backend/partitioning/partdesc.c b/src/backend/partitioning/partdesc.c
+index b4e0ed0..78fb7e2 100644
+--- a/src/backend/partitioning/partdesc.c
++++ b/src/backend/partitioning/partdesc.c
+@@ -102,7 +102,7 @@ RelationGetPartitionDesc(Relation rel, bool omit_detached)
+ 		Assert(TransactionIdIsValid(rel->rd_partdesc_nodetached_xmin));
+ 		activesnap = GetActiveSnapshot();
+ 
+-		if (!XidInMVCCSnapshot(rel->rd_partdesc_nodetached_xmin, activesnap))
++		if (!XidInQuerySnapshot(rel->rd_partdesc_nodetached_xmin, activesnap))
+ 			return rel->rd_partdesc_nodetached;
+ 	}
+ 
+diff --git a/src/backend/utils/activity/wait_event_names.txt b/src/backend/utils/activity/wait_event_names.txt
+index ab8c7de..44313e6 100644
+--- a/src/backend/utils/activity/wait_event_names.txt
++++ b/src/backend/utils/activity/wait_event_names.txt
+@@ -161,6 +161,7 @@ XACT_GROUP_UPDATE	"Waiting for the group leader to update transaction status at
+ 
+ ABI_compatibility:
+ CSN_INDEX_VISIBILITY	"Waiting for the safe commit sequence number to reach the reference snapshot of a concurrent index build."
++CSN_PARTITION_VISIBILITY	"Waiting for the safe commit sequence number to reach a partition detach marker."
+ 
+ #
+ # Wait Events - Timeout
+diff --git a/src/backend/utils/cache/plancache.c b/src/backend/utils/cache/plancache.c
+index 5af1a16..c346aca 100644
+--- a/src/backend/utils/cache/plancache.c
++++ b/src/backend/utils/cache/plancache.c
+@@ -841,6 +841,19 @@ CheckCachedPlan(CachedPlanSource *plansource)
+ 		plan->planRoleId != GetUserId())
+ 		plan->is_valid = false;
+ 
++	/*
++	 * A TP plan can omit a partition still visible to AP and vice versa,
++	 * even with identical TransactionXmin.  Recheck this before acquiring
++	 * locks on a potentially stale partition list.
++	 */
++	if (plan->is_valid && TransactionIdIsValid(plan->saved_xmin))
++	{
++		Snapshot	snap = ActiveSnapshotSet() ? GetActiveSnapshot() : NULL;
++
++		if (!snap || (snap->csnAP ? snap->csnSafe : InvalidXLogRecPtr) != plan->saved_csn)
++			plan->is_valid = false;
++	}
++
+ 	/*
+ 	 * If it appears valid, acquire locks and recheck; this is much the same
+ 	 * logic as in RevalidateCachedQuery, but for a plan.
+@@ -910,6 +923,7 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
+ 	List	   *plist;
+ 	bool		snapshot_set;
+ 	bool		is_transient;
++	XLogRecPtr	plan_csn = InvalidXLogRecPtr;
+ 	MemoryContext plan_context;
+ 	MemoryContext oldcxt = CurrentMemoryContext;
+ 	ListCell   *lc;
+@@ -962,6 +976,9 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
+ 	plist = pg_plan_queries(qlist, plansource->query_string,
+ 							plansource->cursor_options, boundParams);
+ 
++	if (ActiveSnapshotSet() && GetActiveSnapshot()->csnAP)
++		plan_csn = GetActiveSnapshot()->csnSafe;
++
+ 	/* Release snapshot if we got one */
+ 	if (snapshot_set)
+ 		PopActiveSnapshot();
+@@ -1023,6 +1040,7 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
+ 	}
+ 	else
+ 		plan->saved_xmin = InvalidTransactionId;
++	plan->saved_csn = is_transient ? plan_csn : InvalidXLogRecPtr;
+ 	plan->refcount = 0;
+ 	plan->context = plan_context;
+ 	plan->is_oneshot = plansource->is_oneshot;
+diff --git a/src/backend/utils/time/snapmgr.c b/src/backend/utils/time/snapmgr.c
+index a9a4b6e..5295b6b 100644
+--- a/src/backend/utils/time/snapmgr.c
++++ b/src/backend/utils/time/snapmgr.c
+@@ -1883,6 +1883,28 @@ RestoreTransactionSnapshot(Snapshot snapshot, void *source_pgproc)
+ 	SetTransactionSnapshot(snapshot, NULL, InvalidPid, source_pgproc);
+ }
+ 
++/*
++ * Queries must use the same visibility cutoff for partition membership as
++ * for heap rows.  In particular a DETACH marker can be absent from xip[]
++ * and still be too new for an AP reader.  Keep XidInMVCCSnapshot itself
++ * available for callers (e.g. NOTIFY) that require native XID semantics.
++ */
++bool
++XidInQuerySnapshot(TransactionId xid, Snapshot snapshot)
++{
++	XLogRecPtr	csn;
++
++	if (!snapshot->csnAP)
++		return XidInMVCCSnapshot(xid, snapshot);
++	if (TransactionIdPrecedes(xid, snapshot->xmin))
++		return false;
++	if (TransactionIdFollowsOrEquals(xid, snapshot->xmax))
++		return true;
++
++	csn = CsnLookup(xid);
++	return XLogRecPtrIsInvalid(csn) || csn > snapshot->csnSafe;
++}
++
+ /*
+  * XidInMVCCSnapshot
+  *		Is the given XID still-in-progress according to the snapshot?
+diff --git a/src/include/access/csnlog.h b/src/include/access/csnlog.h
+index ae9e51d..7a2fc5a 100644
+--- a/src/include/access/csnlog.h
++++ b/src/include/access/csnlog.h
+@@ -26,6 +26,7 @@ extern void CsnRetire(ProcNumber procno, TransactionId xid);
+ extern void CsnReplay(XLogRecPtr end);
+ extern XLogRecPtr CsnSafe(TimestampTz *oldest, TransactionId *xmin);
+ extern XLogRecPtr CsnTail(void);
++extern void WaitForCsnPrefix(XLogRecPtr target, uint32 wait_event);
+ /* Optional stricter durability boundary, e.g. a Neon Safekeeper quorum. */
+ typedef XLogRecPtr (*csn_durable_lsn_hook_type) (void);
+ extern PGDLLIMPORT csn_durable_lsn_hook_type csn_durable_lsn_hook;
+diff --git a/src/include/catalog/pg_inherits.h b/src/include/catalog/pg_inherits.h
+index b3da78c..6b7833f 100644
+--- a/src/include/catalog/pg_inherits.h
++++ b/src/include/catalog/pg_inherits.h
+@@ -63,5 +63,6 @@ extern bool DeleteInheritsTuple(Oid inhrelid, Oid inhparent,
+ 								bool expect_detach_pending,
+ 								const char *childname);
+ extern bool PartitionHasPendingDetach(Oid partoid);
++extern TransactionId PartitionPendingDetachXid(Oid partoid);
+ 
+ #endif							/* PG_INHERITS_H */
+diff --git a/src/include/utils/plancache.h b/src/include/utils/plancache.h
+index a90dfdf..4234d9c 100644
+--- a/src/include/utils/plancache.h
++++ b/src/include/utils/plancache.h
+@@ -155,6 +155,7 @@ typedef struct CachedPlan
+ 	bool		dependsOnRole;	/* is plan specific to that role? */
+ 	TransactionId saved_xmin;	/* if valid, replan when TransactionXmin
+ 								 * changes from this value */
++	XLogRecPtr	saved_csn;		/* AP cutoff of a transient plan, else invalid */
+ 	int			generation;		/* parent's generation number for this plan */
+ 	int			refcount;		/* count of live references to this struct */
+ 	MemoryContext context;		/* context containing this CachedPlan */
+diff --git a/src/include/utils/snapmgr.h b/src/include/utils/snapmgr.h
+index 9398a84..74bd9eb 100644
+--- a/src/include/utils/snapmgr.h
++++ b/src/include/utils/snapmgr.h
+@@ -114,6 +114,7 @@ extern bool GlobalVisCheckRemovableFullXid(Relation rel, FullTransactionId fxid)
+  * Utility functions for implementing visibility routines in table AMs.
+  */
+ extern bool XidInMVCCSnapshot(TransactionId xid, Snapshot snapshot);
++extern bool XidInQuerySnapshot(TransactionId xid, Snapshot snapshot);
+ 
+ /* Support for catalog timetravel for logical decoding */
+ struct HTAB;

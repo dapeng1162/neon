@@ -55,14 +55,13 @@ postgres-baseline-v17:
 postgres-csn-v17:
 	$(MAKE) BUILD_DIR="$(abspath $(BUILD_DIR))/csn" \
 		POSTGRES_INSTALL_DIR="$(abspath $(POSTGRES_INSTALL_DIR))/csn" \
-		PG_V17_SERIES=series.csn postgres-v17
+		PG_V17_BASELINE= PG_V17_SERIES=series.csn postgres-v17
 	mkdir -p "$(abspath $(BUILD_DIR))/csn/pgxn-v17"
 	$(MAKE) PG_CONFIG="$(abspath $(POSTGRES_INSTALL_DIR))/csn/v17/bin/pg_config" \
 		-C "$(abspath $(BUILD_DIR))/csn/pgxn-v17" \
 		-f "$(ROOT_PROJECT_DIR)pgxn/Makefile" neon_rmgr
 
 # The backend-only checks also work in build containers without a cluster.
-CSN_BUILD := $(abspath $(BUILD_DIR))/csn
 CSN_SRC := $(CSN_BUILD)/postgres-src/v17/src
 CSN_BIN := $(abspath $(POSTGRES_INSTALL_DIR))/csn/v17/bin
 .PHONY: postgres-check-csn-unit-v17 postgres-check-csn-v17
@@ -82,6 +81,7 @@ ifeq ($(UNAME_S),Linux)
 		"$(CSN_BUILD)/v17/src/backend/test-csn-postgres"
 endif
 	python3 "$(ROOT_PROJECT_DIR)pg_patches/v17/tests/csn.py" "$(CSN_BIN)"
+	python3 "$(ROOT_PROJECT_DIR)pg_patches/v17/tests/csn_horizon.py" "$(CSN_BIN)"
 	python3 "$(ROOT_PROJECT_DIR)pg_patches/v17/tests/xid64.py" "$(CSN_BIN)"
 	PG_CONFIG="$(CSN_BIN)/pg_config" "$(CSN_SRC)/test/heapxidbase_wal.sh"
 	PG_CONFIG="$(CSN_BIN)/pg_config" "$(CSN_SRC)/test/logicalrep_xid.sh"

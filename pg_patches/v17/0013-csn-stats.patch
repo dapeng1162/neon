@@ -1,0 +1,409 @@
+diff --git a/src/backend/access/heap/heapxidbase.c b/src/backend/access/heap/heapxidbase.c
+index cae60dc..6ba866d 100644
+--- a/src/backend/access/heap/heapxidbase.c
++++ b/src/backend/access/heap/heapxidbase.c
+@@ -9,6 +9,7 @@
+  */
+ #include "postgres.h"
+ 
++#include "access/csnlog.h"
+ #include "access/heapam_xlog.h"
+ #include "access/heapxidbase.h"
+ #include "access/xlog.h"
+@@ -16,6 +17,7 @@
+ #include "access/xlogutils.h"
+ #include "catalog/pg_am_d.h"
+ #include "miscadmin.h"
++#include "portability/instr_time.h"
+ #include "storage/bufmgr.h"
+ #include "utils/rel.h"
+ 
+@@ -41,13 +43,20 @@ HeapBufferPrepareXid(Relation relation, Buffer buffer, TransactionId xid)
+ 
+ 	if (HeapXidFits(base, xid) || HeapPageWillInit(page))
+ 		return true;
+-	if (!IsBufferCleanupOK(buffer))
+-		return false;
+-	result = HeapPagePlanXidBase(page, xid, &next);
+-	if (result == HEAP_XID_BASE_OK)
+-		result = HeapBufferRebaseXids(relation, buffer, base, next);
++	if (IsBufferCleanupOK(buffer))
++	{
++		result = HeapPagePlanXidBase(page, xid, &next);
++		if (result == HEAP_XID_BASE_OK)
++			result = HeapBufferRebaseXids(relation, buffer, base, next);
++	}
++	else
++		result = HEAP_XID_BASE_BUSY;
+ 	if (result == HEAP_XID_BASE_BUSY || result == HEAP_XID_BASE_NEEDS_FREEZE)
++	{
++		/* This page could not encode the XID.  Callers may fall back. */
++		CsnCount(CSN_BASE_FAILURES, 1);
+ 		return false;
++	}
+ 	if (result != HEAP_XID_BASE_OK)
+ 		HeapXidEncodingError();
+ 	return true;
+@@ -72,6 +81,7 @@ HeapBufferRebaseXids(Relation relation, Buffer buffer,
+ 	HeapXidBaseData bases;
+ 	HeapXidBaseResult result;
+ 	Page		page;
++	instr_time	started;
+ 
+ 	if (!BufferIsValid(buffer) || !RelationIsValid(relation) ||
+ 		relation->rd_rel->relam != HEAP_TABLE_AM_OID)
+@@ -88,6 +98,7 @@ HeapBufferRebaseXids(Relation relation, Buffer buffer,
+ 	if (!HeapPageGetXidBase(page, &bases))
+ 		return HEAP_XID_BASE_INVALID_PAGE;
+ 
++	INSTR_TIME_SET_CURRENT(started);
+ 	START_CRIT_SECTION();
+ 	result = HeapPageRebaseXids(page, old_base, new_base);
+ 	if (result == HEAP_XID_BASE_OK && bases.xid_base != new_base)
+@@ -106,6 +117,15 @@ HeapBufferRebaseXids(Relation relation, Buffer buffer,
+ 		}
+ 	}
+ 	END_CRIT_SECTION();
++	if (result == HEAP_XID_BASE_OK && bases.xid_base != new_base)
++	{
++		instr_time	elapsed;
++
++		INSTR_TIME_SET_CURRENT(elapsed);
++		INSTR_TIME_SUBTRACT(elapsed, started);
++		CsnCount(CSN_BASE_SHIFTS, 1);
++		CsnCount(CSN_BASE_SHIFT_NS, INSTR_TIME_GET_NANOSEC(elapsed));
++	}
+ 	return result;
+ }
+ 
+diff --git a/src/backend/access/heap/pruneheap.c b/src/backend/access/heap/pruneheap.c
+index f10653e..58dd7e1 100644
+--- a/src/backend/access/heap/pruneheap.c
++++ b/src/backend/access/heap/pruneheap.c
+@@ -14,6 +14,7 @@
+  */
+ #include "postgres.h"
+ 
++#include "access/csnlog.h"
+ #include "access/heapam.h"
+ #include "access/heapam_xlog.h"
+ #include "access/htup_details.h"
+@@ -364,6 +365,7 @@ heap_page_prune_and_freeze(Relation relation, Buffer buffer,
+ 	PruneState	prstate;
+ 	HeapTupleData tup;
+ 	bool		do_freeze;
++	bool		base_pressure = false;
+ 	bool		do_prune;
+ 	bool		do_hint;
+ 	bool		hint_bit_fpi;
+@@ -674,7 +676,17 @@ heap_page_prune_and_freeze(Relation relation, Buffer buffer,
+ 	do_freeze = false;
+ 	if (prstate.freeze)
+ 	{
+-		if (prstate.pagefrz.freeze_required)
++		/*
++		 * Free up the short-XID window on a page already behind the
++		 * vacuum horizon.  Use only freeze plans proven safe by the
++		 * normal OldestXmin machinery, with the usual WAL and checks.
++		 */
++		base_pressure = prstate.nfrozen > 0 &&
++			cutoffs->OldestXmin > HeapPageXidBase(page) &&
++			!HeapXidFits(HeapPageXidBase(page), cutoffs->OldestXmin);
++		if (base_pressure)
++			do_freeze = true;
++		else if (prstate.pagefrz.freeze_required)
+ 		{
+ 			/*
+ 			 * heap_prepare_freeze_tuple indicated that at least one XID/MXID
+@@ -847,6 +859,9 @@ heap_page_prune_and_freeze(Relation relation, Buffer buffer,
+ 
+ 	END_CRIT_SECTION();
+ 
++	if (base_pressure)
++		CsnCount(CSN_BASE_FREEZES, 1);
++
+ 	/* Copy information back for caller */
+ 	presult->ndeleted = prstate.ndeleted;
+ 	presult->nnewlpdead = prstate.ndead;
+diff --git a/src/backend/access/transam/csnlog.c b/src/backend/access/transam/csnlog.c
+index 7a70703..2b6108c 100644
+--- a/src/backend/access/transam/csnlog.c
++++ b/src/backend/access/transam/csnlog.c
+@@ -20,6 +20,19 @@
+ #define CSN_BUFFERS 128
+ 
+ static SlruCtlData CsnCtl;
++static pg_atomic_uint64 *counters;
++
++void
++CsnCount(CsnCounter counter, uint64 delta)
++{
++	pg_atomic_fetch_add_u64(&counters[counter], delta);
++}
++
++uint64
++CsnReadCounter(CsnCounter counter)
++{
++	return pg_atomic_read_u64(&counters[counter]);
++}
+ 
+ static bool
+ CsnPagePrecedes(int64 a, int64 b)
+@@ -30,12 +43,22 @@ CsnPagePrecedes(int64 a, int64 b)
+ Size
+ CsnShmemSize(void)
+ {
+-	return SimpleLruShmemSize(CSN_BUFFERS, 1);
++	return add_size(SimpleLruShmemSize(CSN_BUFFERS, 1),
++					CSN_NCOUNTERS * sizeof(pg_atomic_uint64));
+ }
+ 
+ void
+ CsnShmemInit(void)
+ {
++	bool		found;
++
++	counters = ShmemInitStruct("CSN counters",
++							   CSN_NCOUNTERS * sizeof(pg_atomic_uint64), &found);
++	if (!found)
++	{
++		for (int i = 0; i < CSN_NCOUNTERS; i++)
++			pg_atomic_init_u64(&counters[i], 0);
++	}
+ 	CsnCtl.PagePrecedes = CsnPagePrecedes;
+ 	SimpleLruInit(&CsnCtl, "commit sequence", CSN_BUFFERS, 1, "pg_csnlog",
+ 				  LWTRANCHE_CSN_BUFFER, LWTRANCHE_CSN_SLRU, SYNC_HANDLER_CSN, true);
+diff --git a/src/backend/access/transam/slru.c b/src/backend/access/transam/slru.c
+index 824b902..491fde0 100644
+--- a/src/backend/access/transam/slru.c
++++ b/src/backend/access/transam/slru.c
+@@ -62,6 +62,7 @@
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++#include "access/csnlog.h"
+ #include "access/slru.h"
+ #include "access/transam.h"
+ #include "access/xlog.h"
+@@ -840,6 +841,8 @@ SimpleLruDownloadSegment(SlruCtl ctl, int64 pageno, const char *path)
+ 		slru_errno = errno;
+ 		return SLRU_DOWNLOAD_ERROR;
+ 	}
++	if (ctl->sync_handler == SYNC_HANDLER_CSN)
++		CsnCount(CSN_REMOTE_READS, 1);
+ 	return fd;
+ }
+ 
+diff --git a/src/backend/access/transam/xlog.c b/src/backend/access/transam/xlog.c
+index aa5f851..d407a17 100644
+--- a/src/backend/access/transam/xlog.c
++++ b/src/backend/access/transam/xlog.c
+@@ -4928,6 +4928,7 @@ typedef struct CsnProgress
+ {
+ 	pg_atomic_uint64 tail;
+ 	pg_atomic_uint64 observed;
++	uint64		retired;		/* highest completed end, under ProcArrayLock */
+ 	pg_atomic_uint64 published;		/* captured at the checkpoint redo boundary */
+ 	pg_atomic_uint64 durable;		/* announced and acknowledged */
+ 	CsnCohort	old;
+@@ -4982,6 +4983,7 @@ CsnRetire(ProcNumber procno, TransactionId xid)
+ 	Assert(LWLockHeldByMeInMode(ProcArrayLock, LW_EXCLUSIVE));
+ 	if (end == 0)
+ 		return;
++	progress->retired = Max(progress->retired, end);
+ 	observed = pg_atomic_read_u64(&progress->observed);
+ 	if (progress->old.last <= observed)
+ 	{
+@@ -4998,10 +5000,11 @@ CsnRetire(ProcNumber procno, TransactionId xid)
+ 	pg_atomic_write_u64(&slot->end, 0);
+ }
+ 
+-XLogRecPtr
+-CsnSafe(TimestampTz *oldest, TransactionId *xmin)
++static inline XLogRecPtr
++CsnSample(TimestampTz *oldest, TransactionId *xmin, CsnProgressStats *stats)
+ {
+-	uint64		safe = pg_atomic_read_u64(&progress->tail);
++	uint64		tail = pg_atomic_read_u64(&progress->tail);
++	uint64		safe = tail;
+ 	TimestampTz started = 0;
+ 
+ 	Assert(LWLockHeldByMe(ProcArrayLock));
+@@ -5017,6 +5020,18 @@ CsnSafe(TimestampTz *oldest, TransactionId *xmin)
+ 		{
+ 			CsnSlot    *slot = &progress->slots[i * 64 + pg_rightmost_one_pos64(mask)];
+ 
++			/* A new reservation may race with us, retirement cannot. */
++			if (stats)
++			{
++				uint64		end = pg_atomic_read_u64(&slot->end);
++
++				if (end <= tail)
++				{
++					stats->inflight++;
++					if (end < progress->retired)
++						stats->holes++;
++				}
++			}
+ 			if (slot->previous < safe)
+ 			{
+ 				safe = slot->previous;
+@@ -5038,6 +5053,24 @@ CsnSafe(TimestampTz *oldest, TransactionId *xmin)
+ 	return XLogBytePosToEndRecPtr(safe);
+ }
+ 
++XLogRecPtr
++CsnSafe(TimestampTz *oldest, TransactionId *xmin)
++{
++	return CsnSample(oldest, xmin, NULL);
++}
++
++void
++CsnReadProgress(CsnProgressStats *stats)
++{
++	memset(stats, 0, sizeof(*stats));
++	LWLockAcquire(ProcArrayLock, LW_SHARED);
++	stats->safe = CsnSample(&stats->oldest, NULL, stats);
++	stats->maxPublished = XLogBytePosToEndRecPtr(progress->retired);
++	stats->durable = CsnDurablePublication();
++	LWLockRelease(ProcArrayLock);
++	Assert(stats->safe <= stats->maxPublished);
++}
++
+ XLogRecPtr
+ CsnTail(void)
+ {
+@@ -5047,8 +5080,10 @@ CsnTail(void)
+ void
+ CsnReplay(XLogRecPtr end)
+ {
++	/* Startup owns the state exclusively or holds ProcArrayLock. */
++	progress->retired = XLogRecPtrToBytePos(end);
+ 	pg_write_barrier();
+-	pg_atomic_write_u64(&progress->tail, XLogRecPtrToBytePos(end));
++	pg_atomic_write_u64(&progress->tail, progress->retired);
+ }
+ 
+ XLogRecPtr
+diff --git a/src/backend/utils/adt/xid8funcs.c b/src/backend/utils/adt/xid8funcs.c
+index cab1921..135f88c 100644
+--- a/src/backend/utils/adt/xid8funcs.c
++++ b/src/backend/utils/adt/xid8funcs.c
+@@ -750,3 +750,47 @@ pg_snapshot_csn(PG_FUNCTION_ARGS)
+ 		PG_RETURN_NULL();
+ 	PG_RETURN_LSN(snapshot->csnSafe);
+ }
++
++/*
++ * Report full-width XIDs and LSNs.  A reservation is a hole once a later
++ * COMMIT retires.  While there is no such successor the safe prefix has
++ * no lag, though the in-flight reservation's age can already be nonzero.
++ */
++Datum
++pg_csn_stats(PG_FUNCTION_ARGS)
++{
++	TupleDesc	tupdesc;
++	Datum		values[16];
++	bool		nulls[16] = {false};
++	CsnProgressStats stats;
++	uint64		last;
++	uint64		lag;
++	double		age;
++
++	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
++		elog(ERROR, "return type must be a row type");
++
++	last = U64FromFullTransactionId(ReadNextFullTransactionId()) - 1;
++	CsnReadProgress(&stats);
++	lag = stats.maxPublished - stats.safe;
++	age = stats.oldest ? (GetCurrentTimestamp() - stats.oldest) / 1000000.0 : 0;
++	age = Max(0.0, age);
++
++	values[0] = FullTransactionIdGetDatum(FullTransactionIdFromU64(last));
++	values[1] = Int64GetDatum(CsnReadCounter(CSN_BASE_SHIFTS));
++	values[2] = Float8GetDatum(CsnReadCounter(CSN_BASE_SHIFT_NS) / 1e9);
++	values[3] = Int64GetDatum(CsnReadCounter(CSN_BASE_FREEZES));
++	values[4] = Int64GetDatum(CsnReadCounter(CSN_BASE_FAILURES));
++	values[5] = LSNGetDatum(stats.safe);
++	values[6] = LSNGetDatum(stats.maxPublished);
++	values[7] = Int64GetDatum(stats.inflight);
++	values[8] = Int64GetDatum(stats.holes);
++	values[9] = Float8GetDatum(age);
++	values[10] = Float8GetDatum(lag ? age : 0);
++	values[11] = Int64GetDatum(lag);
++	values[12] = Int64GetDatum(CsnReadCounter(CSN_VISIBILITY_MISMATCHES));
++	values[13] = Int64GetDatum(CsnReadCounter(CSN_REMOTE_READS));
++	values[14] = Int64GetDatum(CsnReadCounter(CSN_VISIBILITY_CHECKS));
++	values[15] = LSNGetDatum(stats.durable);
++	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
++}
+diff --git a/src/include/access/csnlog.h b/src/include/access/csnlog.h
+index 7a2fc5a..c232451 100644
+--- a/src/include/access/csnlog.h
++++ b/src/include/access/csnlog.h
+@@ -8,6 +8,35 @@
+ #include "storage/procnumber.h"
+ #include "storage/sync.h"
+ 
++/*
++ * Counters are shared within a postmaster lifetime.  Keep monitoring off
++ * the tuple hot path except when the operator explicitly enables verify.
++ */
++typedef enum CsnCounter
++{
++	CSN_BASE_SHIFTS,
++	CSN_BASE_SHIFT_NS,
++	CSN_BASE_FREEZES,
++	CSN_BASE_FAILURES,
++	CSN_VISIBILITY_MISMATCHES,
++	CSN_REMOTE_READS,
++	CSN_VISIBILITY_CHECKS,
++	CSN_NCOUNTERS
++} CsnCounter;
++
++typedef struct CsnProgressStats
++{
++	XLogRecPtr	safe;
++	XLogRecPtr	maxPublished;
++	XLogRecPtr	durable;
++	TimestampTz oldest;
++	int			inflight;
++	int			holes;
++} CsnProgressStats;
++
++extern void CsnCount(CsnCounter counter, uint64 delta);
++extern uint64 CsnReadCounter(CsnCounter counter);
++extern void CsnReadProgress(CsnProgressStats *stats);
+ extern bool csn_read_safe;
+ extern Size CsnShmemSize(void);
+ extern void CsnShmemInit(void);
+diff --git a/src/include/catalog/catversion.h b/src/include/catalog/catversion.h
+index c47ad0c..d9824ae 100644
+--- a/src/include/catalog/catversion.h
++++ b/src/include/catalog/catversion.h
+@@ -57,6 +57,6 @@
+  */
+ 
+ /*							yyyymmddN */
+-#define CATALOG_VERSION_NO	202406284
++#define CATALOG_VERSION_NO	202406285
+ 
+ #endif
+diff --git a/src/include/catalog/pg_proc.dat b/src/include/catalog/pg_proc.dat
+index 03b0d57..00b5710 100644
+--- a/src/include/catalog/pg_proc.dat
++++ b/src/include/catalog/pg_proc.dat
+@@ -12185,6 +12185,13 @@
+   proargnames => '{summarized_tli,summarized_lsn,pending_lsn,summarizer_pid}',
+   prosrc => 'pg_get_wal_summarizer_state' },
+ 
++{ oid => '8905', descr => 'XID base and commit sequence diagnostics since postmaster start',
++  proname => 'pg_csn_stats', provolatile => 'v', prorettype => 'record',
++  proargtypes => '',
++  proallargtypes => '{xid8,int8,float8,int8,int8,pg_lsn,pg_lsn,int8,int8,float8,float8,int8,int8,int8,int8,pg_lsn}',
++  proargmodes => '{o,o,o,o,o,o,o,o,o,o,o,o,o,o,o,o}',
++  proargnames => '{xid64_current,heap_xid_base_shift_total,heap_xid_base_shift_seconds,heap_xid_base_freeze_total,heap_xid_base_failure_total,csn_safe_lsn,csn_max_published_lsn,csn_inflight_count,csn_hole_count,csn_oldest_hole_seconds,csn_safe_lag_seconds,csn_safe_lag_bytes,csn_visibility_mismatch_total,csnlog_remote_reads_total,csn_visibility_checks_total,csn_durable_lsn}',
++  prosrc => 'pg_csn_stats' },
+ { oid => '8904', descr => 'last writer announcement of a durable, hole-free commit prefix',
+   proname => 'pg_published_csn', provolatile => 'v', prorettype => 'pg_lsn',
+   proargtypes => '', prosrc => 'pg_published_csn' },

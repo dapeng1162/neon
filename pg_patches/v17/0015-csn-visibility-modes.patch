@@ -1,0 +1,153 @@
+diff --git a/src/backend/access/heap/heapam_visibility.c b/src/backend/access/heap/heapam_visibility.c
+index 41a1459..2b417f3 100644
+--- a/src/backend/access/heap/heapam_visibility.c
++++ b/src/backend/access/heap/heapam_visibility.c
+@@ -936,34 +936,78 @@ HeapTupleSatisfiesDirty(HeapTuple htup, Snapshot snapshot,
+ 	return false;				/* updated by other */
+ }
+ 
++int			csn_visibility = CSN_VISIBILITY_CSN;
++
+ /*
+- * The caller still checks the current transaction, command IDs, lock-only
+- * xmax, MultiXacts and CLOG abort status. Bounds avoid SLRU access for
+- * frozen history and transactions assigned after snapshot acquisition.
+- *
+- * AP uses a single immutable end LSN. TP sees published commits beyond a
+- * hole while preserving the original PG snapshot for that interval. The
+- * XID arrays also disambiguate ongoing and aborted transactions with no CSN.
++ * The caller handles the current transaction, command IDs, lock-only xmax,
++ * MultiXacts and CLOG checks before setting commit hints.  A zero CSN has
++ * no published commit and must remain invisible even when CLOG was already
++ * set by a transaction between WAL flush and CSN publication.
+  */
+ static inline bool
+ HeapXidInSnapshot(TransactionId xid, Snapshot snapshot)
+ {
+ 	XLogRecPtr	csn;
++	bool		invisible;
+ 
+-	if (snapshot->csnAP || !snapshot->csnRead || snapshot->takenDuringRecovery)
++	/* AP never changes semantics on a mode switch. */
++	if (snapshot->csnAP)
+ 		return XidInQuerySnapshot(xid, snapshot);
++	if (csn_visibility == CSN_VISIBILITY_LEGACY || !snapshot->csnRead)
++		return XidInMVCCSnapshot(xid, snapshot);
++
++	/* These bounds are common to both algorithms. */
+ 	if (TransactionIdPrecedes(xid, snapshot->xmin))
+ 		return false;
+ 	if (TransactionIdFollowsOrEquals(xid, snapshot->xmax))
+ 		return true;
++
+ 	csn = CsnLookup(xid);
+-	if (!csn)
+-		return XidInMVCCSnapshot(xid, snapshot);
+-	if (csn <= snapshot->csnSafe)
++	invisible = XLogRecPtrIsInvalid(csn) || csn > snapshot->csnRead;
++	if (!invisible && csn > snapshot->csnSafe)
++	{
++		for (uint32 i = 0; i < snapshot->csnHoleCount; i++)
++		{
++			if (csn == snapshot->csnHoles[i])
++			{
++				invisible = true;
++				break;
++			}
++		}
++	}
++
++	if (unlikely(csn_visibility == CSN_VISIBILITY_VERIFY))
++	{
++		bool		native = XidInMVCCSnapshot(xid, snapshot);
++
++		/*
++		 * Aborted XIDs can be absent from the XID arrays.  They have no
++		 * CSN and native MVCC also hides them after the CLOG test.  Only
++		 * consult CLOG for missing CSNs after checking the original xip,
++		 * as it can already say committed for a still-running transaction.
++		 */
++		if (!native && XLogRecPtrIsInvalid(csn))
++			native = !TransactionIdDidCommit(xid);
++		CsnCount(CSN_VISIBILITY_CHECKS, 1);
++		if (unlikely(native != invisible))
++		{
++			CsnCount(CSN_VISIBILITY_MISMATCHES, 1);
++			ereport(ERROR,
++					(errcode(ERRCODE_DATA_CORRUPTED),
++					 errmsg("commit sequence visibility mismatch for transaction " UINT64_FORMAT, xid),
++					 errdetail("Commit %X/%X, safe %X/%X, read %X/%X, exceptions %u.",
++							   LSN_FORMAT_ARGS(csn), LSN_FORMAT_ARGS(snapshot->csnSafe),
++							   LSN_FORMAT_ARGS(snapshot->csnRead), snapshot->csnHoleCount)));
++		}
++	}
++	/*
++	 * Distinguish a known abort from a running transaction so the caller
++	 * can set abort hint bits and kill dead index entries.  A CLOG commit
++	 * alone is never enough to make a missing CSN visible.
++	 */
++	if (XLogRecPtrIsInvalid(csn) && TransactionIdDidAbort(xid))
+ 		return false;
+-	if (csn > snapshot->csnRead)
+-		return true;
+-	return XidInMVCCSnapshot(xid, snapshot);
++	return invisible;
+ }
+ 
+ /*
+diff --git a/src/backend/utils/misc/guc_tables.c b/src/backend/utils/misc/guc_tables.c
+index 496ea7d..7ecae31 100644
+--- a/src/backend/utils/misc/guc_tables.c
++++ b/src/backend/utils/misc/guc_tables.c
+@@ -223,6 +223,13 @@ static const struct config_enum_entry isolation_level_options[] = {
+ 	{NULL, 0}
+ };
+ 
++static const struct config_enum_entry csn_visibility_options[] = {
++	{"legacy", CSN_VISIBILITY_LEGACY, false},
++	{"verify", CSN_VISIBILITY_VERIFY, false},
++	{"csn", CSN_VISIBILITY_CSN, false},
++	{NULL, 0, false}
++};
++
+ static const struct config_enum_entry session_replication_role_options[] = {
+ 	{"origin", SESSION_REPLICATION_ROLE_ORIGIN, false},
+ 	{"replica", SESSION_REPLICATION_ROLE_REPLICA, false},
+@@ -4873,6 +4880,18 @@ struct config_enum ConfigureNamesEnum[] =
+ 		NULL, NULL, NULL
+ 	},
+ 
++	{
++		{"csn_visibility", PGC_USERSET, CLIENT_CONN_STATEMENT,
++			gettext_noop("Selects the transaction visibility algorithm for MVCC reads."),
++			gettext_noop("Verify compares commit sequence and XID visibility. "
++						 "Safe read-only snapshots always use the contiguous prefix."),
++			GUC_NOT_IN_SAMPLE
++		},
++		&csn_visibility,
++		CSN_VISIBILITY_CSN, csn_visibility_options,
++		NULL, NULL, NULL
++	},
++
+ 	{
+ 		{"default_toast_compression", PGC_USERSET, CLIENT_CONN_STATEMENT,
+ 			gettext_noop("Sets the default compression method for compressible values."),
+diff --git a/src/include/access/csnlog.h b/src/include/access/csnlog.h
+index 41fb8d3..c6c6299 100644
+--- a/src/include/access/csnlog.h
++++ b/src/include/access/csnlog.h
+@@ -37,6 +37,14 @@ typedef struct CsnProgressStats
+ extern void CsnCount(CsnCounter counter, uint64 delta);
+ extern uint64 CsnReadCounter(CsnCounter counter);
+ extern void CsnReadProgress(CsnProgressStats *stats);
++typedef enum CsnVisibilityMode
++{
++	CSN_VISIBILITY_LEGACY,
++	CSN_VISIBILITY_VERIFY,
++	CSN_VISIBILITY_CSN
++} CsnVisibilityMode;
++
++extern int	csn_visibility;
+ extern bool csn_read_safe;
+ extern Size CsnShmemSize(void);
+ extern void CsnShmemInit(void);

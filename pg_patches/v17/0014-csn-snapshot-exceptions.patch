@@ -1,0 +1,389 @@
+diff --git a/src/backend/access/transam/xlog.c b/src/backend/access/transam/xlog.c
+index d407a17..f272913 100644
+--- a/src/backend/access/transam/xlog.c
++++ b/src/backend/access/transam/xlog.c
+@@ -5001,7 +5001,8 @@ CsnRetire(ProcNumber procno, TransactionId xid)
+ }
+ 
+ static inline XLogRecPtr
+-CsnSample(TimestampTz *oldest, TransactionId *xmin, CsnProgressStats *stats)
++CsnSample(TimestampTz *oldest, TransactionId *xmin,
++		  CsnProgressStats *stats, Snapshot snapshot)
+ {
+ 	uint64		tail = pg_atomic_read_u64(&progress->tail);
+ 	uint64		safe = tail;
+@@ -5021,15 +5022,27 @@ CsnSample(TimestampTz *oldest, TransactionId *xmin, CsnProgressStats *stats)
+ 			CsnSlot    *slot = &progress->slots[i * 64 + pg_rightmost_one_pos64(mask)];
+ 
+ 			/* A new reservation may race with us, retirement cannot. */
+-			if (stats)
++			if (stats || snapshot)
+ 			{
+ 				uint64		end = pg_atomic_read_u64(&slot->end);
+ 
+-				if (end <= tail)
+-				{
++				Assert(end > 0);
++				if (stats && end <= tail)
+ 					stats->inflight++;
+-					if (end < progress->retired)
++				/*
++				 * A later reservation is necessarily beyond retired.  Do
++				 * not include those slots in the immutable exception list.
++				 */
++				if (end < progress->retired)
++				{
++					if (stats)
+ 						stats->holes++;
++					if (snapshot)
++					{
++						Assert(snapshot->csnHoleCount < CSN_SLOT_COUNT);
++						snapshot->csnHoles[snapshot->csnHoleCount++] =
++							XLogBytePosToEndRecPtr(end);
++					}
+ 				}
+ 			}
+ 			if (slot->previous < safe)
+@@ -5056,7 +5069,29 @@ CsnSample(TimestampTz *oldest, TransactionId *xmin, CsnProgressStats *stats)
+ XLogRecPtr
+ CsnSafe(TimestampTz *oldest, TransactionId *xmin)
+ {
+-	return CsnSample(oldest, xmin, NULL);
++	return CsnSample(oldest, xmin, NULL, NULL);
++}
++
++int
++CsnMaxHoles(void)
++{
++	return CSN_SLOT_COUNT;
++}
++
++/*
++ * ProcArrayLock stabilizes the retirement frontier and prevents slot reuse.
++ * A concurrent WAL reservation publishes its active bit before tail and
++ * cannot have retired yet.  A snapshot copied across sessions must carry
++ * exactly this list, even when all those commits have since completed.
++ */
++void
++CsnGetSnapshot(Snapshot snapshot, TransactionId *xmin)
++{
++	snapshot->csnHoleCount = 0;
++	snapshot->csnSafe = CsnSample(NULL, xmin, NULL, snapshot);
++	snapshot->csnRead = XLogBytePosToEndRecPtr(progress->retired);
++	Assert(snapshot->csnSafe <= snapshot->csnRead);
++	Assert((snapshot->csnSafe < snapshot->csnRead) == (snapshot->csnHoleCount > 0));
+ }
+ 
+ void
+@@ -5064,7 +5099,7 @@ CsnReadProgress(CsnProgressStats *stats)
+ {
+ 	memset(stats, 0, sizeof(*stats));
+ 	LWLockAcquire(ProcArrayLock, LW_SHARED);
+-	stats->safe = CsnSample(&stats->oldest, NULL, stats);
++	stats->safe = CsnSample(&stats->oldest, NULL, stats, NULL);
+ 	stats->maxPublished = XLogBytePosToEndRecPtr(progress->retired);
+ 	stats->durable = CsnDurablePublication();
+ 	LWLockRelease(ProcArrayLock);
+diff --git a/src/backend/storage/ipc/procarray.c b/src/backend/storage/ipc/procarray.c
+index 76b6f4a..012eba8 100644
+--- a/src/backend/storage/ipc/procarray.c
++++ b/src/backend/storage/ipc/procarray.c
+@@ -2224,11 +2224,13 @@ GetSnapshotData(Snapshot snapshot)
+ 		 * we are in recovery, see later comments.
+ 		 */
+ 		snapshot->xip = (TransactionId *)
+-			malloc(GetMaxSnapshotXidCount() * sizeof(TransactionId));
++			malloc(add_size(mul_size(GetMaxSnapshotXidCount(), sizeof(TransactionId)),
++							mul_size(CsnMaxHoles(), sizeof(XLogRecPtr))));
+ 		if (snapshot->xip == NULL)
+ 			ereport(ERROR,
+ 					(errcode(ERRCODE_OUT_OF_MEMORY),
+ 					 errmsg("out of memory")));
++		snapshot->csnHoles = (XLogRecPtr *) (snapshot->xip + GetMaxSnapshotXidCount());
+ 		Assert(snapshot->subxip == NULL);
+ 		snapshot->subxip = (TransactionId *)
+ 			malloc(GetMaxSnapshotSubxidCount() * sizeof(TransactionId));
+@@ -2244,7 +2246,12 @@ GetSnapshotData(Snapshot snapshot)
+ 	 */
+ 	LWLockAcquire(ProcArrayLock, LW_SHARED);
+ 
+-	/* Cached snapshots may have been used for a previous AP transaction. */
++	/*
++	 * Reuse preserves the CSN boundary and holes.  Any COMMIT retirement
++	 * increments xactCompletionCount under this same lock, and a new
++	 * reservation alone cannot change either the prefix or retired bound.
++	 * A previous transaction may have used this storage for AP.
++	 */
+ 	snapshot->csnAP = false;
+ 	if (GetSnapshotDataReuse(snapshot))
+ 	{
+@@ -2431,11 +2438,9 @@ GetSnapshotData(Snapshot snapshot)
+ 	 * from xmax so the TEMP cutoff excludes unrelated running XIDs.
+ 	 */
+ 	temp_xmin = xmax;
+-	snapshot->csnSafe = CsnSafe(NULL, &temp_xmin);
++	CsnGetSnapshot(snapshot, &temp_xmin);
+ 	xmin = TransactionIdOlder(xmin, temp_xmin);
+ 	temp_xmin = TempRelXmin(temp_xmin, myxid);
+-	snapshot->csnRead = CsnTail();
+-	snapshot->csnAP = false;
+ 
+ 	if (!TransactionIdIsValid(MyProc->xmin))
+ 		MyProc->xmin = TransactionXmin = xmin;
+diff --git a/src/backend/utils/time/snapmgr.c b/src/backend/utils/time/snapmgr.c
+index 5295b6b..812b914 100644
+--- a/src/backend/utils/time/snapmgr.c
++++ b/src/backend/utils/time/snapmgr.c
+@@ -205,6 +205,7 @@ typedef struct SerializedSnapshotData
+ 	XLogRecPtr	lsn;
+ 	XLogRecPtr	csnSafe;
+ 	XLogRecPtr	csnRead;
++	uint32		csnHoleCount;
+ 	bool		csnAP;
+ } SerializedSnapshotData;
+ 
+@@ -540,6 +541,11 @@ SetTransactionSnapshot(Snapshot sourcesnap, VirtualTransactionId *sourcevxid,
+ 	CurrentSnapshot->csnSafe = sourcesnap->csnSafe;
+ 	CurrentSnapshot->csnRead = sourcesnap->csnRead;
+ 	CurrentSnapshot->csnAP = sourcesnap->csnAP;
++	CurrentSnapshot->csnHoleCount = sourcesnap->csnHoleCount;
++	Assert(sourcesnap->csnHoleCount <= CsnMaxHoles());
++	if (sourcesnap->csnHoleCount > 0)
++		memcpy(CurrentSnapshot->csnHoles, sourcesnap->csnHoles,
++			   sourcesnap->csnHoleCount * sizeof(XLogRecPtr));
+ 
+ 	/*
+ 	 * Now we have to fix what GetSnapshotData did with MyProc->xmin and
+@@ -600,7 +606,9 @@ CopySnapshot(Snapshot snapshot)
+ {
+ 	Snapshot	newsnap;
+ 	Size		subxipoff;
++	Size		holeoff;
+ 	Size		size;
++	uint32		ncsn;
+ 
+ 	Assert(snapshot != InvalidSnapshot);
+ 
+@@ -610,6 +618,10 @@ CopySnapshot(Snapshot snapshot)
+ 	if (snapshot->subxcnt > 0)
+ 		size += snapshot->subxcnt * sizeof(TransactionId);
+ 
++	/* Only TP needs a copy of the outstanding end positions. */
++	ncsn = snapshot->csnAP ? 0 : snapshot->csnHoleCount;
++	holeoff = size;
++	size = add_size(size, mul_size(ncsn, sizeof(XLogRecPtr)));
+ 	newsnap = (Snapshot) MemoryContextAlloc(TopTransactionContext, size);
+ 	memcpy(newsnap, snapshot, sizeof(SnapshotData));
+ 
+@@ -644,6 +656,14 @@ CopySnapshot(Snapshot snapshot)
+ 	else
+ 		newsnap->subxip = NULL;
+ 
++	newsnap->csnHoleCount = ncsn;
++	newsnap->csnHoles = NULL;
++	if (ncsn > 0)
++	{
++		newsnap->csnHoles = (XLogRecPtr *) ((char *) newsnap + holeoff);
++		memcpy(newsnap->csnHoles, snapshot->csnHoles, ncsn * sizeof(XLogRecPtr));
++	}
++
+ 	return newsnap;
+ }
+ 
+@@ -1250,6 +1270,11 @@ ExportSnapshot(Snapshot snapshot)
+ 			appendStringInfo(&buf, "sxp:" UINT64_FORMAT "\n", children[i]);
+ 	}
+ 	appendStringInfo(&buf, "rec:%u\n", snapshot->takenDuringRecovery);
++	appendStringInfo(&buf, "safe:" UINT64_FORMAT "\n", snapshot->csnSafe);
++	appendStringInfo(&buf, "read:" UINT64_FORMAT "\n", snapshot->csnRead);
++	appendStringInfo(&buf, "ncsn:%u\n", snapshot->csnHoleCount);
++	for (i = 0; i < snapshot->csnHoleCount; i++)
++		appendStringInfo(&buf, "hole:" UINT64_FORMAT "\n", snapshot->csnHoles[i]);
+ 
+ 	/*
+ 	 * Now write the text representation into a file.  We first write to a
+@@ -1338,12 +1363,12 @@ parseIntFromText(const char *prefix, char **s, const char *filename)
+ 	return val;
+ }
+ 
+-static TransactionId
+-parseXidFromText(const char *prefix, char **s, const char *filename)
++static uint64
++parseU64FromText(const char *prefix, char **s, const char *filename)
+ {
+ 	char	   *ptr = *s;
+ 	int			prefixlen = strlen(prefix);
+-	TransactionId val;
++	uint64		val;
+ 
+ 	if (strncmp(ptr, prefix, prefixlen) != 0)
+ 		ereport(ERROR,
+@@ -1486,15 +1511,14 @@ ImportSnapshot(const char *idstr)
+ 
+ 	parseVxidFromText("vxid:", &filebuf, path, &src_vxid);
+ 	src_pid = parseIntFromText("pid:", &filebuf, path);
+-	/* we abuse parseXidFromText a bit here ... */
+-	src_dbid = parseXidFromText("dbid:", &filebuf, path);
++	src_dbid = parseU64FromText("dbid:", &filebuf, path);
+ 	src_isolevel = parseIntFromText("iso:", &filebuf, path);
+ 	src_readonly = parseIntFromText("ro:", &filebuf, path);
+ 
+ 	snapshot.snapshot_type = SNAPSHOT_MVCC;
+ 
+-	snapshot.xmin = parseXidFromText("xmin:", &filebuf, path);
+-	snapshot.xmax = parseXidFromText("xmax:", &filebuf, path);
++	snapshot.xmin = parseU64FromText("xmin:", &filebuf, path);
++	snapshot.xmax = parseU64FromText("xmax:", &filebuf, path);
+ 
+ 	snapshot.xcnt = xcnt = parseIntFromText("xcnt:", &filebuf, path);
+ 
+@@ -1506,7 +1530,7 @@ ImportSnapshot(const char *idstr)
+ 
+ 	snapshot.xip = (TransactionId *) palloc(xcnt * sizeof(TransactionId));
+ 	for (i = 0; i < xcnt; i++)
+-		snapshot.xip[i] = parseXidFromText("xip:", &filebuf, path);
++		snapshot.xip[i] = parseU64FromText("xip:", &filebuf, path);
+ 
+ 	snapshot.suboverflowed = parseIntFromText("sof:", &filebuf, path);
+ 
+@@ -1522,7 +1546,7 @@ ImportSnapshot(const char *idstr)
+ 
+ 		snapshot.subxip = (TransactionId *) palloc(xcnt * sizeof(TransactionId));
+ 		for (i = 0; i < xcnt; i++)
+-			snapshot.subxip[i] = parseXidFromText("sxp:", &filebuf, path);
++			snapshot.subxip[i] = parseU64FromText("sxp:", &filebuf, path);
+ 	}
+ 	else
+ 	{
+@@ -1531,6 +1555,28 @@ ImportSnapshot(const char *idstr)
+ 	}
+ 
+ 	snapshot.takenDuringRecovery = parseIntFromText("rec:", &filebuf, path);
++	snapshot.csnSafe = parseU64FromText("safe:", &filebuf, path);
++	snapshot.csnRead = parseU64FromText("read:", &filebuf, path);
++	xcnt = parseIntFromText("ncsn:", &filebuf, path);
++	if (xcnt < 0 || xcnt > CsnMaxHoles() ||
++		snapshot.csnSafe > snapshot.csnRead ||
++		((snapshot.csnSafe < snapshot.csnRead) != (xcnt > 0)))
++		ereport(ERROR,
++				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
++				 errmsg("invalid snapshot data in file \"%s\"", path)));
++	snapshot.csnHoleCount = xcnt;
++	if (xcnt > 0)
++		snapshot.csnHoles = palloc_array(XLogRecPtr, xcnt);
++	for (i = 0; i < xcnt; i++)
++	{
++		XLogRecPtr	end = parseU64FromText("hole:", &filebuf, path);
++
++		if (end <= snapshot.csnSafe || end >= snapshot.csnRead)
++			ereport(ERROR,
++					(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
++					 errmsg("invalid snapshot data in file \"%s\"", path)));
++		snapshot.csnHoles[i] = end;
++	}
+ 
+ 	/*
+ 	 * Do some additional sanity checking, just to protect ourselves.  We
+@@ -1739,6 +1785,8 @@ EstimateSnapshotSpace(Snapshot snapshot)
+ 		size = add_size(size,
+ 						mul_size(snapshot->subxcnt, sizeof(TransactionId)));
+ 
++	if (!snapshot->csnAP)
++		size = add_size(size, mul_size(snapshot->csnHoleCount, sizeof(XLogRecPtr)));
+ 	return size;
+ }
+ 
+@@ -1764,6 +1812,7 @@ SerializeSnapshot(Snapshot snapshot, char *start_address)
+ 	serialized_snapshot.csnSafe = snapshot->csnSafe;
+ 	serialized_snapshot.csnRead = snapshot->csnRead;
+ 	serialized_snapshot.csnAP = snapshot->csnAP;
++	serialized_snapshot.csnHoleCount = snapshot->csnAP ? 0 : snapshot->csnHoleCount;
+ 	serialized_snapshot.curcid = snapshot->curcid;
+ 	serialized_snapshot.whenTaken = snapshot->whenTaken;
+ 	serialized_snapshot.lsn = snapshot->lsn;
+@@ -1800,6 +1849,14 @@ SerializeSnapshot(Snapshot snapshot, char *start_address)
+ 		memcpy((TransactionId *) (start_address + subxipoff),
+ 			   snapshot->subxip, snapshot->subxcnt * sizeof(TransactionId));
+ 	}
++	if (serialized_snapshot.csnHoleCount > 0)
++	{
++		Size		holeoff = sizeof(SerializedSnapshotData) +
++			(serialized_snapshot.xcnt + serialized_snapshot.subxcnt) * sizeof(TransactionId);
++
++		memcpy(start_address + holeoff, snapshot->csnHoles,
++			   serialized_snapshot.csnHoleCount * sizeof(XLogRecPtr));
++	}
+ }
+ 
+ /*
+@@ -1825,7 +1882,8 @@ RestoreSnapshot(char *start_address)
+ 	/* We allocate any XID arrays needed in the same palloc block. */
+ 	size = sizeof(SnapshotData)
+ 		+ serialized_snapshot.xcnt * sizeof(TransactionId)
+-		+ serialized_snapshot.subxcnt * sizeof(TransactionId);
++		+ serialized_snapshot.subxcnt * sizeof(TransactionId)
++		+ serialized_snapshot.csnHoleCount * sizeof(XLogRecPtr);
+ 
+ 	/* Copy all required fields */
+ 	snapshot = (Snapshot) MemoryContextAlloc(TopTransactionContext, size);
+@@ -1841,6 +1899,8 @@ RestoreSnapshot(char *start_address)
+ 	snapshot->csnSafe = serialized_snapshot.csnSafe;
+ 	snapshot->csnRead = serialized_snapshot.csnRead;
+ 	snapshot->csnAP = serialized_snapshot.csnAP;
++	snapshot->csnHoleCount = serialized_snapshot.csnHoleCount;
++	snapshot->csnHoles = NULL;
+ 	snapshot->curcid = serialized_snapshot.curcid;
+ 	snapshot->whenTaken = serialized_snapshot.whenTaken;
+ 	snapshot->lsn = serialized_snapshot.lsn;
+@@ -1863,6 +1923,15 @@ RestoreSnapshot(char *start_address)
+ 			   serialized_snapshot.subxcnt * sizeof(TransactionId));
+ 	}
+ 
++	if (snapshot->csnHoleCount > 0)
++	{
++		Size		xids = snapshot->xcnt + snapshot->subxcnt;
++
++		snapshot->csnHoles = (XLogRecPtr *) (((TransactionId *) (snapshot + 1)) + xids);
++		memcpy(snapshot->csnHoles, serialized_xids + xids,
++			   snapshot->csnHoleCount * sizeof(XLogRecPtr));
++	}
++
+ 	/* Set the copied flag so that the caller will set refcounts correctly. */
+ 	snapshot->regd_count = 0;
+ 	snapshot->active_count = 0;
+diff --git a/src/include/access/csnlog.h b/src/include/access/csnlog.h
+index c232451..41fb8d3 100644
+--- a/src/include/access/csnlog.h
++++ b/src/include/access/csnlog.h
+@@ -54,6 +54,9 @@ extern void CsnReserve(uint64 endpos, TimestampTz started);
+ extern void CsnRetire(ProcNumber procno, TransactionId xid);
+ extern void CsnReplay(XLogRecPtr end);
+ extern XLogRecPtr CsnSafe(TimestampTz *oldest, TransactionId *xmin);
++struct SnapshotData;
++extern int	CsnMaxHoles(void);
++extern void CsnGetSnapshot(struct SnapshotData *snapshot, TransactionId *xmin);
+ extern XLogRecPtr CsnTail(void);
+ extern void WaitForCsnPrefix(XLogRecPtr target, uint32 wait_event);
+ /* Optional stricter durability boundary, e.g. a Neon Safekeeper quorum. */
+diff --git a/src/include/utils/snapshot.h b/src/include/utils/snapshot.h
+index 5838950..7171e4c 100644
+--- a/src/include/utils/snapshot.h
++++ b/src/include/utils/snapshot.h
+@@ -214,10 +214,16 @@ typedef struct SnapshotData
+ 	 * transactions completed since the last GetSnapshotData().
+ 	 */
+ 	uint64		snapXactCompletionCount;
+-	/* Zeroed for imported and historic snapshots using the legacy XID arrays. */
++	/*
++	 * TP sees retired commits through csnRead except for the reservations
++	 * still active at capture.  AP uses only the contiguous prefix csnSafe.
++	 * Historic and logical decoding snapshots have no CSN boundary.
++	 */
+ 	XLogRecPtr	csnSafe;
+ 	XLogRecPtr	csnRead;
++	XLogRecPtr *csnHoles;
++	uint32		csnHoleCount;
+ 	bool		csnAP;
+ } SnapshotData;
+ 
+ #endif							/* SNAPSHOT_H */

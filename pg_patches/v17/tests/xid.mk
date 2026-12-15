@@ -8,7 +8,7 @@ check-sql-xid: $(OBJS)
 		$(LDFLAGS) -Wl,--wrap=main $(LIBS) -o test-sql-xid
 	./test-sql-xid
 
-# Only this uninstalled binary contains the pre-publication test barrier.
+# Only this uninstalled binary includes the barrier and fault injection.
 test-csn-postgres: $(OBJS) $(csn_test_source)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(csn_test_source) $(call expand_subsys,$(OBJS)) \
-		$(LDFLAGS) -Wl,--wrap=CsnCommitTree $(LIBS) -o $@
+		$(LDFLAGS) -Wl,--wrap=CsnCommitTree -Wl,--wrap=CsnLookup $(LIBS) -o $@

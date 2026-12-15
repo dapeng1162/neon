@@ -1,0 +1,105 @@
+diff --git a/src/backend/access/transam/xlog.c b/src/backend/access/transam/xlog.c
+index f272913..4875bcd 100644
+--- a/src/backend/access/transam/xlog.c
++++ b/src/backend/access/transam/xlog.c
+@@ -475,6 +475,7 @@ typedef struct XLogCtlData
+ 	XLogwrtRqst LogwrtRqst;
+ 	XLogRecPtr	RedoRecPtr;		/* a recent copy of Insert->RedoRecPtr */
+ 	FullTransactionId ckptFullXid;	/* nextXid of latest checkpoint */
++	TransactionId ckptOldestXid;	/* oldestXid of latest checkpoint */
+ 	XLogRecPtr	asyncXactLSN;	/* LSN of newest async commit/abort */
+ 	XLogRecPtr	replicationSlotMinLSN;	/* oldest LSN needed by any slot */
+ 
+@@ -6033,6 +6034,7 @@ StartupXLOG(void)
+ 	SetCommitTsLimit(checkPoint.oldestCommitTsXid,
+ 					 checkPoint.newestCommitTsXid);
+ 	XLogCtl->ckptFullXid = checkPoint.nextXid;
++	XLogCtl->ckptOldestXid = checkPoint.oldestXid;
+ 
+ 	/*
+ 	 * Clear out any old relcache cache files.  This is *necessary* if we do
+@@ -6932,6 +6934,22 @@ LocalSetXLogInsertAllowed(void)
+ 	return oldXLogAllowed;
+ }
+ 
++/*
++ * Return the same checkpoint horizon on the primary and during replay.
++ * On a standby this can advance well before the next restartpoint.
++ */
++TransactionId
++GetCheckpointOldestXid(void)
++{
++	TransactionId xid;
++
++	SpinLockAcquire(&XLogCtl->info_lck);
++	xid = XLogCtl->ckptOldestXid;
++	SpinLockRelease(&XLogCtl->info_lck);
++
++	return xid;
++}
++
+ /*
+  * Return the current Redo pointer from shared memory.
+  *
+@@ -7796,6 +7814,7 @@ CreateCheckPoint(int flags)
+ 	/* Update shared-memory copy of checkpoint XID/epoch */
+ 	SpinLockAcquire(&XLogCtl->info_lck);
+ 	XLogCtl->ckptFullXid = checkPoint.nextXid;
++	XLogCtl->ckptOldestXid = checkPoint.oldestXid;
+ 	SpinLockRelease(&XLogCtl->info_lck);
+ 
+ 	/*
+@@ -8914,6 +8933,7 @@ xlog_redo(XLogReaderState *record)
+ 		/* Update shared-memory copy of checkpoint XID/epoch */
+ 		SpinLockAcquire(&XLogCtl->info_lck);
+ 		XLogCtl->ckptFullXid = checkPoint.nextXid;
++		XLogCtl->ckptOldestXid = checkPoint.oldestXid;
+ 		SpinLockRelease(&XLogCtl->info_lck);
+ 
+ 		/*
+@@ -8975,6 +8995,7 @@ xlog_redo(XLogReaderState *record)
+ 		/* Update shared-memory copy of checkpoint XID/epoch */
+ 		SpinLockAcquire(&XLogCtl->info_lck);
+ 		XLogCtl->ckptFullXid = checkPoint.nextXid;
++		XLogCtl->ckptOldestXid = checkPoint.oldestXid;
+ 		SpinLockRelease(&XLogCtl->info_lck);
+ 
+ 		/* TLI should not change in an on-line checkpoint */
+diff --git a/src/backend/utils/adt/xid8funcs.c b/src/backend/utils/adt/xid8funcs.c
+index 135f88c..6dea8ab 100644
+--- a/src/backend/utils/adt/xid8funcs.c
++++ b/src/backend/utils/adt/xid8funcs.c
+@@ -30,6 +30,7 @@
+ 
+ #include "access/transam.h"
+ #include "access/xact.h"
++#include "access/xlog.h"
+ #include "funcapi.h"
+ #include "lib/qunique.h"
+ #include "libpq/pqformat.h"
+@@ -702,7 +703,13 @@ pg_xact_csn(PG_FUNCTION_ARGS)
+ 	XLogRecPtr	end = InvalidXLogRecPtr;
+ 
+ 	LWLockAcquire(XactTruncationLock, LW_SHARED);
++	/*
++	 * A checkpoint can advance oldestXid without dropping a CLOG segment.
++	 * Respect that WAL-visible horizon as well as oldestClogXid, just as
++	 * a restarted compute and the pageserver do.
++	 */
+ 	if (TransactionIdInRecentPast(fxid, &xid) && TransactionIdIsNormal(xid) &&
++		!TransactionIdPrecedes(xid, GetCheckpointOldestXid()) &&
+ 		!TransactionIdIsInProgress(xid) && TransactionIdDidCommit(xid))
+ 		end = CsnLookup(xid);
+ 	LWLockRelease(XactTruncationLock);
+diff --git a/src/include/access/xlog.h b/src/include/access/xlog.h
+index d743d81..09fc484 100644
+--- a/src/include/access/xlog.h
++++ b/src/include/access/xlog.h
+@@ -257,6 +257,7 @@ extern void XLogPutNextOid(Oid nextOid);
+ extern XLogRecPtr XLogRestorePoint(const char *rpName);
+ extern void UpdateFullPageWrites(void);
+ extern void GetFullPageWriteInfo(XLogRecPtr *RedoRecPtr_p, bool *doPageWrites_p);
++extern TransactionId GetCheckpointOldestXid(void);
+ extern XLogRecPtr GetRedoRecPtr(void);
+ extern XLogRecPtr GetInsertRecPtr(void);
+ extern XLogRecPtr GetFlushRecPtr(TimeLineID *insertTLI);

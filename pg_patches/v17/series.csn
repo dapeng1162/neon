@@ -9,3 +9,13 @@
 0008-remote-clog-truncation.patch
 0009-concurrent-index-snapshot.patch
 0010-csnlog-page-batches.patch
+0011-temp-snapshot-retention.patch
+0012-detach-safe-snapshots.patch
+0013-csn-stats.patch
+0014-csn-snapshot-exceptions.patch
+0015-csn-visibility-modes.patch
+0016-csn-ap-import-ssi.patch
+0017-csn-reject-imported-temp.patch
+0018-csn-detach-plancache.patch
+0019-csn-import-ddl-wait.patch
+0020-csn-checkpoint-horizon.patch

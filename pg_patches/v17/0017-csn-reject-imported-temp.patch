@@ -1,0 +1,94 @@
+diff --git a/src/backend/access/transam/xact.c b/src/backend/access/transam/xact.c
+index 1773df7..83986d5 100644
+--- a/src/backend/access/transam/xact.c
++++ b/src/backend/access/transam/xact.c
+@@ -227,6 +227,7 @@ typedef struct SerializedTransactionState
+ {
+ 	int			xactIsoLevel;
+ 	bool		xactDeferrable;
++	bool		importedCsn;
+ 	FullTransactionId topFullTransactionId;
+ 	FullTransactionId currentFullTransactionId;
+ 	CommandId	currentCommandId;
+@@ -5490,6 +5491,7 @@ SerializeTransactionState(Size maxsize, char *start_address)
+ 
+ 	result->xactIsoLevel = XactIsoLevel;
+ 	result->xactDeferrable = XactDeferrable;
++	result->importedCsn = (MyXactFlags & XACT_FLAGS_IMPORTED_CSN) != 0;
+ 	result->topFullTransactionId = XactTopFullTransactionId;
+ 	result->currentFullTransactionId =
+ 		CurrentTransactionState->fullTransactionId;
+@@ -5559,6 +5561,8 @@ StartParallelWorkerTransaction(char *tstatespace)
+ 	tstate = (SerializedTransactionState *) tstatespace;
+ 	XactIsoLevel = tstate->xactIsoLevel;
+ 	XactDeferrable = tstate->xactDeferrable;
++	if (tstate->importedCsn)
++		MyXactFlags |= XACT_FLAGS_IMPORTED_CSN;
+ 	XactTopFullTransactionId = tstate->topFullTransactionId;
+ 	CurrentTransactionState->fullTransactionId =
+ 		tstate->currentFullTransactionId;
+diff --git a/src/backend/utils/cache/relcache.c b/src/backend/utils/cache/relcache.c
+index 711971e..ec32842 100644
+--- a/src/backend/utils/cache/relcache.c
++++ b/src/backend/utils/cache/relcache.c
+@@ -2106,16 +2106,27 @@ RelationIdGetRelation(Oid relationId)
+ 			Assert(rd->rd_isvalid ||
+ 				   (rd->rd_isnailed && !criticalRelcachesBuilt));
+ 		}
+-		return rd;
++	}
++	else
++	{
++		/* Build the descriptor and add it to the cache. */
++		rd = RelationBuildDesc(relationId, true);
++		if (!RelationIsValid(rd))
++			return NULL;
++		RelationIncrementReferenceCount(rd);
+ 	}
+ 
+ 	/*
+-	 * no reldesc in the cache, so have RelationBuildDesc() build one and add
+-	 * it.
++	 * Another backend can export a safe snapshot even after we have
++	 * vacuumed away TEMP versions visible at its cutoff.  The TEMP
++	 * horizon deliberately excludes other sessions.  Reject access on
++	 * both cache hits and misses, independent of mutable session GUCs.
+ 	 */
+-	rd = RelationBuildDesc(relationId, true);
+-	if (RelationIsValid(rd))
+-		RelationIncrementReferenceCount(rd);
++	if (unlikely(MyXactFlags & XACT_FLAGS_IMPORTED_CSN) &&
++		RelationUsesLocalBuffers(rd))
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("cannot access a temporary relation with an imported safe CSN snapshot")));
+ 	return rd;
+ }
+ 
+diff --git a/src/backend/utils/time/snapmgr.c b/src/backend/utils/time/snapmgr.c
+index a45da7e..f1b92dc 100644
+--- a/src/backend/utils/time/snapmgr.c
++++ b/src/backend/utils/time/snapmgr.c
+@@ -1632,6 +1632,8 @@ ImportSnapshot(const char *idstr)
+ 
+ 	/* OK, install the snapshot */
+ 	SetTransactionSnapshot(&snapshot, &src_vxid, src_pid, NULL);
++	if (snapshot.csnAP)
++		MyXactFlags |= XACT_FLAGS_IMPORTED_CSN;
+ }
+ 
+ /*
+diff --git a/src/include/access/xact.h b/src/include/access/xact.h
+index afd05dc..18b95ab 100644
+--- a/src/include/access/xact.h
++++ b/src/include/access/xact.h
+@@ -120,6 +120,9 @@ extern PGDLLIMPORT int MyXactFlags;
+  */
+ #define XACT_FLAGS_PIPELINING					(1U << 3)
+ 
++/* A remote AP snapshot cannot protect the local TEMP visibility horizon. */
++#define XACT_FLAGS_IMPORTED_CSN					(1U << 4)
++
+ /*
+  *	start- and end-of-transaction callbacks for dynamically loaded modules
+  */

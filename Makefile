@@ -15,6 +15,8 @@ POSTGRES_VERSIONS = v17 v16 v15 v14
 
 # All intermediate build artifacts are stored here.
 BUILD_DIR := $(ROOT_PROJECT_DIR)/build
+CSN_BUILD := $(abspath $(BUILD_DIR))/csn
+CARGO_TARGET_DIR ?= $(ROOT_PROJECT_DIR)/target
 
 ICU_PREFIX_DIR := /usr/local/icu
 
@@ -35,13 +37,13 @@ ifeq ($(BUILD_TYPE),release)
 	# it to a fully predictable path, nor to extract the path with a simple
 	# command. See https://github.com/rust-lang/cargo/issues/9661 and
 	# https://github.com/rust-lang/cargo/issues/6790.
-	NEON_CARGO_ARTIFACT_TARGET_DIR = $(ROOT_PROJECT_DIR)/target/release
+	NEON_CARGO_ARTIFACT_TARGET_DIR = $(abspath $(CARGO_TARGET_DIR))/release
 else ifeq ($(BUILD_TYPE),debug)
 	PG_CONFIGURE_OPTS = --enable-debug --with-openssl --enable-cassert --enable-depend
 	PG_CFLAGS += -O0 -g3 $(CFLAGS)
 	PG_LDFLAGS = $(LDFLAGS)
 	CARGO_PROFILE ?= --profile=dev
-	NEON_CARGO_ARTIFACT_TARGET_DIR = $(ROOT_PROJECT_DIR)/target/debug
+	NEON_CARGO_ARTIFACT_TARGET_DIR = $(abspath $(CARGO_TARGET_DIR))/debug
 else
 	$(error Bad build type '$(BUILD_TYPE)', see Makefile for options)
 endif
@@ -107,6 +109,18 @@ CACHEDIR_TAG_CONTENTS := "Signature: 8a477f597d28d172789f06886806bc55"
 .PHONY: all
 all: neon postgres-install neon-pg-ext
 
+# Rebuild Rust bindings, services and PGXS against the same dedicated ABI.
+# Keep both Cargo and PG artifacts separate from the default workspace.
+# A cached standard installation cannot supply the dedicated PG17 headers.
+.PHONY: neon-csn
+neon-csn:
+	$(MAKE) PG_INSTALL_CACHED= BUILD_DIR="$(CSN_BUILD)" \
+		POSTGRES_INSTALL_DIR="$(abspath $(POSTGRES_INSTALL_DIR))/csn" \
+		CARGO_TARGET_DIR="$(CSN_BUILD)/target" \
+		WALPROPOSER_LIB_DIR="$(CSN_BUILD)/walproposer-lib" \
+		NEON_CARGO_ARTIFACT_TARGET_DIR="$(CSN_BUILD)/target/$(BUILD_TYPE)" \
+		PG_V17_BASELINE= PG_V17_SERIES=series.csn all
+
 ### Neon Rust bits
 #
 # The 'postgres_ffi' crate depends on the Postgres headers.
@@ -118,8 +132,8 @@ neon: postgres-headers-install walproposer-lib cargo-target-dir
 .PHONY: cargo-target-dir
 cargo-target-dir:
 	# https://github.com/rust-lang/cargo/issues/14281
-	mkdir -p target
-	test -e target/CACHEDIR.TAG || echo "$(CACHEDIR_TAG_CONTENTS)" > target/CACHEDIR.TAG
+	mkdir -p "$(CARGO_TARGET_DIR)"
+	test -e "$(CARGO_TARGET_DIR)/CACHEDIR.TAG" || echo "$(CACHEDIR_TAG_CONTENTS)" > "$(CARGO_TARGET_DIR)/CACHEDIR.TAG"
 
 .PHONY: neon-pg-ext-%
 neon-pg-ext-%: postgres-install-% cargo-target-dir

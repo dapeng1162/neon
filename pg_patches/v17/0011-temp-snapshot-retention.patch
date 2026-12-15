@@ -1,0 +1,111 @@
+diff --git a/src/backend/storage/ipc/procarray.c b/src/backend/storage/ipc/procarray.c
+index 8384a6c..76b6f4a 100644
+--- a/src/backend/storage/ipc/procarray.c
++++ b/src/backend/storage/ipc/procarray.c
+@@ -153,8 +153,8 @@ typedef struct ProcArrayStruct
+  *    I.e. the difference to GlobalVisCatalogRels is that
+  *    replication slot's catalog_xmin is not taken into account.
+  *
+- * 4) GlobalVisTempRels, which only considers the current session, as temp
+- *    tables are not visible to other sessions.
++ * 4) GlobalVisTempRels, which protects this session's changes and the
++ *    versions that its current or next safe CSN snapshot can still see.
+  *
+  * GlobalVisTestFor(relation) returns the appropriate state
+  * for the relation.
+@@ -1679,6 +1679,27 @@ TransactionIdIsActive(TransactionId xid)
+ }
+ 
+ 
++/*
++ * Only this backend can change its temporary tables.  The latest completed
++ * XID plus one, capped by the outstanding CSN cohorts, protects committed
++ * changes that a new safe snapshot must still ignore.  Also protect our
++ * own uncommitted changes.
++ *
++ * Once a gap drains a registered safe snapshot can still see the old rows.
++ * Safe reads require a read-only transaction.  Unlike csn_read_safe, that
++ * mode cannot be switched to read-write after taking the first snapshot.
++ * Use the backend's advertised xmin in that case, keeping ordinary writers
++ * and VACUUM independent of unrelated backends' long-running transactions.
++ */
++static inline TransactionId
++TempRelXmin(TransactionId cutoff, TransactionId myxid)
++{
++	cutoff = TransactionIdOlder(cutoff, myxid);
++	if (XactReadOnly)
++		cutoff = TransactionIdOlder(cutoff, MyProc->xmin);
++	return cutoff;
++}
++
+ /*
+  * Determine XID horizons.
+  *
+@@ -1768,23 +1789,7 @@ ComputeXidHorizons(ComputeXidHorizonsResult *h)
+ 		h->oldest_considered_running = initial;
+ 		h->shared_oldest_nonremovable = initial;
+ 		h->data_oldest_nonremovable = initial;
+-
+-		/*
+-		 * Only modifications made by this backend affect the horizon for
+-		 * temporary relations. Instead of a check in each iteration of the
+-		 * loop over all PGPROCs it is cheaper to just initialize to the
+-		 * current top-level xid any.
+-		 *
+-		 * Without an assigned xid we could use a horizon as aggressive as
+-		 * GetNewTransactionId(), but we can get away with the much cheaper
+-		 * latestCompletedXid + 1: If this backend has no xid there, by
+-		 * definition, can't be any newer changes in the temp table than
+-		 * latestCompletedXid.
+-		 */
+-		if (TransactionIdIsValid(MyProc->xid))
+-			h->temp_oldest_nonremovable = MyProc->xid;
+-		else
+-			h->temp_oldest_nonremovable = initial;
++		h->temp_oldest_nonremovable = TempRelXmin(initial, MyProc->xid);
+ 	}
+ 
+ 	/*
+@@ -2186,6 +2191,7 @@ GetSnapshotData(Snapshot snapshot)
+ 	TransactionId *other_xids = ProcGlobal->xids;
+ 	TransactionId xmin;
+ 	TransactionId xmax;
++	TransactionId temp_xmin;
+ 	int			count = 0;
+ 	int			subcount = 0;
+ 	bool		suboverflowed = false;
+@@ -2420,8 +2426,14 @@ GetSnapshotData(Snapshot snapshot)
+ 	replication_slot_xmin = procArray->replication_slot_xmin;
+ 	replication_slot_catalog_xmin = procArray->replication_slot_catalog_xmin;
+ 
+-	/* Retirement cannot race the snapshot or the xmin handoff to PGPROC. */
+-	snapshot->csnSafe = CsnSafe(NULL, &xmin);
++	/*
++	 * Sample the cohorts once before the xmin handoff to PGPROC.  Start
++	 * from xmax so the TEMP cutoff excludes unrelated running XIDs.
++	 */
++	temp_xmin = xmax;
++	snapshot->csnSafe = CsnSafe(NULL, &temp_xmin);
++	xmin = TransactionIdOlder(xmin, temp_xmin);
++	temp_xmin = TempRelXmin(temp_xmin, myxid);
+ 	snapshot->csnRead = CsnTail();
+ 	snapshot->csnAP = false;
+ 
+@@ -2479,15 +2491,8 @@ GetSnapshotData(Snapshot snapshot)
+ 		GlobalVisDataRels.definitely_needed =
+ 			FullTransactionIdNewer(def_vis_fxid_data,
+ 								   GlobalVisDataRels.definitely_needed);
+-		/* See temp_oldest_nonremovable computation in ComputeXidHorizons() */
+-		if (TransactionIdIsNormal(myxid))
+-			GlobalVisTempRels.definitely_needed =
+-				FullXidRelativeTo(latest_completed, myxid);
+-		else
+-		{
+-			GlobalVisTempRels.definitely_needed = latest_completed;
+-			FullTransactionIdAdvance(&GlobalVisTempRels.definitely_needed);
+-		}
++		GlobalVisTempRels.definitely_needed =
++			FullXidRelativeTo(latest_completed, temp_xmin);
+ 
+ 		/*
+ 		 * Check if we know that we can initialize or increase the lower

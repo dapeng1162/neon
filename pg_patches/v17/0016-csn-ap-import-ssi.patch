@@ -1,0 +1,127 @@
+diff --git a/src/backend/storage/lmgr/predicate.c b/src/backend/storage/lmgr/predicate.c
+index aed693b..5c85cd9 100644
+--- a/src/backend/storage/lmgr/predicate.c
++++ b/src/backend/storage/lmgr/predicate.c
+@@ -197,6 +197,7 @@
+ 
+ #include "postgres.h"
+ 
++#include "access/csnlog.h"
+ #include "access/parallel.h"
+ #include "access/slru.h"
+ #include "access/transam.h"
+@@ -1747,6 +1748,28 @@ GetSerializableTransactionSnapshotInt(Snapshot snapshot,
+ 						   sourcepid)));
+ 	}
+ 
++	/*
++	 * SSI tracks conflicts relative to the actual PG snapshot taken under
++	 * this lock.  A safe prefix omitting a completed successor can predate
++	 * the SSI bookkeeping, even when the read-only optimization below
++	 * applies.  Reject that snapshot without waiting or switching to TP.
++	 * For import, test only the original source boundary.
++	 */
++	if (csn_read_safe && XactReadOnly)
++	{
++		Assert(!sourcevxid || snapshot->csnAP);
++		if (snapshot->csnSafe != snapshot->csnRead)
++		{
++			ReleasePredXact(sxact);
++			LWLockRelease(SerializableXactHashLock);
++			ereport(ERROR,
++					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
++					 errmsg("cannot serialize a safe CSN read across a commit hole"),
++					 errhint("Retry the transaction after the safe prefix advances.")));
++		}
++		snapshot->csnAP = true;
++	}
++
+ 	/*
+ 	 * If there are no serializable transactions which are not read-only, we
+ 	 * can "opt out" of predicate locking and conflict checking for a
+diff --git a/src/backend/utils/time/snapmgr.c b/src/backend/utils/time/snapmgr.c
+index 812b914..a45da7e 100644
+--- a/src/backend/utils/time/snapmgr.c
++++ b/src/backend/utils/time/snapmgr.c
+@@ -261,10 +261,12 @@ GetTransactionSnapshot(void)
+ 			elog(ERROR,
+ 				 "cannot take query snapshot during a parallel operation");
+ 
+-		if (csn_read_safe && XactReadOnly && IsolationIsSerializable())
++		/* An AP reader must never enter the SSI safe-snapshot wait. */
++		if (csn_read_safe && XactReadOnly && IsolationIsSerializable() &&
++			XactDeferrable)
+ 			ereport(ERROR,
+ 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+-					 errmsg("safe CSN reads do not support serializable isolation")));
++					 errmsg("safe CSN reads do not support serializable deferrable transactions")));
+ 
+ 		/*
+ 		 * In transaction-snapshot mode, the first snapshot must live until
+@@ -1151,11 +1153,6 @@ ExportSnapshot(Snapshot snapshot)
+ 	char		path[MAXPGPATH];
+ 	char		pathtmp[MAXPGPATH];
+ 
+-	if (snapshot->csnAP)
+-		ereport(ERROR,
+-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+-				 errmsg("cannot export a safe CSN snapshot as an XID list")));
+-
+ 	/*
+ 	 * It's tempting to call RequireTransactionBlock here, since it's not very
+ 	 * useful to export a snapshot that will disappear immediately afterwards.
+@@ -1270,8 +1267,11 @@ ExportSnapshot(Snapshot snapshot)
+ 			appendStringInfo(&buf, "sxp:" UINT64_FORMAT "\n", children[i]);
+ 	}
+ 	appendStringInfo(&buf, "rec:%u\n", snapshot->takenDuringRecovery);
++	/* The AP contract is just the safe prefix, even after gaps close. */
++	appendStringInfo(&buf, "ap:%d\n", snapshot->csnAP);
+ 	appendStringInfo(&buf, "safe:" UINT64_FORMAT "\n", snapshot->csnSafe);
+-	appendStringInfo(&buf, "read:" UINT64_FORMAT "\n", snapshot->csnRead);
++	appendStringInfo(&buf, "read:" UINT64_FORMAT "\n",
++					 snapshot->csnAP ? snapshot->csnSafe : snapshot->csnRead);
+ 	appendStringInfo(&buf, "ncsn:%u\n", snapshot->csnHoleCount);
+ 	for (i = 0; i < snapshot->csnHoleCount; i++)
+ 		appendStringInfo(&buf, "hole:" UINT64_FORMAT "\n", snapshot->csnHoles[i]);
+@@ -1434,11 +1434,6 @@ ImportSnapshot(const char *idstr)
+ 	bool		src_readonly;
+ 	SnapshotData snapshot;
+ 
+-	if (csn_read_safe && XactReadOnly)
+-		ereport(ERROR,
+-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+-				 errmsg("cannot import an XID list for safe CSN reads")));
+-
+ 	/*
+ 	 * Must be at top level of a fresh transaction.  Note in particular that
+ 	 * we check we haven't acquired an XID --- if we have, it's conceivable
+@@ -1555,10 +1550,12 @@ ImportSnapshot(const char *idstr)
+ 	}
+ 
+ 	snapshot.takenDuringRecovery = parseIntFromText("rec:", &filebuf, path);
++	snapshot.csnAP = parseIntFromText("ap:", &filebuf, path);
+ 	snapshot.csnSafe = parseU64FromText("safe:", &filebuf, path);
+ 	snapshot.csnRead = parseU64FromText("read:", &filebuf, path);
+ 	xcnt = parseIntFromText("ncsn:", &filebuf, path);
+ 	if (xcnt < 0 || xcnt > CsnMaxHoles() ||
++		(snapshot.csnAP && (!src_readonly || xcnt != 0)) ||
+ 		snapshot.csnSafe > snapshot.csnRead ||
+ 		((snapshot.csnSafe < snapshot.csnRead) != (xcnt > 0)))
+ 		ereport(ERROR,
+@@ -1623,6 +1620,16 @@ ImportSnapshot(const char *idstr)
+ 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+ 				 errmsg("cannot import a snapshot from a different database")));
+ 
++	/*
++	 * Never widen a safe snapshot to the ordinary XID list, or narrow a
++	 * TP snapshot to a stale prefix.  Preserve PG's source and xmin checks.
++	 */
++	if (snapshot.csnAP != (csn_read_safe && XactReadOnly))
++		ereport(ERROR,
++				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++				 errmsg("cannot mix safe CSN and ordinary snapshots"),
++				 errhint("Use the same read mode as the exporting transaction.")));
++
+ 	/* OK, install the snapshot */
+ 	SetTransactionSnapshot(&snapshot, &src_vxid, src_pid, NULL);
+ }

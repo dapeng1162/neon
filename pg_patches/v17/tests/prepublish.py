@@ -87,6 +87,27 @@ def check(bindir, test_server, root):
                 assert scalar(tp, f"SELECT pg_xact_csn('{parent}')") is None
                 assert scalar(tp, f"SELECT pg_xact_csn('{child}')") is None
                 assert scalar(tp, "SELECT pg_csn_hole_seconds() > 0")
+                tp.execute("SET csn_visibility=verify")
+                assert scalar(tp, rows) == [0, 3]
+                if not prepared and not crash:
+                    # Keep the stalled lower XID active, so the visible successor
+                    # must pass through the actual CSN and XID visibility tests.
+                    fault = connect(f"csn_zero_{fast}")
+                    mismatches = "SELECT csn_visibility_mismatch_total FROM pg_csn_stats()"
+                    assert scalar(tp, mismatches) == 0
+                    fault.execute("SET csn_visibility=legacy")
+                    assert scalar(fault, rows) == [0, 3]
+                    fault.execute("SET csn_visibility=csn")
+                    assert scalar(fault, rows) == [0]
+                    fault.execute("SET csn_visibility=verify")
+                    try:
+                        fault.execute(rows)
+                    except psycopg2.errors.DataCorrupted as exc:
+                        assert f"visibility mismatch for transaction {fast}" in str(exc), exc
+                    else:
+                        raise AssertionError("verify accepted a missing committed CSN")
+                    assert scalar(tp, mismatches) == 1
+                    assert scalar(tp, rows) == [0, 3]
                 ap.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 ap.execute("SET LOCAL csn_read_safe=on")
                 assert scalar(ap, rows) == [0]

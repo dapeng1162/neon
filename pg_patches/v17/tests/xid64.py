@@ -170,8 +170,11 @@ bgwriter_lru_maxpages = 0
 
             # Validate both input forms. A low word of 0, 1 or 2 is not special.
             for flags in [
-                ("-e", "4294967296"), ("-x", " -1"), ("-c", "4,-5"),
-                ("-e", "1", "-x", "4294967296"), ("-x", "18446744073709551616"),
+                ("-e", "4294967296"),
+                ("-x", " -1"),
+                ("-c", "4,-5"),
+                ("-e", "1", "-x", "4294967296"),
+                ("-x", "18446744073709551616"),
             ]:
                 assert "error:" in reset("-n", *flags, reject=True)
             for low in range(3):
@@ -194,10 +197,15 @@ bgwriter_lru_maxpages = 0
             index = connect()
             pid = index.connection.get_backend_pid()
             with ThreadPoolExecutor(max_workers=1) as pool:
-                building = pool.submit(index.execute, "CREATE INDEX CONCURRENTLY pin ON prepared(i)")
+                building = pool.submit(
+                    index.execute, "CREATE INDEX CONCURRENTLY pin ON prepared(i)"
+                )
                 try:
-                    eventually(tp, f"SELECT EXISTS (SELECT FROM pg_locks WHERE pid={pid} "
-                                   f"AND NOT granted AND transactionid='{xid}')")
+                    eventually(
+                        tp,
+                        f"SELECT EXISTS (SELECT FROM pg_locks WHERE pid={pid} "
+                        f"AND NOT granted AND transactionid='{xid}')",
+                    )
                     assert not building.done()
                 finally:
                     tp.execute("COMMIT PREPARED 'zero_low_word'")
@@ -216,10 +224,16 @@ bgwriter_lru_maxpages = 0
             first = scalar(tp, "SELECT pg_current_wal_insert_lsn()")
             tp.copy_expert("COPY reused FROM STDIN", io.StringIO("10\n11\n"))
             assert scalar(tp, "SELECT array_agg(ctid::text ORDER BY i) FROM reused") == [
-                "(0,1)", "(0,2)"
+                "(0,1)",
+                "(0,2)",
             ]
             assert int(scalar(tp, "SELECT xmin::text FROM reused LIMIT 1")) == high
             assert int(scalar(tp, "INSERT INTO frozen VALUES (2) RETURNING xmin::text")) == high + 1
+            assert scalar(
+                tp,
+                "SELECT heap_xid_base_shift_total>0 AND heap_xid_base_shift_seconds>=0 "
+                "FROM pg_csn_stats()",
+            )
             assert scalar(tp, "SELECT array_agg(i ORDER BY i) FROM frozen") == [1, 2]
             rr = connect()
             rr.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -227,23 +241,51 @@ bgwriter_lru_maxpages = 0
             assert scalar(rr, vals) == [10, 20]
             updated = scalar(tp, "UPDATE anchored SET v=11 WHERE i=1 RETURNING xmin::text")
             assert int(updated) == high + 2, updated
+            assert scalar(tp, "SELECT heap_xid_base_failure_total>0 FROM pg_csn_stats()")
             old_mxid = scalar(tp, f"SELECT t_xmax::text FROM {items('anchored')} WHERE lp=1")
-            assert scalar(tp, f"SELECT xid::text FROM pg_get_multixact_members('{old_mxid}')") == updated
+            assert (
+                scalar(tp, f"SELECT xid::text FROM pg_get_multixact_members('{old_mxid}')")
+                == updated
+            )
             for _ in range(2):
                 tp.execute("VACUUM FREEZE anchored")
                 assert scalar(rr, vals) == [10, 20]
                 assert scalar(tp, vals) == [11, 20]
                 mxid = scalar(tp, f"SELECT t_xmax::text FROM {items('anchored')} WHERE lp=1")
-                cutoff = scalar(tp, "SELECT relminmxid::text FROM pg_class WHERE oid='anchored'::regclass")
+                cutoff = scalar(
+                    tp, "SELECT relminmxid::text FROM pg_class WHERE oid='anchored'::regclass"
+                )
                 assert int(mxid) >= int(cutoff) and int(mxid) > int(old_mxid), (mxid, cutoff)
-                assert scalar(tp, f"SELECT xid::text FROM pg_get_multixact_members('{mxid}')") == updated
+                assert (
+                    scalar(tp, f"SELECT xid::text FROM pg_get_multixact_members('{mxid}')")
+                    == updated
+                )
             rr.execute("COMMIT")
+            assert scalar(tp, "SELECT heap_xid_base_freeze_total>0 FROM pg_csn_stats()")
+            tp.execute(
+                "SELECT heap_xid_base_shift_total, heap_xid_base_shift_seconds, "
+                "heap_xid_base_freeze_total, heap_xid_base_failure_total FROM pg_csn_stats()"
+            )
+            shifts, elapsed, freezes, failures = tp.fetchone()
+            print(
+                f"Heap XID base shifts={shifts} seconds={elapsed} "
+                f"freezes={freezes} failures={failures}"
+            )
             end = scalar(tp, f"SELECT pg_xact_csn('{updated}')")
             eventually(tp, f"SELECT pg_published_csn() >= '{end}'::pg_lsn")
             last = scalar(tp, "SELECT pg_current_wal_insert_lsn()")
             tp.execute("SELECT pg_switch_wal()")
-            wal = run("pg_waldump", "-p", str(data / "pg_wal"), "-r", "HeapXidBase",
-                      "-s", first, "-e", last)
+            wal = run(
+                "pg_waldump",
+                "-p",
+                str(data / "pg_wal"),
+                "-r",
+                "HeapXidBase",
+                "-s",
+                first,
+                "-e",
+                last,
+            )
             assert "REBASE old_base 0" in wal and "FPW" not in wal, wal
             stop("immediate")
             tp = start()
@@ -257,15 +299,22 @@ bgwriter_lru_maxpages = 0
                 validate(tp, table)
             tp.execute("VACUUM FREEZE anchored")
             tp.execute("CREATE TABLE spill (i int PRIMARY KEY, t text)")
-            tp.execute("INSERT INTO spill SELECT i, md5(i::text) FROM generate_series(10000,1,-1) i")
+            tp.execute(
+                "INSERT INTO spill SELECT i, md5(i::text) FROM generate_series(10000,1,-1) i"
+            )
             tp.execute("SET maintenance_work_mem='1MB'")
             tp.execute("SET enable_indexscan=off")
             tp.execute("CLUSTER spill USING spill_pkey")
             tp.execute("UPDATE spill SET t=t || '!' WHERE i%2=0")
             tp.execute("VACUUM (FREEZE, ANALYZE) spill")
-            assert scalar(tp, "SELECT bool_and(t=md5(i::text) || CASE WHEN i%2=0 THEN '!' ELSE '' END) FROM spill")
+            assert scalar(
+                tp,
+                "SELECT bool_and(t=md5(i::text) || CASE WHEN i%2=0 THEN '!' ELSE '' END) FROM spill",
+            )
             validate(tp, "spill")
-            frozen = scalar(tp, "SELECT relfrozenxid::text FROM pg_class WHERE oid='spill'::regclass")
+            frozen = scalar(
+                tp, "SELECT relfrozenxid::text FROM pg_class WHERE oid='spill'::regclass"
+            )
             assert int(frozen) > high
             dump = run("pg_dump", "--binary-upgrade", "--schema-only", "--table=spill")
             assert f"relfrozenxid = '{frozen}'" in dump
@@ -283,6 +332,7 @@ bgwriter_lru_maxpages = 0
             tp.execute("SAVEPOINT write")
             sub = scalar(tp, "INSERT INTO prepared VALUES (3) RETURNING xmin::text")
             assert int(sub) > int(top)
+            assert scalar(tp, "SELECT xid64_current::text FROM pg_csn_stats()") == sub
             tp.execute("COMMIT")
             end = scalar(tp, f"SELECT pg_xact_csn('{top}')")
             assert scalar(tp, f"SELECT pg_xact_csn('{sub}')") == end
@@ -300,7 +350,9 @@ bgwriter_lru_maxpages = 0
             tp.execute("SET LOCAL csn_read_safe=on")
             assert scalar(tp, "SELECT array_agg(i ORDER BY i) FROM prepared") == [1, 2, 3]
             tp.execute("COMMIT")
-            print(f"Native XID, 2PC, COPY, rebase, MXID, VACUUM, CLUSTER and pg_dump passed at XID {updated}")
+            print(
+                f"Native XID, 2PC, COPY, rebase, MXID, VACUUM, CLUSTER and pg_dump passed at XID {updated}"
+            )
             print(f"Full unsigned XID {top} and child {sub} recovered at COMMIT end {end}")
 
             tree = commit_tree(tp)

@@ -1,0 +1,157 @@
+diff --git a/src/backend/optimizer/plan/planner.c b/src/backend/optimizer/plan/planner.c
+index 72a2669..60b0fdf 100644
+--- a/src/backend/optimizer/plan/planner.c
++++ b/src/backend/optimizer/plan/planner.c
+@@ -322,6 +322,7 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
+ 	glob->lastRowMarkId = 0;
+ 	glob->lastPlanNodeId = 0;
+ 	glob->transientPlan = false;
++	glob->dependsOnPendingDetach = false;
+ 	glob->dependsOnRole = false;
+ 
+ 	/*
+@@ -542,6 +543,7 @@ standard_planner(Query *parse, const char *query_string, int cursorOptions,
+ 	result->hasModifyingCTE = parse->hasModifyingCTE;
+ 	result->canSetTag = parse->canSetTag;
+ 	result->transientPlan = glob->transientPlan;
++	result->dependsOnPendingDetach = glob->dependsOnPendingDetach;
+ 	result->dependsOnRole = glob->dependsOnRole;
+ 	result->parallelModeNeeded = glob->parallelModeNeeded;
+ 	result->planTree = top_plan;
+diff --git a/src/backend/optimizer/util/plancat.c b/src/backend/optimizer/util/plancat.c
+index e5d32e3..48812cd 100644
+--- a/src/backend/optimizer/util/plancat.c
++++ b/src/backend/optimizer/util/plancat.c
+@@ -2380,9 +2380,9 @@ set_relation_partition_info(PlannerInfo *root, RelOptInfo *rel,
+ 										relation);
+ 	rel->part_scheme = find_partition_scheme(root, relation);
+ 	Assert(partdesc != NULL && rel->part_scheme != NULL);
+-	/* A pending DETACH can change the partition set at the AP cutoff. */
++	/* A pending DETACH makes the partition set snapshot-specific. */
+ 	if (partdesc->detached_exist)
+-		root->glob->transientPlan = true;
++		root->glob->dependsOnPendingDetach = true;
+ 	rel->boundinfo = partdesc->boundinfo;
+ 	rel->nparts = partdesc->nparts;
+ 	set_baserel_partition_key_exprs(relation, rel);
+diff --git a/src/backend/utils/cache/plancache.c b/src/backend/utils/cache/plancache.c
+index c346aca..3091675 100644
+--- a/src/backend/utils/cache/plancache.c
++++ b/src/backend/utils/cache/plancache.c
+@@ -842,17 +842,13 @@ CheckCachedPlan(CachedPlanSource *plansource)
+ 		plan->is_valid = false;
+ 
+ 	/*
+-	 * A TP plan can omit a partition still visible to AP and vice versa,
+-	 * even with identical TransactionXmin.  Recheck this before acquiring
+-	 * locks on a potentially stale partition list.
++	 * Two ordinary snapshots can disagree on a pending DETACH despite
++	 * identical TransactionXmin.  Even a matching TP read CSN does not
++	 * imply identical exceptions.  Replan only for this temporary DDL
++	 * state, before locking a potentially stale list of partitions.
+ 	 */
+-	if (plan->is_valid && TransactionIdIsValid(plan->saved_xmin))
+-	{
+-		Snapshot	snap = ActiveSnapshotSet() ? GetActiveSnapshot() : NULL;
+-
+-		if (!snap || (snap->csnAP ? snap->csnSafe : InvalidXLogRecPtr) != plan->saved_csn)
+-			plan->is_valid = false;
+-	}
++	if (plan->dependsOnPendingDetach)
++		plan->is_valid = false;
+ 
+ 	/*
+ 	 * If it appears valid, acquire locks and recheck; this is much the same
+@@ -923,7 +919,6 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
+ 	List	   *plist;
+ 	bool		snapshot_set;
+ 	bool		is_transient;
+-	XLogRecPtr	plan_csn = InvalidXLogRecPtr;
+ 	MemoryContext plan_context;
+ 	MemoryContext oldcxt = CurrentMemoryContext;
+ 	ListCell   *lc;
+@@ -976,9 +971,6 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
+ 	plist = pg_plan_queries(qlist, plansource->query_string,
+ 							plansource->cursor_options, boundParams);
+ 
+-	if (ActiveSnapshotSet() && GetActiveSnapshot()->csnAP)
+-		plan_csn = GetActiveSnapshot()->csnSafe;
+-
+ 	/* Release snapshot if we got one */
+ 	if (snapshot_set)
+ 		PopActiveSnapshot();
+@@ -1020,6 +1012,7 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
+ 	 */
+ 	plan->planRoleId = GetUserId();
+ 	plan->dependsOnRole = plansource->dependsOnRLS;
++	plan->dependsOnPendingDetach = false;
+ 	is_transient = false;
+ 	foreach(lc, plist)
+ 	{
+@@ -1030,6 +1023,8 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
+ 
+ 		if (plannedstmt->transientPlan)
+ 			is_transient = true;
++		if (plannedstmt->dependsOnPendingDetach)
++			plan->dependsOnPendingDetach = true;
+ 		if (plannedstmt->dependsOnRole)
+ 			plan->dependsOnRole = true;
+ 	}
+@@ -1040,7 +1035,6 @@ BuildCachedPlan(CachedPlanSource *plansource, List *qlist,
+ 	}
+ 	else
+ 		plan->saved_xmin = InvalidTransactionId;
+-	plan->saved_csn = is_transient ? plan_csn : InvalidXLogRecPtr;
+ 	plan->refcount = 0;
+ 	plan->context = plan_context;
+ 	plan->is_oneshot = plansource->is_oneshot;
+@@ -1383,7 +1377,7 @@ CachedPlanAllowsSimpleValidityCheck(CachedPlanSource *plansource,
+ 	 */
+ 	if (plansource->dependsOnRLS)
+ 		return false;
+-	if (plan->dependsOnRole)
++	if (plan->dependsOnRole || plan->dependsOnPendingDetach)
+ 		return false;
+ 	if (TransactionIdIsValid(plan->saved_xmin))
+ 		return false;
+diff --git a/src/include/nodes/pathnodes.h b/src/include/nodes/pathnodes.h
+index 576f1c7..e8b27eb 100644
+--- a/src/include/nodes/pathnodes.h
++++ b/src/include/nodes/pathnodes.h
+@@ -149,6 +149,9 @@ typedef struct PlannerGlobal
+ 	/* redo plan when TransactionXmin changes? */
+ 	bool		transientPlan;
+ 
++	/* does partition membership depend on a pending DETACH marker? */
++	bool		dependsOnPendingDetach;
++
+ 	/* is plan specific to current role? */
+ 	bool		dependsOnRole;
+ 
+diff --git a/src/include/nodes/plannodes.h b/src/include/nodes/plannodes.h
+index 1aeeaec..08561ee 100644
+--- a/src/include/nodes/plannodes.h
++++ b/src/include/nodes/plannodes.h
+@@ -60,6 +60,7 @@ typedef struct PlannedStmt
+ 	bool		canSetTag;		/* do I set the command result tag? */
+ 
+ 	bool		transientPlan;	/* redo plan when TransactionXmin changes? */
++	bool		dependsOnPendingDetach; /* membership depends on snapshot */
+ 
+ 	bool		dependsOnRole;	/* is plan specific to current role? */
+ 
+diff --git a/src/include/utils/plancache.h b/src/include/utils/plancache.h
+index 4234d9c..424de0f 100644
+--- a/src/include/utils/plancache.h
++++ b/src/include/utils/plancache.h
+@@ -153,9 +153,9 @@ typedef struct CachedPlan
+ 	bool		is_valid;		/* is the stmt_list currently valid? */
+ 	Oid			planRoleId;		/* Role ID the plan was created for */
+ 	bool		dependsOnRole;	/* is plan specific to that role? */
++	bool		dependsOnPendingDetach; /* no cross-snapshot plan reuse */
+ 	TransactionId saved_xmin;	/* if valid, replan when TransactionXmin
+ 								 * changes from this value */
+-	XLogRecPtr	saved_csn;		/* AP cutoff of a transient plan, else invalid */
+ 	int			generation;		/* parent's generation number for this plan */
+ 	int			refcount;		/* count of live references to this struct */
+ 	MemoryContext context;		/* context containing this CachedPlan */

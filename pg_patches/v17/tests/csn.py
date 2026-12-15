@@ -10,6 +10,77 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import psycopg2
+from csn_visibility import check_visibility
+
+
+def check_temp_visibility(connect, scalar, wait_for_replication, stop, control):
+    """A TEMP delete can commit beyond a hole in the same session's next safe read."""
+    owner, slow, older = (connect() for _ in range(3))
+    owner.execute("CREATE TEMP TABLE temp_gap AS SELECT generate_series(1, 10000) AS id")
+    owner.execute("CREATE TEMP TABLE temp_late AS TABLE temp_gap")
+    slow.execute("CREATE TABLE temp_sync (id int)")
+    before = scalar(owner, "SELECT pg_safe_csn()")
+    older.execute("BEGIN")
+    older.execute("SELECT pg_current_xact_id()")
+    slow.execute("BEGIN")
+    slow.execute("SET LOCAL synchronous_commit=on")
+    slow.execute("INSERT INTO temp_sync VALUES (1)")
+    pid = slow.connection.get_backend_pid()
+
+    def begin_safe():
+        owner.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        owner.execute("SET LOCAL csn_read_safe=on")
+
+    count = "SELECT count(*) FROM temp_gap"
+    late = "SELECT count(*) FROM temp_late"
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(slow.execute, "COMMIT")
+        try:
+            wait_for_replication(pid)
+            owner.execute("BEGIN")
+            delete = scalar(owner, "SELECT pg_current_xact_id()")
+            for table in ("temp_gap", "temp_late"):
+                owner.execute(f"DELETE FROM {table}")
+                assert owner.rowcount == 10000
+            owner.execute("COMMIT")
+            assert scalar(owner, f"SELECT pg_xact_csn('{delete}') > pg_safe_csn()")
+            # A TP scan can opportunistically prune most of these full pages.
+            assert scalar(owner, count) == 0
+            begin_safe()
+            assert scalar(owner, "SELECT pg_snapshot_csn()") == before
+            visible = scalar(owner, count)
+            assert visible == 10000, visible
+            owner.execute("COMMIT")
+
+            owner.execute("VACUUM FREEZE temp_gap")
+            begin_safe()
+            assert scalar(owner, count) == 10000
+            assert scalar(owner, "SELECT pg_snapshot_csn()") == before
+            assert not pending.done()
+        finally:
+            try:
+                control.execute(f"SELECT pg_cancel_backend({pid})")
+                pending.result(timeout=10)
+            finally:
+                if not pending.done():
+                    stop("immediate")
+
+    assert scalar(control, f"SELECT pg_safe_csn() >= pg_xact_csn('{delete}')")
+    # Force horizon recomputation after retirement. The registered snapshot
+    # still needs the old rows even after the session changes its GUC.
+    owner.execute("SET LOCAL csn_read_safe=off")
+    owner.execute("ANALYZE temp_gap")
+    assert scalar(owner, "SELECT pg_snapshot_csn()") == before
+    assert scalar(owner, count) == scalar(owner, late) == 10000
+    owner.execute("COMMIT")
+    begin_safe()
+    assert scalar(owner, count) == scalar(owner, late) == 0
+    owner.execute("COMMIT")
+    # An unrelated old XID must not pin TEMP storage in a normal VACUUM.
+    owner.execute("VACUUM (FREEZE, TRUNCATE ON) temp_gap, temp_late")
+    for table in ("temp_gap", "temp_late"):
+        assert scalar(owner, f"SELECT pg_relation_size('{table}')") == 0
+    older.execute("ROLLBACK")
 
 
 def check_index_visibility(connect, scalar, wait_for_replication, stop, tp, ap, reindex):
@@ -153,6 +224,109 @@ def check_index_visibility(connect, scalar, wait_for_replication, stop, tp, ap, 
                     stop("immediate")
 
 
+def check_detach_visibility(connect, scalar, wait_for_replication, stop, control, retry):
+    """A DETACH marker beyond the AP cutoff must not hide a partition."""
+    parent = "ap_detach_retry" if retry else "ap_detach"
+    part = parent + "_two"
+    ddl, old, cached, late = (connect() for _ in range(4))
+    first, later = (connect("template1") for _ in range(2))
+    ddl_pid = ddl.connection.get_backend_pid()
+    first.execute(f"CREATE TABLE {parent}_sync (i int)")
+    control.execute(f"CREATE TABLE {parent} (i int) PARTITION BY LIST(i)")
+    control.execute(f"CREATE TABLE {parent}_one PARTITION OF {parent} FOR VALUES IN (1)")
+    control.execute(f"CREATE TABLE {part} PARTITION OF {parent} FOR VALUES IN (2)")
+    control.execute(f"INSERT INTO {parent} VALUES (1), (2)")
+    cutoff = scalar(control, "SELECT pg_safe_csn()")
+    rows = f"SELECT array_agg(i ORDER BY i) FROM {parent}"
+    command = f"ALTER TABLE {parent} DETACH PARTITION {part} "
+
+    def snapshot(cur):
+        cur.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        cur.execute("SET LOCAL csn_read_safe=on")
+        assert scalar(cur, "SELECT pg_snapshot_csn()") == cutoff
+
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        blocked = []
+
+        def hold(cur):
+            cur.execute("BEGIN")
+            cur.execute("SET LOCAL synchronous_commit=on")
+            cur.execute(f"INSERT INTO {parent}_sync VALUES (1)")
+            pid = cur.connection.get_backend_pid()
+            blocked.append((pid, pool.submit(cur.execute, "COMMIT")))
+            wait_for_replication(pid)
+
+        def release():
+            pid, future = blocked[0]
+            control.execute(f"SELECT pg_cancel_backend({pid})")
+            future.result(timeout=5)
+            blocked.pop(0)
+
+        def detach(mode):
+            job = pool.submit(ddl.execute, command + mode)
+            for _ in range(500):
+                if job.done():
+                    job.result()
+                    raise AssertionError("DETACH completed before its marker was safe")
+                if scalar(
+                    control,
+                    "SELECT wait_event='CsnPartitionVisibility' "
+                    f"FROM pg_stat_activity WHERE pid={ddl_pid}",
+                ):
+                    return job
+                time.sleep(0.01)
+            raise AssertionError("DETACH failed to reach its CSN fence")
+
+        try:
+            snapshot(old)
+            assert scalar(old, rows) == [1, 2]
+            hold(first)
+            job = detach("CONCURRENTLY")
+            assert scalar(old, rows) == [1, 2]
+            old.execute("COMMIT")
+            # A generic plan and the cached descriptor built by TP omit the
+            # partition. The same session must replan at the older AP cutoff.
+            cached.execute("PREPARE scan_pending AS " + rows)
+            assert scalar(cached, "EXECUTE scan_pending") == [1]
+            snapshot(cached)
+            assert scalar(cached, "EXECUTE scan_pending") == [1, 2]
+            assert scalar(cached, rows) == [1, 2]
+            cached.execute("COMMIT")
+            assert scalar(cached, "EXECUTE scan_pending") == [1]
+
+            # No lock yet on the parent. Closing the hole must protect this
+            # snapshot even if it first touches the partition afterwards.
+            snapshot(late)
+            hold(later)
+            if retry:
+                control.execute(f"SELECT pg_cancel_backend({ddl_pid})")
+                try:
+                    job.result(timeout=5)
+                except psycopg2.errors.QueryCanceled:
+                    pass
+                else:
+                    raise AssertionError("DETACH did not handle cancellation")
+                job = detach("FINALIZE")
+            release()
+            assert not job.done()
+            assert scalar(late, rows) == [1, 2]
+            late.execute("COMMIT")
+            # An unrelated, later hole must not extend either fence.
+            job.result(timeout=5)
+            assert not blocked[0][1].done()
+            release()
+            assert scalar(control, rows) == [1]
+        finally:
+            try:
+                for reader in (old, cached, late):
+                    reader.execute("ROLLBACK")
+                while blocked:
+                    release()
+            finally:
+                if blocked:
+                    stop("immediate")
+
+
 def check(bindir: Path, root: Path) -> None:
     data = root / "data"
     log = root / "postgres.log"
@@ -203,11 +377,15 @@ autovacuum = off
                 raise AssertionError("commit did not reach SyncRep")
 
             tp, slow, ap, observer = (connect() for _ in range(4))
+            check_visibility(connect, scalar, wait_for_replication, stop, tp)
             results = [
                 check_index_visibility(connect, scalar, wait_for_replication, stop, tp, ap, reindex)
                 for reindex in (False, True)
             ]
             assert not any(results), results
+            check_temp_visibility(connect, scalar, wait_for_replication, stop, tp)
+            for retry in (False, True):
+                check_detach_visibility(connect, scalar, wait_for_replication, stop, tp, retry)
             ap.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE")
             ap.execute("SET LOCAL csn_read_safe=on")
             ap.execute("SAVEPOINT before_snapshot")
@@ -257,6 +435,13 @@ autovacuum = off
             pending = pool.submit(slow.execute, "COMMIT")
             try:
                 wait_for_replication(pid)
+                # A reserved COMMIT with no completed successor has no lag yet.
+                assert scalar(
+                    observer,
+                    "SELECT csn_inflight_count=1 AND csn_hole_count=0 "
+                    "AND csn_safe_lsn=csn_max_published_lsn AND csn_safe_lag_bytes=0 "
+                    "AND csn_safe_lag_seconds=0 FROM pg_catalog.pg_csn_stats()",
+                )
                 tp.execute("INSERT INTO items VALUES (4)")
                 tp.execute("COMMIT")
                 assert not pending.done()
@@ -265,6 +450,15 @@ autovacuum = off
                 assert scalar(tp, f"SELECT '{end}'::pg_lsn > pg_safe_csn()")
                 assert scalar(tp, "SELECT pg_safe_csn()") == before
                 assert scalar(tp, "SELECT pg_csn_hole_seconds() > 0")
+                assert scalar(
+                    tp,
+                    f"SELECT csn_safe_lsn='{before}' AND csn_max_published_lsn='{end}' "
+                    "AND csn_inflight_count=1 AND csn_hole_count=1 "
+                    "AND csn_oldest_hole_seconds>0 AND csn_safe_lag_seconds>0 "
+                    "AND csn_safe_lag_bytes=csn_max_published_lsn-csn_safe_lsn "
+                    "AND csn_durable_lsn<=csn_safe_lsn AND csn_visibility_mismatch_total=0 "
+                    "FROM pg_catalog.pg_csn_stats()",
+                )
                 rows = "SELECT array_agg(id ORDER BY id) FROM items"
                 assert scalar(tp, rows) == [1, 4]
                 observer.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
@@ -350,6 +544,13 @@ autovacuum = off
             assert scalar(tp, "SELECT pg_safe_csn()") == tail
             assert scalar(tp, f"SELECT pg_xact_csn('{final}')") == tail
             assert scalar(tp, "SELECT pg_csn_hole_seconds()") == 0
+            assert scalar(
+                tp,
+                f"SELECT csn_safe_lsn='{tail}' AND csn_max_published_lsn=csn_safe_lsn "
+                "AND csn_inflight_count=0 AND csn_hole_count=0 AND csn_oldest_hole_seconds=0 "
+                "AND csn_safe_lag_seconds=0 AND csn_safe_lag_bytes=0 "
+                "FROM pg_catalog.pg_csn_stats()",
+            )
             assert any((data / "pg_csnlog").iterdir())
             print("CSN commit, snapshot, retention and recovery checks passed")
     except BaseException:
