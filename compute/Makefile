@@ -5,10 +5,11 @@ jsonnet_files = $(wildcard \
 .PHONY: all
 all: neon_collector.yml neon_collector_autoscaling.yml sql_exporter.yml sql_exporter_autoscaling.yml
 
-neon_collector.yml: $(jsonnet_files)
+neon_collector.yml: $(jsonnet_files) etc/sql_exporter/csn_stats.sql
 	JSONNET_PATH=jsonnet:etc jsonnet \
 		--output-file etc/$@ \
 		--ext-str pg_version=$(PG_VERSION) \
+		--tla-code csn=$(if $(filter series.csn,$(PG_V17_SERIES)),true,false) \
 		etc/neon_collector.jsonnet
 
 neon_collector_autoscaling.yml: $(jsonnet_files)

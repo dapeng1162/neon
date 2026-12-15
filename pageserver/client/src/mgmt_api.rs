@@ -855,6 +855,40 @@ impl Client {
             .map_err(Error::ReceiveBody)
     }
 
+    pub async fn timeline_csn_resolve(
+        &self,
+        tenant_shard_id: TenantShardId,
+        timeline_id: TimelineId,
+        req: &CsnResolveRequest,
+    ) -> Result<CsnResolution> {
+        let uri = format!(
+            "{}/v1/tenant/{tenant_shard_id}/timeline/{timeline_id}/csn_resolve",
+            self.mgmt_api_endpoint,
+        );
+        self.request(Method::POST, &uri, req)
+            .await?
+            .json()
+            .await
+            .map_err(Error::ReceiveBody)
+    }
+
+    pub async fn timeline_csn_lease(
+        &self,
+        tenant_shard_id: TenantShardId,
+        timeline_id: TimelineId,
+        req: CsnLeaseRequest,
+    ) -> Result<LsnLease> {
+        let uri = format!(
+            "{}/v1/tenant/{tenant_shard_id}/timeline/{timeline_id}/csn_lease",
+            self.mgmt_api_endpoint,
+        );
+        self.request(Method::POST, &uri, req)
+            .await?
+            .json()
+            .await
+            .map_err(Error::ReceiveBody)
+    }
+
     pub async fn timeline_init_lsn_lease(
         &self,
         tenant_shard_id: TenantShardId,

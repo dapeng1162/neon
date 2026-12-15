@@ -1433,13 +1433,16 @@ impl WalIngest {
                     "xlog_checkpoint.oldestXid={}, checkpoint.oldestXid={}",
                     xlog_checkpoint.oldestXid, cp.oldestXid
                 );
-                let oldest_advanced = if has_wide_xids(pg_version) {
+                if has_wide_xids(pg_version) {
                     cp.nextXid.value = cp.nextXid.value.max(xlog_checkpoint.nextXid.value);
-                    cp.oldestXid < xlog_checkpoint.oldestXid
-                } else {
-                    (cp.oldestXid.wrapping_sub(xlog_checkpoint.oldestXid) as i32) < 0
-                };
-                if oldest_advanced {
+                    // A different database may now hold the same minimum.
+                    // A checkpoint sampled before CLOG_TRUNCATE must not
+                    // roll back either part of the newer horizon.
+                    if cp.oldestXid <= xlog_checkpoint.oldestXid {
+                        cp.oldestXid = xlog_checkpoint.oldestXid;
+                        cp.oldestXidDB = xlog_checkpoint.oldestXidDB;
+                    }
+                } else if (cp.oldestXid.wrapping_sub(xlog_checkpoint.oldestXid) as i32) < 0 {
                     cp.oldestXid = xlog_checkpoint.oldestXid;
                 }
                 trace!(

@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use super::layer_manager::LayerManagerLockHolder;
 use super::{
     CompactFlags, CompactOptions, CompactionError, CreateImageLayersError, DurationRecorder,
-    GetVectoredError, ImageLayerCreationMode, LastImageLayerCreationStatus, RecordedDuration,
-    Timeline,
+    GcInfo, GetVectoredError, ImageLayerCreationMode, LastImageLayerCreationStatus,
+    RecordedDuration, Timeline,
 };
 
 use crate::pgdatadir_mapping::CollectKeySpaceError;
@@ -3030,10 +3030,13 @@ impl Timeline {
     /// Leases and retain_lsns are considered in the gc-compaction job itself so we don't need to account for them
     /// here.
     pub(crate) fn get_gc_compaction_watermark(self: &Arc<Self>) -> Lsn {
-        let gc_cutoff_lsn = {
-            let gc_info = self.gc_info.read().unwrap();
-            gc_info.min_cutoff()
-        };
+        self.gc_compaction_watermark_from_info(&self.gc_info.read().unwrap())
+    }
+
+    // Layer selection already holds the read lock. Acquiring it again
+    // could block behind a lease writer waiting for that same guard.
+    fn gc_compaction_watermark_from_info(&self, gc_info: &GcInfo) -> Lsn {
+        let gc_cutoff_lsn = gc_info.min_cutoff();
 
         // TODO: standby horizon should use leases so we don't really need to consider it here.
         // let watermark = watermark.min(self.standby_horizon.load());
@@ -3323,7 +3326,7 @@ impl Timeline {
                 // Therefore, it can only clean up data that cannot be cleaned up with legacy gc, instead of
                 // cleaning everything that theoritically it could. In the future, it should use `self.gc_info`
                 // to get the truth data.
-                let real_gc_cutoff = self.get_gc_compaction_watermark();
+                let real_gc_cutoff = self.gc_compaction_watermark_from_info(&gc_info);
                 // The compaction algorithm will keep all keys above the gc_cutoff while keeping only necessary keys below the gc_cutoff for
                 // each of the retain_lsn. Therefore, if the user-provided `compact_lsn_range.end` is larger than the real gc cutoff, we will use
                 // the real cutoff.

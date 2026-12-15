@@ -1,4 +1,5 @@
 pub mod chaos_injector;
+mod csn;
 pub mod feature_flag;
 pub(crate) mod safekeeper_reconciler;
 mod safekeeper_service;
@@ -161,6 +162,7 @@ enum TenantOperations {
     TimelineGcBlockUnblock,
     DropDetached,
     DownloadHeatmapLayers,
+    TimelineCsn,
     TimelineLsnLease,
     TimelineSafekeeperMigrate,
 }

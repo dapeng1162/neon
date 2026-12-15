@@ -784,6 +784,9 @@ impl RemoteTimelineClient {
 
         // As documented in the struct definition, it's ok for latest_metadata to be
         // ahead of what's _actually_ on the remote during index upload.
+        // A raw PGDATA import discovers the real major version only once
+        // pg_control has been decoded. Publish the ABI with that metadata.
+        upload_queue.dirty.pg17_xid64 = Some(postgres_ffi::has_wide_xids(metadata.pg_version()));
         upload_queue.dirty.metadata = metadata.clone();
 
         self.schedule_index_upload(upload_queue);

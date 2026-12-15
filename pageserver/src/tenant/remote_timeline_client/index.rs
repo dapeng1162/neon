@@ -31,6 +31,12 @@ pub struct IndexPart {
     #[serde(default)]
     version: usize,
 
+    /// ABI of PG17 heap tuples, WAL and non-relation keys. Before v16
+    /// production timelines only used standard PostgreSQL. A wide build
+    /// must never infer a remote timeline's ABI from its own bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pg17_xid64: Option<bool>,
+
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<NaiveDateTime>,
@@ -148,17 +154,19 @@ impl IndexPart {
     /// - 13: +gc_compaction
     /// - 14: +marked_invisible_at
     /// - 15: +rel_size_migrated_at
-    const LATEST_VERSION: usize = 15;
+    /// - 16: +pg17_xid64
+    const LATEST_VERSION: usize = 16;
 
     // Versions we may see when reading from a bucket.
     pub const KNOWN_VERSIONS: &'static [usize] =
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
     pub const FILE_NAME: &'static str = "index_part.json";
 
     pub fn empty(metadata: TimelineMetadata) -> Self {
         IndexPart {
             version: Self::LATEST_VERSION,
+            pg17_xid64: Some(postgres_ffi::has_wide_xids(metadata.pg_version())),
             layer_metadata: Default::default(),
             disk_consistent_lsn: metadata.disk_consistent_lsn(),
             metadata,
@@ -174,6 +182,22 @@ impl IndexPart {
             marked_invisible_at: None,
             rel_size_migrated_at: None,
         }
+    }
+
+    /// Keep deserialization independent of the local build so that tools
+    /// such as the storage scrubber can inspect either type of bucket.
+    pub(crate) fn check_pg_abi(&self) -> anyhow::Result<()> {
+        let pg_version = self.metadata.pg_version();
+        let wide = match self.pg17_xid64 {
+            Some(wide) => wide,
+            None if self.version < 16 => false,
+            None => anyhow::bail!("missing pg17_xid64 in timeline index v{}", self.version),
+        };
+        anyhow::ensure!(
+            wide == postgres_ffi::has_wide_xids(pg_version),
+            "incompatible timeline ABI for {pg_version}, remote pg17_xid64={wide}"
+        );
+        Ok(())
     }
 
     pub fn version(&self) -> usize {
@@ -442,6 +466,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v16_indexpart_checks_pg_abi_before_attach() {
+        for version in [PgMajorVersion::PG14, PgMajorVersion::PG17] {
+            let meta = TimelineMetadata::new(
+                Lsn(0x2000),
+                None,
+                None,
+                Lsn::INVALID,
+                Lsn(8),
+                Lsn(8),
+                version,
+            )
+            .with_recalculated_checksum()
+            .unwrap();
+            let part = IndexPart::empty(meta);
+            assert_eq!(part.version(), 16);
+            let mut json = serde_json::to_value(&part).unwrap();
+            let wide = postgres_ffi::has_wide_xids(version);
+            assert_eq!(json["pg17_xid64"], wide);
+            let decode = |value: &serde_json::Value| {
+                IndexPart::from_json_bytes(&serde_json::to_vec(value).unwrap()).unwrap()
+            };
+            assert_eq!(decode(&json), part);
+            decode(&json).check_pg_abi().unwrap();
+            json["pg17_xid64"] = (!wide).into();
+            assert!(decode(&json).check_pg_abi().is_err());
+            json.as_object_mut().unwrap().remove("pg17_xid64");
+            assert!(decode(&json).check_pg_abi().is_err());
+            json["version"] = 15.into();
+            assert_eq!(decode(&json).check_pg_abi().is_ok(), !wide);
+        }
+    }
+
+    #[test]
     fn v1_indexpart_is_parsed() {
         let example = r#"{
             "version":1,
@@ -455,6 +512,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             // note this is not verified, could be anything, but exists for humans debugging.. could be the git version instead?
             version: 1,
             layer_metadata: HashMap::from([
@@ -505,6 +563,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             // note this is not verified, could be anything, but exists for humans debugging.. could be the git version instead?
             version: 1,
             layer_metadata: HashMap::from([
@@ -556,6 +615,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             // note this is not verified, could be anything, but exists for humans debugging.. could be the git version instead?
             version: 2,
             layer_metadata: HashMap::from([
@@ -602,6 +662,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             version: 1,
             layer_metadata: HashMap::new(),
             disk_consistent_lsn: "0/2532648".parse::<Lsn>().unwrap(),
@@ -660,6 +721,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             version: 4,
             layer_metadata: HashMap::from([
                 ("000000000000000000000000000000000000-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF__0000000001696070-00000000016960E9".parse().unwrap(), LayerFileMetadata {
@@ -710,6 +772,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             version: 5,
             layer_metadata: HashMap::from([
                 ("000000000000000000000000000000000000-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF__00000000014EF420-00000000014EF499".parse().unwrap(), LayerFileMetadata {
@@ -765,6 +828,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             version: 6,
             layer_metadata: HashMap::from([
                 ("000000000000000000000000000000000000-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF__0000000001696070-00000000016960E9".parse().unwrap(), LayerFileMetadata {
@@ -825,6 +889,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             version: 7,
             layer_metadata: HashMap::from([
                 ("000000000000000000000000000000000000-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF__0000000001696070-00000000016960E9".parse().unwrap(), LayerFileMetadata {
@@ -888,6 +953,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             version: 8,
             layer_metadata: HashMap::from([
                 ("000000000000000000000000000000000000-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF__0000000001696070-00000000016960E9".parse().unwrap(), LayerFileMetadata {
@@ -953,6 +1019,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             version: 9,
             layer_metadata: HashMap::from([
                 ("000000000000000000000000000000000000-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF__0000000001696070-00000000016960E9".parse().unwrap(), LayerFileMetadata {
@@ -1030,6 +1097,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             version: 10,
             layer_metadata: HashMap::from([
                 ("000000000000000000000000000000000000-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF__0000000001696070-00000000016960E9".parse().unwrap(), LayerFileMetadata {
@@ -1112,6 +1180,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             version: 11,
             layer_metadata: HashMap::from([
                 ("000000000000000000000000000000000000-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF__0000000001696070-00000000016960E9".parse().unwrap(), LayerFileMetadata {
@@ -1198,6 +1267,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             version: 13,
             layer_metadata: HashMap::from([
                 ("000000000000000000000000000000000000-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF__0000000001696070-00000000016960E9".parse().unwrap(), LayerFileMetadata {
@@ -1287,6 +1357,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             version: 14,
             layer_metadata: HashMap::from([
                 ("000000000000000000000000000000000000-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF__0000000001696070-00000000016960E9".parse().unwrap(), LayerFileMetadata {
@@ -1377,6 +1448,7 @@ mod tests {
         }"#;
 
         let expected = IndexPart {
+            pg17_xid64: None,
             version: 15,
             layer_metadata: HashMap::from([
                 ("000000000000000000000000000000000000-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF__0000000001696070-00000000016960E9".parse().unwrap(), LayerFileMetadata {

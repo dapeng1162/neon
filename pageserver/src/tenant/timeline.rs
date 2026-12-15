@@ -478,6 +478,16 @@ pub struct WalReceiverInfo {
     pub last_received_msg_ts: u128,
 }
 
+/// Both kinds of lease retain layers at this LSN. Only a CSN lease also
+/// pins the persistent cutoff so the exact version can survive a restart.
+pub(crate) struct TimelineLease {
+    /// The latest expiry of either kind of lease.
+    pub(crate) lease: LsnLease,
+    /// Independent of ordinary renewals. Keep an expired deadline to
+    /// distinguish a stale CSN from one lost during reattachment.
+    pub(crate) csn_valid_until: Option<SystemTime>,
+}
+
 /// Information about how much history needs to be retained, needed by
 /// Garbage Collection.
 #[derive(Default)]
@@ -493,7 +503,7 @@ pub(crate) struct GcInfo {
     pub(crate) cutoffs: GcCutoffs,
 
     /// Leases granted to particular LSNs.
-    pub(crate) leases: BTreeMap<Lsn, LsnLease>,
+    pub(crate) leases: BTreeMap<Lsn, TimelineLease>,
 
     /// Whether our branch point is within our ancestor's PITR interval (for cost estimation)
     pub(crate) within_ancestor_pitr: bool,
@@ -502,6 +512,16 @@ pub(crate) struct GcInfo {
 impl GcInfo {
     pub(crate) fn min_cutoff(&self) -> Lsn {
         self.cutoffs.select_min()
+    }
+
+    pub(crate) fn oldest_csn_lease(&self) -> Option<Lsn> {
+        let now = SystemTime::now();
+        self.leases.iter().find_map(|(lsn, entry)| {
+            entry
+                .csn_valid_until
+                .is_some_and(|until| until > now)
+                .then_some(*lsn)
+        })
     }
 
     pub(super) fn insert_child(
@@ -1948,7 +1968,14 @@ impl Timeline {
         length: Duration,
         ctx: &RequestContext,
     ) -> anyhow::Result<LsnLease> {
-        self.make_lsn_lease(lsn, length, false, ctx)
+        let mut lease = self.make_lsn_lease(lsn, length, false, ctx)?;
+        // A compute whose clock lags ours could mistake "now" for a short
+        // valid lease and renew in a tight loop. Only change the reply, and
+        // preserve a longer lease already protecting this LSN.
+        if length.is_zero() && lease.valid_until <= SystemTime::now() {
+            lease.valid_until = SystemTime::UNIX_EPOCH;
+        }
+        Ok(lease)
     }
 
     /// Obtains a temporary lease blocking garbage collection for the given LSN.
@@ -1979,7 +2006,7 @@ impl Timeline {
 
             match entry {
                 Entry::Occupied(mut occupied) => {
-                    let existing_lease = occupied.get_mut();
+                    let existing_lease = &mut occupied.get_mut().lease;
                     if valid_until > existing_lease.valid_until {
                         existing_lease.valid_until = valid_until;
                         let dt: DateTime<Utc> = valid_until.into();
@@ -2021,7 +2048,13 @@ impl Timeline {
 
                     let dt: DateTime<Utc> = valid_until.into();
                     info!("lease created, valid until {}", dt);
-                    vacant.insert(LsnLease { valid_until }).clone()
+                    vacant
+                        .insert(TimelineLease {
+                            lease: LsnLease { valid_until },
+                            csn_valid_until: None,
+                        })
+                        .lease
+                        .clone()
                 }
             }
         };
@@ -6801,7 +6834,11 @@ impl Timeline {
         let (space_cutoff, time_cutoff, retain_lsns, max_lsn_with_valid_lease) = {
             let gc_info = self.gc_info.read().unwrap();
 
-            let space_cutoff = min(gc_info.cutoffs.space, self.get_disk_consistent_lsn());
+            // The lease map is volatile, but the applied cutoff survives a
+            // restart. Also cap the horizon used by GC compaction. After
+            // reattachment the ordinary lease grace period allows renewals.
+            let space_cutoff = min(gc_info.cutoffs.space, self.get_disk_consistent_lsn())
+                .min(gc_info.oldest_csn_lease().unwrap_or(Lsn::MAX));
             let time_cutoff = gc_info.cutoffs.time;
             let retain_lsns = gc_info
                 .retain_lsns
@@ -6903,6 +6940,18 @@ impl Timeline {
         //
         // The GC cutoff should only ever move forwards.
         let waitlist = {
+            // A renewed attachment can reopen the lease grace period after
+            // we planned this GC. Serialize the final check and publication
+            // with init_csn_lease, which takes gc_info before reading the
+            // applied cutoff. Drop both locks before waiting for old readers.
+            let gc_info = self.gc_info.read().unwrap();
+            if let Some(csn) = gc_info
+                .oldest_csn_lease()
+                .filter(|lsn| *lsn < new_gc_cutoff)
+            {
+                info!("Skipping stale GC plan at {new_gc_cutoff} after CSN renewal at {csn}");
+                return Ok(result);
+            }
             let write_guard = self.applied_gc_cutoff_lsn.lock_for_write();
             if *write_guard > new_gc_cutoff {
                 return Err(GcError::BadLsn {
@@ -8015,6 +8064,53 @@ mod tests {
     use crate::tenant::timeline::layer_manager::LayerManagerLockHolder;
     use crate::tenant::timeline::{DeltaLayerTestDesc, EvictionError};
     use crate::tenant::{PreviousHeatmap, Timeline};
+
+    #[tokio::test]
+    async fn csn_lease_renewed_after_gc_plan() -> anyhow::Result<()> {
+        let version = PgMajorVersion::PG17;
+        if !postgres_ffi::has_wide_xids(version) {
+            return Ok(());
+        }
+        let mut harness = TenantHarness::create("csn_lease_renewed_after_gc_plan").await?;
+        harness.tenant_conf.lsn_lease_length = Some(std::time::Duration::from_secs(60));
+        let (tenant, ctx) = harness.load().await;
+        let timeline = tenant
+            .create_test_timeline(TimelineId::generate(), Lsn(8), version, &ctx)
+            .await?;
+        let planned = Lsn(0x2800);
+        let renewed = Lsn(0x2000);
+        let mut m = timeline.begin_modification(planned);
+        m.put_checkpoint(postgres_ffi::v17::ZERO_CHECKPOINT.clone())?;
+        m.commit(&ctx).await?;
+        timeline.freeze_and_flush().await?;
+        let applied = *timeline.get_applied_gc_cutoff_lsn();
+        assert!(applied < renewed);
+        {
+            let mut gc = timeline.gc_info.write().unwrap();
+            gc.cutoffs.space = planned;
+            gc.cutoffs.time = Some(planned);
+            assert!(gc.leases.is_empty());
+        }
+
+        // Restore an exact lease during attachment grace, between planning
+        // and publishing a GC that saw no leases.
+        assert!(timeline.is_gc_blocked_by_lsn_lease_deadline());
+        assert!(timeline.init_csn_lease(renewed, false).is_err());
+        timeline.init_csn_lease(renewed, true)?;
+        let stale = timeline
+            .gc_timeline(planned, Some(planned), vec![], None, planned)
+            .await?;
+        assert_eq!(stale.layers_total, 0);
+        assert_eq!(*timeline.get_applied_gc_cutoff_lsn(), applied);
+
+        // A fresh plan can advance the cutoff to the lease and keep it readable.
+        let fresh = timeline.gc().await?;
+        assert!(fresh.layers_total > 0);
+        assert_eq!(*timeline.get_applied_gc_cutoff_lsn(), renewed);
+        timeline.init_csn_lease(renewed, true)?;
+        assert!(timeline.init_csn_lease(Lsn(0x1800), true).is_err());
+        Ok(())
+    }
 
     fn assert_heatmaps_have_same_layers(lhs: &HeatMapTimeline, rhs: &HeatMapTimeline) {
         assert_eq!(lhs.all_layers().count(), rhs.all_layers().count());

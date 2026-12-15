@@ -226,9 +226,9 @@ impl Lsn {
         Lsn((self.0 + 7) & !7)
     }
 
-    /// Align LSN on 8-byte boundary (alignment of WAL records).
+    /// Check WAL record alignment without rounding past the end of the LSN range.
     pub fn is_aligned(&self) -> bool {
-        *self == self.align()
+        self.0 & 7 == 0
     }
 
     /// Return if the LSN is valid
@@ -471,6 +471,16 @@ mod tests {
         assert_eq!(Lsn(0x2000000).calc_padding(seg_sz as u64), 0u64);
         assert_eq!(Lsn(0xffff01).calc_padding(8u32), 7u64);
         assert_eq!(Lsn(0xffff00).calc_padding(8u32), 0u64);
+    }
+
+    #[test]
+    fn test_lsn_alignment_at_bounds() {
+        assert!(Lsn(0).is_aligned());
+        assert!(Lsn(u64::MAX - 7).is_aligned());
+        assert!(!Lsn(u64::MAX - 8).is_aligned());
+        for value in (u64::MAX - 6)..=u64::MAX {
+            assert!(!Lsn(value).is_aligned());
+        }
     }
 
     #[test]

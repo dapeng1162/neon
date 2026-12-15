@@ -4,6 +4,7 @@
 use anyhow::Result;
 use bytes::BufMut;
 use futures::StreamExt;
+use pageserver_api::models::CsnResolveRequest;
 use postgres_ffi::pg_constants::*;
 use postgres_ffi::v17::{self as pg, bindings::*, wal_generator::Record};
 use postgres_ffi::waldecoder::WalStreamDecoder;
@@ -169,6 +170,69 @@ fn prepare_with_subtransaction() -> Vec<u8> {
     (&mut prepare[std::mem::offset_of!(xl_xact_prepare, gidlen)..]).put_u16_le(4);
     prepare.put_u64_le(XID + 1);
     prepare
+}
+
+fn clog_truncate(xid: u64, db: u32) -> Vec<u8> {
+    let mut rec = Vec::new();
+    rec.put_u64_le(xid / u64::from(CLOG_XACTS_PER_PAGE));
+    rec.put_u64_le(xid);
+    rec.put_u32_le(db);
+    rec.put_u32_le(0);
+    rec
+}
+
+#[tokio::test]
+async fn wide_checkpoint_oldest_xid_database() -> Result<()> {
+    if !has_wide_xids(VERSION) {
+        return Ok(());
+    }
+    let harness = TenantHarness::create("csn_checkpoint_oldest_db").await?;
+    let (tenant, ctx) = harness.load().await;
+    let tline = tenant
+        .create_test_timeline(TIMELINE_ID, Lsn(8), VERSION, &ctx)
+        .await?;
+    let start = Lsn(0x1000);
+    let stale = XID - (1 << 32);
+    let mut cp = pg::CheckPoint::decode(&pg::ZERO_CHECKPOINT)?;
+    cp.nextXid.value = XID + 3;
+    cp.oldestXid = WalXid::try_from(stale)?;
+    cp.oldestXidDB = 1;
+    let mut m = tline.begin_modification(start);
+    m.put_checkpoint(cp.encode()?)?;
+    m.commit(&ctx).await?;
+    let mut wal = WalIngest::new(&tline, start, &ctx).await?;
+    ingest(
+        &tline,
+        &mut wal,
+        &ctx,
+        RM_CLOG_ID,
+        CLOG_TRUNCATE,
+        0,
+        clog_truncate(XID, 2),
+    )
+    .await?;
+
+    // The stale checkpoint and the truncation have identical low 32 bits.
+    // At an equal full XID a different database can hold the minimum.
+    for (info, oldest, db, expected) in [
+        (XLOG_CHECKPOINT_ONLINE, stale, 1, (XID, 2)),
+        (XLOG_CHECKPOINT_SHUTDOWN, stale, 1, (XID, 2)),
+        (XLOG_CHECKPOINT_ONLINE, XID, 3, (XID, 3)),
+        (XLOG_CHECKPOINT_SHUTDOWN, XID, 4, (XID, 4)),
+        (XLOG_CHECKPOINT_ONLINE, XID + 1, 5, (XID + 1, 5)),
+        (XLOG_CHECKPOINT_SHUTDOWN, XID + 2, 6, (XID + 2, 6)),
+    ] {
+        cp.oldestXid = WalXid::try_from(oldest)?;
+        cp.oldestXidDB = db;
+        let payload = cp.encode()?.to_vec();
+        let end = ingest(&tline, &mut wal, &ctx, RM_XLOG_ID, info, 0, payload).await?;
+        let stored = pg::CheckPoint::decode(&tline.get_checkpoint(end, &ctx).await?)?;
+        assert_eq!(
+            (wal_xid_value(stored.oldestXid), stored.oldestXidDB),
+            expected
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -389,12 +453,118 @@ async fn backup_preloads_only_writable_wide_slru_segments() -> Result<()> {
 }
 
 #[tokio::test]
+async fn csn_lease_boundary_and_expiry() -> Result<()> {
+    if !has_wide_xids(VERSION) {
+        return Ok(());
+    }
+    let mut harness = TenantHarness::create("csn_lease").await?;
+    harness.tenant_conf.lsn_lease_length = Some(std::time::Duration::from_secs(60));
+    let (tenant, ctx) = harness.load().await;
+    let tline = tenant
+        .create_test_timeline(TIMELINE_ID, Lsn(8), VERSION, &ctx)
+        .await?;
+    let boundary = Lsn(0x2000);
+    let mut m = tline.begin_modification(Lsn(0x3000));
+    m.put_checkpoint(pg::ZERO_CHECKPOINT.clone())?;
+    m.commit(&ctx).await?;
+    for invalid in [Lsn::INVALID, Lsn(0x2001), Lsn(0x3008), Lsn::MAX] {
+        assert!(tline.init_csn_lease(invalid, false).is_err());
+    }
+    let lease = tline.init_csn_lease(boundary, false)?;
+    {
+        let mut gc = tline.gc_info.write().unwrap();
+        assert_eq!(gc.leases.keys().copied().collect::<Vec<_>>(), [boundary]);
+        assert_eq!(gc.oldest_csn_lease(), Some(boundary));
+        gc.cutoffs.time = Some(Lsn(0x2800));
+    }
+    // A retained exact version can be renewed. A new request behind PITR,
+    // or even a matching stale entry left over from the last GC, cannot.
+    assert!(tline.init_csn_lease(boundary, false)?.valid_until >= lease.valid_until);
+    assert!(tline.init_csn_lease(Lsn(0x2008), false).is_err());
+    {
+        let mut gc = tline.gc_info.write().unwrap();
+        let entry = gc.leases.get_mut(&boundary).unwrap();
+        entry.lease.valid_until = std::time::UNIX_EPOCH;
+        entry.csn_valid_until = Some(std::time::UNIX_EPOCH);
+        assert_eq!(gc.oldest_csn_lease(), None);
+    }
+    assert!(tline.init_csn_lease(boundary, false).is_err());
+    assert!(tline.init_csn_lease(boundary, true).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn csn_lease_shared_lsn_independent_expiry() -> Result<()> {
+    if !has_wide_xids(VERSION) {
+        return Ok(());
+    }
+    let length = std::time::Duration::from_secs(60);
+    let mut harness = TenantHarness::create("csn_shared_lease").await?;
+    harness.tenant_conf.lsn_lease_length = Some(length);
+    let (tenant, ctx) = harness.load().await;
+    let tline = tenant
+        .create_test_timeline(TIMELINE_ID, Lsn(8), VERSION, &ctx)
+        .await?;
+    let mut m = tline.begin_modification(Lsn(0x3000));
+    m.put_checkpoint(pg::ZERO_CHECKPOINT.clone())?;
+    m.commit(&ctx).await?;
+
+    let exact_first = Lsn(0x1000);
+    let ordinary_first = Lsn(0x1800);
+    let original = tline.init_csn_lease(exact_first, false)?;
+    {
+        let mut gc = tline.gc_info.write().unwrap();
+        gc.cutoffs.space = Lsn(0x2800);
+        gc.cutoffs.time = Some(Lsn(0x2800));
+    }
+
+    // An ordinary renewal after attach must leave room for an exact
+    // renewal, without admitting a new snapshot behind the planned cutoff.
+    assert!(tline.is_gc_blocked_by_lsn_lease_deadline());
+    let ordinary = tline.renew_lsn_lease(ordinary_first, length * 2, &ctx)?;
+    assert!(tline.init_csn_lease(ordinary_first, false).is_err());
+    let exact = tline.init_csn_lease(ordinary_first, true)?;
+    assert!(exact.valid_until < ordinary.valid_until);
+
+    // The reverse order must extend layer retention only. Simulate the
+    // shorter CSN deadline passing without sleeping or changing the clock.
+    let extended = tline.renew_lsn_lease(exact_first, length * 2, &ctx)?;
+    {
+        let mut gc = tline.gc_info.write().unwrap();
+        assert_eq!(gc.oldest_csn_lease(), Some(exact_first));
+        assert_eq!(
+            gc.leases[&ordinary_first].lease.valid_until,
+            ordinary.valid_until
+        );
+        assert_eq!(
+            gc.leases[&ordinary_first].csn_valid_until,
+            Some(exact.valid_until)
+        );
+        let entry = gc.leases.get_mut(&exact_first).unwrap();
+        assert_eq!(entry.lease.valid_until, extended.valid_until);
+        assert_eq!(entry.csn_valid_until, Some(original.valid_until));
+        entry.csn_valid_until = Some(std::time::UNIX_EPOCH);
+        assert_eq!(gc.oldest_csn_lease(), Some(ordinary_first));
+    }
+    let renewed = tline.renew_lsn_lease(exact_first, length * 3, &ctx)?;
+    assert!(renewed.valid_until > extended.valid_until);
+    assert!(tline.init_csn_lease(exact_first, true).is_err());
+    assert!(tline.init_csn_lease(exact_first, false).is_err());
+    assert_eq!(
+        tline.gc_info.read().unwrap().oldest_csn_lease(),
+        Some(ordinary_first)
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn wide_commit_publish_branch_and_truncate() -> Result<()> {
     if !has_wide_xids(VERSION) {
         return Ok(());
     }
 
     let mut harness = TenantHarness::create("csn_branch").await?;
+    harness.tenant_conf.lsn_lease_length = Some(std::time::Duration::from_secs(60));
     harness.tenant_conf.lazy_slru_download = Some(true);
     let (tenant, ctx) = harness.load().await;
     let tline = tenant
@@ -465,6 +635,9 @@ async fn wide_commit_publish_branch_and_truncate() -> Result<()> {
     assert_eq!(cp.published_csn(), Lsn::INVALID);
     assert!(cp.nextXid.value > XID + 1);
 
+    let resolve = |upper, xids| tline.resolve_csn(CsnResolveRequest { upper, xids }, &ctx);
+    assert!(resolve(committed, vec![]).await.is_err());
+
     let published = emit!(
         RM_CLOG_ID,
         CLOG_CSN_PUBLISH,
@@ -473,6 +646,25 @@ async fn wide_commit_publish_branch_and_truncate() -> Result<()> {
     );
     let cp = pg::CheckPoint::decode(&tline.get_checkpoint(published, &ctx).await?)?;
     assert_eq!(cp.published_csn(), committed);
+
+    let snapshot = resolve(published, vec![]).await?;
+    assert_eq!(snapshot.csn, committed);
+    assert_eq!(snapshot.published_csn, committed);
+    assert!(snapshot.csns.is_empty());
+    assert!(resolve(prepared, vec![]).await.is_err());
+    assert!(resolve(published, vec![XID]).await.is_err());
+    let batch = resolve(committed, vec![XID + 1, 0, XID, XID + 1, XID + 2, u64::MAX]).await?;
+    assert_eq!(
+        batch.csns,
+        [
+            Some(committed),
+            None,
+            Some(committed),
+            Some(committed),
+            None,
+            None
+        ]
+    );
 
     // A well-formed checkpoint (or announcement) cannot manufacture an
     // unobserved COMMIT between the most recent COMMIT and its publication.
@@ -636,6 +828,21 @@ async fn wide_commit_publish_branch_and_truncate() -> Result<()> {
             .await?
     );
 
+    // Truncation on the parent must not change previously leased answers.
+    assert_eq!(resolve(committed, vec![XID]).await?.csns, [Some(committed)]);
+    assert!(
+        branch
+            .resolve_csn(
+                CsnResolveRequest {
+                    upper: committed,
+                    xids: vec![]
+                },
+                &ctx
+            )
+            .await
+            .is_err()
+    );
+
     // One CLOG segment holds 32 CSNLOG segments. Exercise the shared
     // boundary where both directories must discard the preceding segment.
     let boundary = (1_u64 << 54) + u64::from(CLOG_XACTS_PER_PAGE * SLRU_PAGES_PER_SEGMENT);
@@ -669,14 +876,6 @@ async fn wide_commit_publish_branch_and_truncate() -> Result<()> {
         boundary - 1,
         commit
     );
-    let truncate = |xid: u64| {
-        let mut rec = Vec::new();
-        rec.put_u64_le(xid / u64::from(CLOG_XACTS_PER_PAGE));
-        rec.put_u64_le(xid);
-        rec.put_u32_le(2);
-        rec.put_u32_le(0);
-        rec
-    };
     // A future horizon must fail without changing the checkpoint or dropping pages.
     assert!(
         ingest(
@@ -686,12 +885,12 @@ async fn wide_commit_publish_branch_and_truncate() -> Result<()> {
             RM_CLOG_ID,
             CLOG_TRUNCATE,
             0,
-            truncate(boundary + 65536)
+            clog_truncate(boundary + 65536, 2)
         )
         .await
         .is_err()
     );
-    let until = emit!(RM_CLOG_ID, CLOG_TRUNCATE, 0, truncate(boundary));
+    let until = emit!(RM_CLOG_ID, CLOG_TRUNCATE, 0, clog_truncate(boundary, 2));
     for (kind, _, p) in pages {
         let seg = p / u64::from(SLRU_PAGES_PER_SEGMENT);
         assert!(seg > u64::from(u32::MAX));
@@ -712,10 +911,26 @@ async fn wide_commit_publish_branch_and_truncate() -> Result<()> {
             assert_eq!(&next[..8], end.0.to_le_bytes());
         }
     }
-    let replayed = emit!(RM_CLOG_ID, CLOG_TRUNCATE, 0, truncate(XID + 1));
+    let replayed = emit!(RM_CLOG_ID, CLOG_TRUNCATE, 0, clog_truncate(XID + 1, 2));
     let cp = pg::CheckPoint::decode(&tline.get_checkpoint(replayed, &ctx).await?)?;
     assert_eq!(wal_xid_value(cp.oldestXid), boundary);
     assert_eq!(cp.redo_csn(), end);
     assert_eq!(cp.published_csn(), committed);
+    emit!(
+        RM_CLOG_ID,
+        CLOG_CSN_PUBLISH,
+        0,
+        end.0.to_le_bytes().to_vec()
+    );
+    // The upper bound here is an ABORT, not a COMMIT. Snapshot resolution
+    // rounds down, whereas a lookup must preserve the cut exactly.
+    assert_eq!(resolve(aborted, vec![]).await?.csn, committed);
+    assert!(resolve(aborted, vec![XID]).await.is_err());
+    assert_eq!(
+        resolve(end, vec![XID, XID + 1, XID + 2, boundary])
+            .await?
+            .csns,
+        [None, Some(committed), None, Some(end)]
+    );
     Ok(())
 }

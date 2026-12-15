@@ -2,10 +2,11 @@ use std::time::Duration;
 
 use pageserver_api::models::detach_ancestor::AncestorDetached;
 use pageserver_api::models::{
-    DetachBehavior, LocationConfig, LocationConfigListResponse, LsnLease, PageserverUtilization,
-    SecondaryProgress, TenantScanRemoteStorageResponse, TenantShardSplitRequest,
-    TenantShardSplitResponse, TenantWaitLsnRequest, TimelineArchivalConfigRequest,
-    TimelineCreateRequest, TimelineInfo, TopTenantShardsRequest, TopTenantShardsResponse,
+    CsnLeaseRequest, CsnResolution, CsnResolveRequest, DetachBehavior, LocationConfig,
+    LocationConfigListResponse, LsnLease, PageserverUtilization, SecondaryProgress,
+    TenantScanRemoteStorageResponse, TenantShardSplitRequest, TenantShardSplitResponse,
+    TenantWaitLsnRequest, TimelineArchivalConfigRequest, TimelineCreateRequest, TimelineInfo,
+    TopTenantShardsRequest, TopTenantShardsResponse,
 };
 use pageserver_api::shard::TenantShardId;
 use pageserver_client::BlockUnblock;
@@ -249,6 +250,38 @@ impl PageserverClient {
             &self.node_id_label,
             self.inner
                 .timeline_delete(tenant_shard_id, timeline_id)
+                .await
+        )
+    }
+
+    pub(crate) async fn timeline_csn_resolve(
+        &self,
+        tenant_shard_id: TenantShardId,
+        timeline_id: TimelineId,
+        req: &CsnResolveRequest,
+    ) -> Result<CsnResolution> {
+        measured_request!(
+            "timeline_csn_resolve",
+            crate::metrics::Method::Post,
+            &self.node_id_label,
+            self.inner
+                .timeline_csn_resolve(tenant_shard_id, timeline_id, req)
+                .await
+        )
+    }
+
+    pub(crate) async fn timeline_csn_lease(
+        &self,
+        tenant_shard_id: TenantShardId,
+        timeline_id: TimelineId,
+        req: CsnLeaseRequest,
+    ) -> Result<LsnLease> {
+        measured_request!(
+            "timeline_csn_lease",
+            crate::metrics::Method::Post,
+            &self.node_id_label,
+            self.inner
+                .timeline_csn_lease(tenant_shard_id, timeline_id, req)
                 .await
         )
     }

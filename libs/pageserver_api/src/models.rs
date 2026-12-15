@@ -454,6 +454,60 @@ impl ImportPgdataIdempotencyKey {
     }
 }
 
+/// Upper bound only. The returned cut is always a real COMMIT end.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CsnSnapshotRequest {
+    pub max_lsn: Option<Lsn>,
+}
+
+/// Decimal strings avoid lossy conversions through JSON doubles.
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CsnLookupRequest {
+    pub csn: Lsn,
+    #[serde_as(as = "Vec<serde_with::DisplayFromStr>")]
+    pub xids: Vec<u64>,
+}
+
+pub const MAX_CSN_LOOKUP_XIDS: usize = 1024;
+
+/// Internal controller to shard zero request. Nonempty batches require an
+/// exact cut so that paginating a lookup cannot silently change snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CsnResolveRequest {
+    pub upper: Lsn,
+    pub xids: Vec<u64>,
+}
+
+/// Internal request for an exact COMMIT end. Only a lookup on a previously
+/// chosen cut may use the renewal grace period during reattachment.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CsnLeaseRequest {
+    pub lsn: Lsn,
+    pub renew: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CsnResolution {
+    pub csn: Lsn,
+    pub published_csn: Lsn,
+    /// In request order, with None for XIDs without a retained commit at the cut.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub csns: Vec<Option<Lsn>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CsnSnapshot {
+    #[serde(flatten)]
+    pub resolution: CsnResolution,
+    pub readable_lsn: Lsn,
+    pub lease: LsnLease,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct LsnLeaseRequest {
     pub lsn: Lsn,

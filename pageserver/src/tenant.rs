@@ -1174,6 +1174,11 @@ impl TenantShard {
     ) -> anyhow::Result<TimelineInitAndSyncResult> {
         let tenant_id = self.tenant_shard_id;
 
+        index_part.check_pg_abi()?;
+        anyhow::ensure!(
+            index_part.metadata.pg_version() == metadata.pg_version(),
+            "index and timeline PostgreSQL versions differ"
+        );
         let import_pgdata = index_part.import_pgdata.clone();
         let idempotency = match &import_pgdata {
             Some(import_pgdata) => {
@@ -3960,6 +3965,8 @@ impl TenantShard {
                 MaybeDeletedIndexPart::IndexPart(p) => p,
             };
 
+            index_part.check_pg_abi()?;
+
             // A shard split may not take place while a timeline import is on-going
             // for the tenant. Timeline imports run as part of each tenant shard
             // and rely on the sharding scheme to split the work among pageservers.
@@ -4844,9 +4851,11 @@ impl TenantShard {
             {
                 let mut target = timeline.gc_info.write().unwrap();
 
-                // Cull any expired leases
+                // Layers remain protected through the later of the ordinary and CSN deadlines.
                 let now = SystemTime::now();
-                target.leases.retain(|_, lease| !lease.is_expired(&now));
+                target
+                    .leases
+                    .retain(|_, entry| !entry.lease.is_expired(&now));
 
                 timeline
                     .metrics
@@ -9480,6 +9489,20 @@ mod tests {
             );
         });
 
+        // A zero-length renewal without existing protection must look expired
+        // even to a compute whose clock is slightly behind the pageserver.
+        let unprotected = Lsn(0x40);
+        let first = timeline.renew_lsn_lease(unprotected, Duration::ZERO, &ctx)?;
+        let repeated = timeline.renew_lsn_lease(unprotected, Duration::ZERO, &ctx)?;
+        assert_eq!(first.valid_until, SystemTime::UNIX_EPOCH);
+        assert_eq!(repeated.valid_until, SystemTime::UNIX_EPOCH);
+        let stored = timeline.gc_info.read().unwrap().leases[&unprotected]
+            .lease
+            .valid_until;
+        assert!(stored > SystemTime::UNIX_EPOCH);
+        let initial = timeline.init_lsn_lease(unprotected, Duration::ZERO, &ctx)?;
+        assert!(initial.valid_until > SystemTime::UNIX_EPOCH);
+
         let updated_lease_0 = timeline
             .renew_lsn_lease(Lsn(leased_lsns[0]), Duration::from_secs(0), &ctx)
             .expect("lease renewal should succeed");
@@ -9533,6 +9556,9 @@ mod tests {
         timeline
             .init_lsn_lease(Lsn(0x80), timeline.get_lsn_lease_length(), &ctx)
             .expect_err("lease request on GC-ed LSN should fail");
+        timeline
+            .renew_lsn_lease(Lsn(0x80), Duration::ZERO, &ctx)
+            .expect_err("zero-length renewal on GC-ed LSN should fail");
 
         // Should still be able to renew a currently valid lease
         // Assumption: original lease to is still valid for 0/50.

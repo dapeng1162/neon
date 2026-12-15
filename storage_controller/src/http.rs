@@ -25,9 +25,10 @@ use pageserver_api::controller_api::{
     TimelineImportRequest, TimelineSafekeeperMigrateRequest,
 };
 use pageserver_api::models::{
-    DetachBehavior, LsnLeaseRequest, TenantConfigPatchRequest, TenantConfigRequest,
-    TenantLocationConfigRequest, TenantShardSplitRequest, TenantTimeTravelRequest,
-    TimelineArchivalConfigRequest, TimelineCreateRequest,
+    CsnLookupRequest, CsnSnapshotRequest, DetachBehavior, LsnLeaseRequest, MAX_CSN_LOOKUP_XIDS,
+    TenantConfigPatchRequest, TenantConfigRequest, TenantLocationConfigRequest,
+    TenantShardSplitRequest, TenantTimeTravelRequest, TimelineArchivalConfigRequest,
+    TimelineCreateRequest,
 };
 use pageserver_api::shard::TenantShardId;
 use pageserver_api::upcall_api::{
@@ -681,6 +682,43 @@ async fn handle_tenant_timeline_safekeeper_migrate_abort(
         .await?;
 
     json_response(StatusCode::OK, ())
+}
+
+async fn handle_csn(
+    service: Arc<Service>,
+    req: Request<Body>,
+    lookup: bool,
+) -> Result<Response<Body>, ApiError> {
+    let tenant_id: TenantId = parse_request_param(&req, "tenant_id")?;
+    let timeline_id: TimelineId = parse_request_param(&req, "timeline_id")?;
+    check_permissions(&req, Scope::PageServerApi)?;
+    maybe_rate_limit(&req, tenant_id).await;
+    let mut req = match maybe_forward(req).await {
+        ForwardOutcome::Forwarded(res) => return res,
+        ForwardOutcome::NotForwarded(req) => req,
+    };
+
+    let (bound, xids) = if lookup {
+        let batch = json_request::<CsnLookupRequest>(&mut req).await?;
+        if !batch.csn.is_valid()
+            || !batch.csn.is_aligned()
+            || !(1..=MAX_CSN_LOOKUP_XIDS).contains(&batch.xids.len())
+        {
+            return Err(ApiError::BadRequest(anyhow::anyhow!(
+                "expected an aligned commit CSN and 1..={MAX_CSN_LOOKUP_XIDS} XIDs"
+            )));
+        }
+        (Some(batch.csn), batch.xids)
+    } else {
+        (
+            json_request::<CsnSnapshotRequest>(&mut req).await?.max_lsn,
+            Vec::new(),
+        )
+    };
+    let snapshot = service
+        .tenant_timeline_csn(tenant_id, timeline_id, bound, xids)
+        .await?;
+    json_response(StatusCode::OK, snapshot)
 }
 
 async fn handle_tenant_timeline_lsn_lease(
@@ -2636,6 +2674,26 @@ pub fn make_router(
                     r,
                     handle_tenant_timeline_safekeeper_migrate_abort,
                     RequestName("v1_tenant_timeline_safekeeper_migrate_abort"),
+                )
+            },
+        )
+        .post(
+            "/v1/tenant/:tenant_id/timeline/:timeline_id/csn_snapshot",
+            |r| {
+                tenant_service_handler(
+                    r,
+                    |service, req| handle_csn(service, req, false),
+                    RequestName("v1_tenant_timeline_csn_snapshot"),
+                )
+            },
+        )
+        .post(
+            "/v1/tenant/:tenant_id/timeline/:timeline_id/csn_lookup",
+            |r| {
+                tenant_service_handler(
+                    r,
+                    |service, req| handle_csn(service, req, true),
+                    RequestName("v1_tenant_timeline_csn_lookup"),
                 )
             },
         )

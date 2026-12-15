@@ -3,19 +3,29 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from datetime import UTC, datetime
+from threading import Barrier, Event
+from time import perf_counter
 from typing import TYPE_CHECKING
 
 import pytest
+from fixtures.auth_tokens import TokenScope
 from fixtures.common_types import Lsn, TimelineId
-from fixtures.neon_fixtures import import_timeline_from_vanilla_postgres, wait_for_wal_insert_lsn
+from fixtures.log_helper import log
+from fixtures.neon_fixtures import (
+    StorageControllerApiException,
+    import_timeline_from_vanilla_postgres,
+    tenant_get_shards,
+    wait_for_wal_insert_lsn,
+)
+from fixtures.pageserver.utils import wait_for_last_record_lsn
 from fixtures.pg_version import PgVersion
 from fixtures.utils import query_scalar, wait_until
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from fixtures.neon_fixtures import Endpoint, NeonEnvBuilder, PgBin, VanillaPostgres
+    from fixtures.neon_fixtures import Endpoint, NeonEnv, NeonEnvBuilder, PgBin, VanillaPostgres
     from fixtures.port_distributor import PortDistributor
 
 
@@ -43,7 +53,9 @@ def csn_env(
     test_output_dir: Path,
     vanilla_pg: VanillaPostgres,
 ):
-    env = neon_env_builder.init_start(initial_tenant_conf={"lazy_slru_download": True})
+    env = neon_env_builder.init_start(
+        initial_tenant_conf={"lazy_slru_download": True, "lsn_lease_length": "60s"}
+    )
     pg_bin.run_capture(["pg_resetwal", "-x", str(FIRST_XID), str(vanilla_pg.pgdatadir)])
     vanilla_pg.start()
     vanilla_pg.safe_psql("CREATE ROLE cloud_admin LOGIN SUPERUSER")
@@ -63,6 +75,17 @@ def published(endpoint: Endpoint, target: Lsn) -> None:
         assert value >= target
 
     wait_until(check, timeout=30, interval=0.1)
+
+
+def csn_request(env: NeonEnv, timeline: TimelineId, op: str, **payload):
+    controller = env.storage_controller
+    return controller.request(
+        "POST",
+        f"{controller.api}/v1/tenant/{env.initial_tenant}/timeline/{timeline}/csn_{op}",
+        headers=controller.headers(TokenScope.PAGE_SERVER_API),
+        json=payload,
+        timeout=15,
+    ).json()
 
 
 def verify(endpoint: Endpoint, expected: list[int], xid: int, csn: Lsn):
@@ -119,6 +142,16 @@ def test_csnlog_branch_and_recovery(csn_env):
             assert reader.safe_psql_scalar(f"SELECT pg_xact_csn('{prepared}')") is None
 
     wait_for_wal_insert_lsn(env, primary, env.initial_tenant, timeline)
+    # The controller API transports XIDs as decimal strings, including
+    # high-bit values and siblings split by a rollback to a savepoint.
+    batch = csn_request(
+        env,
+        timeline,
+        "lookup",
+        csn=str(end),
+        xids=[str(x) for x in (xid, child, aborted, prepared)],
+    )
+    assert batch["csns"] == [str(end), str(end), None, None]
     env.create_branch("at_commit", ancestor_branch_name="wide", ancestor_start_lsn=end)
     branch = env.endpoints.create_start("at_commit", config_lines=WRITER)
     # The first write and checkpoint must not shadow an earlier page in the same segment.
@@ -145,6 +178,9 @@ def test_csnlog_branch_and_recovery(csn_env):
     published(reader, commit)
     verify(reader, [0, 1, 2, 4, 5], prepared, commit)
     assert reader.safe_psql_scalar("SELECT pg_csn_hole_seconds()") == 0
+    wait_for_wal_insert_lsn(env, restored, env.initial_tenant, timeline)
+    batch = csn_request(env, timeline, "lookup", csn=str(commit), xids=[str(prepared), str(child)])
+    assert batch["csns"] == [str(commit), str(end)]
 
 
 def test_csnlog_lazy_segments(csn_env):
@@ -165,7 +201,9 @@ def test_csnlog_lazy_segments(csn_env):
         cur.execute("CHECKPOINT")
     wait_for_wal_insert_lsn(env, primary, env.initial_tenant, timeline)
     primary.stop_and_destroy(mode="fast")
+    started = perf_counter()
     restored = env.endpoints.create_start("wide", config_lines=WRITER)
+    startup_ms = (perf_counter() - started) * 1000
     data = restored.pg_data_dir_path()
     historical = []
     for kind, per_segment in [("pg_xact", 1048576), ("pg_csnlog", 32768)]:
@@ -181,10 +219,21 @@ def test_csnlog_lazy_segments(csn_env):
         xid, expected = probe
         with restored.cursor() as cur:
             ready.wait()
+            start = perf_counter()
             assert query_scalar(cur, f"SELECT pg_xact_csn('{xid}')") == expected
+            first = perf_counter()
+            assert query_scalar(cur, f"SELECT pg_xact_csn('{xid}')") == expected
+            return (first - start) * 1000, (perf_counter() - first) * 1000
 
     with ThreadPoolExecutor(max_workers=len(probes)) as pool:
-        list(pool.map(read, probes))
+        timings = list(pool.map(read, probes))
+    # Six readers share the same segment. They race on the initial fetch, so
+    # these are client-observed round trips, not six independent downloads.
+    log.info(
+        "CSN endpoint startup %.2f ms, concurrent first/repeat SQL (ms) %s",
+        startup_ms,
+        [(round(first, 3), round(repeat, 3)) for first, repeat in timings],
+    )
     for path in historical:
         assert path.stat().st_size == 8192 * 32
         assert not list(path.parent.glob("*.tmp.*"))
@@ -300,3 +349,429 @@ def test_csnlog_publication_mode(
                 assert Lsn(query_scalar(cur, "SELECT pg_published_csn()")) >= end
 
             wait_until(local_publication, interval=0.05)
+
+
+def first_block_shard(ep: Endpoint, table: str, shards: int) -> int:
+    """Mirror key_to_shard_number for an ordinary heap's block zero."""
+    h = int(ep.safe_psql_scalar(f"SELECT pg_relation_filenode('{table}')"))
+    h = ((h ^ (h >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
+    h = ((h ^ (h >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
+    h ^= h >> 16
+    # hash_combine(h, murmurhash32(0))
+    return ((h ^ (0x9E3779B9 + (h << 6) + (h >> 2))) & 0xFFFFFFFF) % shards
+
+
+@pytest.mark.parametrize("shards", [None, 4], ids=["single", "sharded"])
+def test_csn_snapshot(neon_env_builder: NeonEnvBuilder, shards: int | None):
+    """A snapshot and every batch are bound to one leased, published COMMIT end."""
+    neon_env_builder.num_pageservers = shards or 1
+    env = neon_env_builder.init_start(
+        initial_tenant_conf={"lsn_lease_length": "60s", "pitr_interval": "1h"},
+        initial_tenant_shard_count=shards,
+    )
+    ep = env.endpoints.create_start("main", config_lines=WRITER)
+    tenant, timeline = env.initial_tenant, env.initial_timeline
+    ep.safe_psql("CREATE TABLE changes (i int PRIMARY KEY)")
+
+    tables = ["changes"]
+    locations = tenant_get_shards(env, tenant)
+    assert len(locations) == (shards or 1)
+    if shards:
+        first_shard = first_block_shard(ep, "changes", shards)
+        for index in range(32):
+            table = f"companion_{index}"
+            ep.safe_psql(f"CREATE TABLE {table}(i int PRIMARY KEY)")
+            second_shard = first_block_shard(ep, table, shards)
+            if second_shard != first_shard and second_shard != 0:
+                tables.append(table)
+                break
+        assert len(tables) == 2
+
+    def insert(i: int) -> tuple[str, Lsn]:
+        with ep.cursor() as cur:
+            cur.execute("BEGIN")
+            xids = set()
+            for table in tables:
+                cur.execute(f"INSERT INTO {table} VALUES ({i}) RETURNING xmin::text, ctid::text")
+                row = cur.fetchone()
+                assert row is not None
+                xid, tid = row
+                assert tid.startswith("(0,")
+                xids.add(xid)
+            assert len(xids) == 1
+            cur.execute("COMMIT")
+        end = Lsn(ep.safe_psql_scalar(f"SELECT pg_xact_csn('{xid}')"))
+        published(ep, end)
+        return xid, end
+
+    def request(op: str, **payload):
+        return csn_request(env, timeline, op, **payload)
+
+    def reject(code: int, **payload):
+        with pytest.raises(StorageControllerApiException) as caught:
+            request("lookup", **payload)
+        assert caught.value.status_code == code
+
+    first, earlier = insert(1)
+    wait_for_wal_insert_lsn(env, ep, tenant, timeline)
+    snap = request("snapshot", max_lsn=str(earlier))
+    assert Lsn(snap["csn"]) == earlier
+    assert earlier <= Lsn(snap["published_csn"])
+    assert earlier <= Lsn(snap["readable_lsn"])
+    assert datetime.fromisoformat(snap["lease"]["valid_until"]) > datetime.now(UTC)
+    assert "csns" not in snap
+
+    if shards:
+        # Pause a single nonzero shard while shard zero continues to ingest
+        # both the COMMIT and its subsequent publication announcement.
+        zero, fast = next((sid, ps) for sid, ps in locations if sid.shard_number == 0)
+        paused = next(ps for sid, ps in locations if sid.shard_number == second_shard)
+        assert paused.id != fast.id
+        slow = paused.http_client()
+        slow.configure_failpoints(("walreceiver-after-ingest", "pause"))
+        try:
+            second, later = insert(2)
+            wait_for_last_record_lsn(
+                fast.http_client(),
+                zero,
+                timeline,
+                Lsn(ep.safe_psql_scalar("SELECT pg_current_wal_insert_lsn()")),
+            )
+            snap = request("snapshot")
+            assert earlier <= Lsn(snap["csn"]) <= Lsn(snap["readable_lsn"]) < later
+            assert Lsn(snap["published_csn"]) >= later
+            reject(409, csn=str(later), xids=[second])
+        finally:
+            slow.configure_failpoints(("walreceiver-after-ingest", "off"))
+    else:
+        second, later = insert(2)
+
+    wait_for_wal_insert_lsn(env, ep, tenant, timeline)
+    assert Lsn(request("snapshot")["csn"]) >= later
+    # Eight bytes past an aligned COMMIT is too short for another record.
+    between = str(earlier + 8)
+    assert Lsn(request("snapshot", max_lsn=between)["csn"]) == earlier
+    reject(409, csn=between, xids=[first])
+    xids = [second, first, first, "0", str(2**64 - 1)]
+    old = request("lookup", csn=str(earlier), xids=xids)
+    new = request("lookup", csn=str(later), xids=xids)
+    assert old["csns"] == [None, str(earlier), str(earlier), None, None]
+    assert new["csns"] == [str(later), str(earlier), str(earlier), None, None]
+    assert request("lookup", csn=str(later), xids=[first] * 1024)["csns"] == [str(earlier)] * 1024
+
+    if shards:
+        # Read the actual heap blocks on two different shards. A lookup of
+        # CSNLOG alone only checks shard zero. Neither cut may tear the pair.
+        for name, cut, expected in [("old", old, [1]), ("new", new, [1, 2])]:
+            env.create_branch(name, ancestor_start_lsn=Lsn(cut["csn"]))
+            with env.endpoints.create_start(name, config_lines=WRITER) as branch:
+                with branch.cursor() as cur:
+                    cur.execute(READ)
+                    cur.execute(
+                        f"SELECT (SELECT array_agg(i ORDER BY i) FROM changes), "
+                        f"(SELECT array_agg(i ORDER BY i) FROM {tables[1]})"
+                    )
+                    assert cur.fetchone() == (expected, expected)
+                    cur.execute("COMMIT")
+
+    for bad in [[], [int(first)], ["-1"], [str(2**64)], [first] * 1025]:
+        reject(400, csn=str(earlier), xids=bad)
+    reject(400, csn=str(earlier + 1), xids=[first])
+    reject(400, csn="FFFFFFFF/FFFFFFFF", xids=[first])
+    reject(400, csn=str(earlier), xids=[first], ignored=True)
+    reject(409, csn="FFFFFFFF/FFFFFFF8", xids=[first])
+
+
+def test_csn_snapshot_gc(neon_env_builder: NeonEnvBuilder):
+    """A live exact cut must survive compaction and a Pageserver reattach."""
+    env = neon_env_builder.init_start(
+        initial_tenant_conf={
+            "pitr_interval": "0s",
+            "compaction_period": "0s",
+            "gc_period": "0s",
+            "lsn_lease_length": "10s",
+        }
+    )
+    tenant, timeline = env.initial_tenant, env.initial_timeline
+    primary = env.endpoints.create_start("main", config_lines=WRITER)
+    primary.safe_psql("CREATE TABLE changes(i int PRIMARY KEY)")
+    xid = primary.safe_psql_scalar("INSERT INTO changes VALUES(0) RETURNING xmin::text")
+    end = Lsn(primary.safe_psql_scalar(f"SELECT pg_xact_csn('{xid}')"))
+    published(primary, end)
+    wait_for_wal_insert_lsn(env, primary, tenant, timeline)
+    snap = csn_request(env, timeline, "snapshot", max_lsn=str(end))
+    assert Lsn(snap["csn"]) == end
+    ps = env.pageserver
+    client = ps.http_client()
+
+    def flush():
+        wait_for_wal_insert_lsn(env, primary, tenant, timeline)
+        client.timeline_checkpoint(tenant, timeline, wait_until_uploaded=True)
+
+    def lookup():
+        result = csn_request(env, timeline, "lookup", csn=str(end), xids=[xid])
+        assert result["csns"] == [str(end)]
+        return datetime.fromisoformat(result["lease"]["valid_until"])
+
+    def cutoff():
+        return Lsn(client.timeline_detail(tenant, timeline)["applied_gc_cutoff_lsn"])
+
+    stop = Event()
+
+    def retain_cut():
+        # A forced image layer alone can take longer than the 10s lease in
+        # debug builds. Require continuous protection during both compactions.
+        expires = datetime.fromisoformat(snap["lease"]["valid_until"])
+        while not stop.wait(2):
+            extended = lookup()
+            assert datetime.now(UTC) < expires <= extended
+            expires = extended
+        return expires
+
+    def advance_to_lease():
+        # The first GC after attach waits one lease period.
+        client.timeline_gc(tenant, timeline, 0)
+        assert cutoff() == end
+
+    def layer_names() -> set[str]:
+        return {
+            layer.layer_file_name
+            for layer in client.layer_map_info(tenant, timeline).historic_layers
+        }
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        renewals = pool.submit(retain_cut)
+        try:
+            flush()
+            primary.safe_psql("INSERT INTO changes SELECT generate_series(1, 20000)")
+            flush()
+            wait_until(advance_to_lease, timeout=30)
+            client.timeline_compact(
+                tenant,
+                timeline,
+                force_repartition=True,
+                force_image_layer_creation=True,
+                wait_until_uploaded=True,
+            )
+            # A successful request can be a no-op. Require a replacement
+            # and read the CSNLOG at the protected cut on the new layers.
+            old_layers = layer_names()
+            client.timeline_compact(
+                tenant, timeline, enhanced_gc_bottom_most_compaction=True, wait_until_uploaded=True
+            )
+            new_layers = layer_names()
+            assert old_layers - new_layers and new_layers - old_layers
+            assert cutoff() == end
+            lookup()
+            # Persist an index with the actual cutoff before losing the
+            # in-memory lease table on restart.
+            primary.safe_psql("DELETE FROM changes")
+            flush()
+            primary.stop_and_destroy()
+        finally:
+            stop.set()
+            last_expiry = renewals.result()
+    before = lookup()
+    assert datetime.now(UTC) < last_expiry <= before
+    ps.restart()
+    assert datetime.now(UTC) < before
+    assert cutoff() == end
+    renewed = lookup()
+    assert renewed >= before
+
+    def expire_and_collect():
+        assert datetime.now(UTC) > renewed
+        client.timeline_gc(tenant, timeline, 0)
+        assert cutoff() > end
+
+    wait_until(expire_and_collect, timeout=30)
+    with pytest.raises(StorageControllerApiException) as caught:
+        lookup()
+    assert caught.value.status_code == 409
+
+
+def test_csn_stats(neon_env_builder: NeonEnvBuilder, base_dir: Path):
+    """SQL retains exact integers while one exporter query yields numeric samples."""
+    env = neon_env_builder.init_start()
+    primary = env.endpoints.create_start("main", config_lines=[*WRITER, "csn_visibility=verify"])
+    primary.safe_psql("CREATE TABLE changes(i int)")
+    # Keep xmin below the committed row. A scan of only pre-xmin
+    # versions takes the common fast path without a differential check.
+    with primary.cursor() as active, primary.cursor() as cur:
+        active.execute("BEGIN")
+        active.execute("INSERT INTO changes VALUES (2)")
+        xid = query_scalar(cur, "INSERT INTO changes VALUES (1) RETURNING xmin::text")
+        end = Lsn(query_scalar(cur, f"SELECT pg_xact_csn('{xid}')"))
+        published(primary, end)
+        before = query_scalar(cur, "SELECT csn_visibility_checks_total FROM pg_csn_stats()")
+        cur.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        assert query_scalar(cur, VALUES) == [1]
+        cur.execute("COMMIT")
+        active.execute("ROLLBACK")
+        cur.execute("SELECT * FROM pg_catalog.pg_csn_stats()")
+        assert cur.description is not None
+        names = [col.name for col in cur.description]
+        row = cur.fetchone()
+        assert row is not None
+        exact = dict(zip(names, row, strict=True))
+        assert int(exact["xid64_current"]) >= int(xid)
+        assert end <= Lsn(exact["csn_durable_lsn"]) <= Lsn(exact["csn_safe_lsn"])
+        assert Lsn(exact["csn_safe_lsn"]) <= Lsn(exact["csn_max_published_lsn"])
+        assert exact["csn_visibility_checks_total"] > before
+        assert exact["csn_visibility_mismatch_total"] == 0
+        cur.execute((base_dir / "compute/etc/sql_exporter/csn_stats.sql").read_text())
+        assert cur.description is not None
+        assert [col.name for col in cur.description] == names
+        row = cur.fetchone()
+        assert row is not None
+        assert len(row) == 16 and all(float(value) >= 0 for value in row)
+        assert cur.fetchone() is None
+
+
+def test_csn_atomic_branch(neon_env_builder: NeonEnvBuilder):
+    """A transaction spanning tables and shards is atomic at its exact COMMIT end."""
+    neon_env_builder.num_pageservers = 4
+    env = neon_env_builder.init_start(
+        initial_tenant_conf={"lsn_lease_length": "60s", "pitr_interval": "1h"},
+        initial_tenant_shard_count=4,
+        initial_tenant_shard_stripe_size=1,
+    )
+    tenant, timeline = env.initial_tenant, env.initial_timeline
+    assert len(tenant_get_shards(env, tenant)) == 4
+    writer = env.endpoints.create_start("main", config_lines=WRITER)
+    tables = ("csn_a", "csn_b")
+    rows = 256
+    payload = "repeat(md5(i::text), 32)"
+    with writer.cursor() as tp:
+        tp.execute("BEGIN")
+        for table in tables:
+            tp.execute(f"CREATE TABLE {table}(i int PRIMARY KEY, payload text)")
+        schema = query_scalar(tp, "SELECT pg_current_xact_id()::text")
+        tp.execute("COMMIT")
+        before = Lsn(query_scalar(tp, f"SELECT pg_xact_csn('{schema}')"))
+
+        # Keep the 1 KiB values inline to touch many one-page stripes in each heap.
+        tp.execute("BEGIN")
+        tree: list[str] = []
+        for table in tables:
+            if tree:
+                tp.execute("SAVEPOINT child")
+            tree.append(
+                query_scalar(
+                    tp,
+                    f"INSERT INTO {table} SELECT i, {payload} FROM generate_series(1,{rows}) i "
+                    "RETURNING xmin::text",
+                )
+            )
+            assert query_scalar(
+                tp, f"SELECT pg_relation_size('{table}') >= 16 * current_setting('block_size')::int"
+            )
+        tp.execute("COMMIT")
+        parent, child = tree
+        assert int(schema) < int(parent) < int(child)
+        end = Lsn(query_scalar(tp, f"SELECT pg_xact_csn('{parent}')"))
+        assert before < end == Lsn(query_scalar(tp, f"SELECT pg_xact_csn('{child}')"))
+
+    published(writer, end)
+    wait_for_wal_insert_lsn(env, writer, tenant, timeline)
+    assert Lsn(csn_request(env, timeline, "snapshot", max_lsn=str(end))["csn"]) == end
+    writer.stop_and_destroy(mode="fast")
+    replacement = env.endpoints.create_start("main", config_lines=WRITER)
+    assert replacement.show_timeline_id() == timeline
+    published(replacement, end)
+    with replacement.cursor() as tp:
+        tp.execute("BEGIN")
+        for table in tables:
+            tp.execute(f"INSERT INTO {table} SELECT i, {payload} FROM (VALUES ({rows + 1})) t(i)")
+        later = query_scalar(tp, "SELECT pg_current_xact_id()::text")
+        tp.execute("COMMIT")
+        after = Lsn(query_scalar(tp, f"SELECT pg_xact_csn('{later}')"))
+        assert int(later) > int(child) and after > end
+    published(replacement, after)
+    wait_for_wal_insert_lsn(env, replacement, tenant, timeline)
+
+    def check_rows(endpoint: Endpoint, cut: Lsn, count: int):
+        with endpoint.cursor() as ap:
+            ap.execute(READ)
+            assert Lsn(query_scalar(ap, "SELECT pg_snapshot_csn()")) >= cut
+            for table, xid in zip(tables, tree, strict=True):
+                ap.execute(f"SELECT i, xmin::text, payload = {payload} FROM {table} ORDER BY i")
+                assert ap.fetchall() == [
+                    (i, xid if i <= rows else later, True) for i in range(1, count + 1)
+                ]
+            ap.execute("COMMIT")
+
+    # Resolve both historical cuts after the new writer has advanced the same timeline.
+    for name, cut, count, expected in (
+        ("before_commit", before, 0, [None, None, None]),
+        ("at_commit", end, rows, [str(end), str(end), None]),
+        ("main", after, rows + 1, [str(end), str(end), str(after)]),
+    ):
+        snap = csn_request(env, timeline, "snapshot", max_lsn=str(cut))
+        assert Lsn(snap["csn"]) == cut
+        batch = csn_request(env, timeline, "lookup", csn=snap["csn"], xids=[schema, *tree, later])
+        assert Lsn(batch["csn"]) == cut
+        assert batch["csns"] == [str(before), *expected]
+        if name == "main":
+            check_rows(replacement, cut, count)
+        else:
+            env.create_branch(name, ancestor_branch_name="main", ancestor_start_lsn=cut)
+            branch = env.endpoints.create_start(name, config_lines=WRITER)
+            check_rows(branch, cut, count)
+            branch.stop_and_destroy()
+
+
+def test_csn_checkpoint_horizon(neon_env_builder: NeonEnvBuilder):
+    """SQL and the historical API agree when a checkpoint advances inside a segment."""
+    env = neon_env_builder.init_start(
+        initial_tenant_conf={"pitr_interval": "1h", "lsn_lease_length": "60s"}
+    )
+    tenant, timeline = env.initial_tenant, env.initial_timeline
+    cfg = [*WRITER, "autovacuum=off"]
+    writer = env.endpoints.create_start("main", config_lines=cfg)
+    checkpoint = "SELECT oldest_xid::text, oldest_xid_dbid FROM pg_control_checkpoint()"
+    [(initial_xid, initial_db)] = writer.safe_psql(checkpoint)
+    writer.safe_psql("CREATE DATABASE horizon_owner")
+    writer.safe_psql("ALTER DATABASE template0 ALLOW_CONNECTIONS true")
+    writer.safe_psql("CREATE TABLE frozen(i int)")
+    old = writer.safe_psql_scalar("INSERT INTO frozen VALUES(1) RETURNING xmin::text")
+    old_csn = writer.safe_psql_scalar(f"SELECT pg_xact_csn('{old}')")
+    published(writer, Lsn(old_csn))
+    # Advance every database beyond this XID without crossing a CSNLOG
+    # or CLOG segment. This leaves the original slot physically readable.
+    with writer.cursor() as cur:
+        for _ in range(16):
+            cur.execute("SELECT pg_current_xact_id()")
+    # Make the new database own the minimum, so a stale oldestXidDB
+    # in the pageserver's reconstructed checkpoint is observable.
+    owner = writer.safe_psql_scalar("SELECT oid FROM pg_database WHERE datname = 'horizon_owner'")
+    assert owner != initial_db
+    writer.safe_psql("VACUUM (FREEZE, DISABLE_PAGE_SKIPPING)", dbname="horizon_owner")
+    writer.safe_psql("SELECT pg_current_xact_id()")
+    for (database,) in writer.safe_psql(
+        "SELECT datname FROM pg_database WHERE datname <> 'horizon_owner'"
+    ):
+        writer.safe_psql("VACUUM (FREEZE, DISABLE_PAGE_SKIPPING)", dbname=database)
+    writer.safe_psql("CHECKPOINT")
+    [(oldest, oldest_db)] = writer.safe_psql(checkpoint)
+    assert oldest_db == owner
+    new = writer.safe_psql_scalar("INSERT INTO frozen VALUES(2) RETURNING xmin::text")
+    assert int(initial_xid) <= int(old) < int(oldest) <= int(new)
+    assert int(old) // 32768 == int(new) // 32768
+    new_csn = writer.safe_psql_scalar(f"SELECT pg_xact_csn('{new}')")
+    published(writer, Lsn(new_csn))
+    wait_for_wal_insert_lsn(env, writer, tenant, timeline)
+
+    def verify_horizon(endpoint: Endpoint):
+        assert endpoint.safe_psql(checkpoint) == [(oldest, owner)]
+        for cut, expected in ((old_csn, [old_csn, None]), (new_csn, [None, new_csn])):
+            batch = csn_request(env, timeline, "lookup", csn=cut, xids=[old, new])
+            assert batch["csn"] == cut and batch["csns"] == expected
+        assert endpoint.safe_psql(f"SELECT pg_xact_csn('{old}'), pg_xact_csn('{new}')") == [
+            (None, new_csn)
+        ]
+        assert endpoint.safe_psql("SELECT * FROM frozen ORDER BY i") == [(1,), (2,)]
+
+    verify_horizon(writer)
+    writer.stop_and_destroy(mode="fast")
+    verify_horizon(env.endpoints.create_start("main", config_lines=cfg))

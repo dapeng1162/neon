@@ -1,4 +1,7 @@
-{
+local neon = import 'neon.libsonnet';
+local stats = import 'sql_exporter/csn_stats.libsonnet';
+
+local standard = {
   collector_name: 'neon_collector',
   metrics: [
     import 'sql_exporter/checkpoints_req.libsonnet',
@@ -57,4 +60,8 @@
       query: importstr 'sql_exporter/neon_perf_counters.sql',
     },
   ],
-}
+};
+
+function(csn=false)
+  assert !csn || neon.PG_MAJORVERSION_NUM == 17 : 'CSN metrics require a dedicated PG17 build';
+  if csn then standard { metrics+: stats.metrics, queries+: [stats.query] } else standard
