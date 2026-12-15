@@ -62,6 +62,16 @@ def read_series(series: str) -> dict[str, bytes]:
     return patches
 
 
+def patch_set(series: str, baseline: bool = False) -> tuple[dict[str, bytes], str]:
+    """Return the exact patch bytes and the source stamp used to replay them."""
+    patches = {} if baseline else read_series(series)
+    digest = hashlib.sha256((PATCHES / "BASE_REVISION").read_bytes())
+    digest.update(b"baseline" if baseline else series.encode())
+    for name, data in patches.items():
+        digest.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
+    return patches, digest.hexdigest()
+
+
 def prepare(build_dir: Path, source: Path, series: str, baseline: bool, check: bool) -> None:
     dest = build_dir.resolve() / "postgres-src/v17"
     # Replaying replaces the source copy. Reconfiguring also discards these
@@ -72,12 +82,7 @@ def prepare(build_dir: Path, source: Path, series: str, baseline: bool, check: b
             if output.is_relative_to(original) or original.is_relative_to(output):
                 raise ValueError(f"build path {output} overlaps PostgreSQL source {original}")
     base = verify_base(source)
-    patches = {} if baseline else read_series(series)
-    digest = hashlib.sha256((PATCHES / "BASE_REVISION").read_bytes())
-    digest.update(b"baseline" if baseline else series.encode())
-    for name, data in patches.items():
-        digest.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
-    key = digest.hexdigest()
+    patches, key = patch_set(series, baseline)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with (dest.parent / ".v17.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

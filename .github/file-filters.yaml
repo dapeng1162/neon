@@ -6,6 +6,42 @@ v15: ['vendor/postgres-v15/**', 'Makefile', 'pgxn/**']
 v16: ['vendor/postgres-v16/**', 'Makefile', 'pgxn/**']
 v17: ['vendor/postgres-v17/**', 'vendor/revisions.json', 'Makefile', 'postgres.mk', 'pgxn/**', 'pg_patches/v17/**', 'scripts/prepare_postgres.py']
 
+csn:
+    - 'pg_patches/v17/**'
+    - 'scripts/prepare_postgres.py'
+    - 'scripts/test_prepare_postgres.py'
+    - 'scripts/check_csn.sh'
+    - 'test_runner/regress/test_csnlog.py'
+    - 'test_runner/regress/test_pg_regress.py'
+    - 'test_runner/regress/test_readonly_node.py'
+    - 'libs/utils/src/lsn.rs'
+    - 'compute_tools/src/lsn_lease.rs'
+    - 'libs/postgres_ffi/**'
+    - 'libs/postgres_ffi_types/**'
+    - 'libs/postgres_versioninfo/**'
+    - 'libs/wal_decoder/**'
+    - 'libs/pageserver_api/src/{models,key,shard}.rs'
+    - 'pgxn/**'
+    - 'pageserver/client/src/mgmt_api.rs'
+    - 'pageserver/src/{csn,walingest,walredo,basebackup,pgdatadir_mapping,import_datadir,tenant}.rs'
+    - 'pageserver/src/http/routes.rs'
+    - 'pageserver/src/tenant/{timeline,remote_timeline_client}.rs'
+    - 'pageserver/src/tenant/timeline/compaction.rs'
+    - 'pageserver/src/tenant/remote_timeline_client/index.rs'
+    - 'storage_controller/src/{http,service,pageserver_client}.rs'
+    - 'safekeeper/src/**/*.rs'
+    - 'pageserver/src/walingest/csn_tests.rs'
+    - 'storage_controller/src/service/csn.rs'
+    - 'compute/etc/sql_exporter/csn_stats.*'
+    - 'compute/etc/neon_collector.jsonnet'
+    - 'compute/Makefile'
+    - 'compute/compute-node.Dockerfile'
+    - 'Dockerfile'
+    - 'vendor/postgres-v17'
+    - 'vendor/revisions.json'
+    - 'Makefile'
+    - 'postgres.mk'
+
 rebuild_neon_extra:
     - .github/workflows/neon_extra_builds.yml
 

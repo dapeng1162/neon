@@ -49,6 +49,28 @@ class PreparePostgres(unittest.TestCase):
         )
         self.assertEqual(result.returncode != 0, fail, result.stdout + result.stderr)
 
+    def test_csn_build_ignores_standard_install_cache(self) -> None:
+        # Inspect the recursive make invocation without building Rust or PostgreSQL.
+        args = subprocess.check_output(
+            [
+                "make",
+                "-s",
+                "neon-csn",
+                f"BUILD_DIR={self.build}",
+                "PG_INSTALL_CACHED=1",
+                "PG_V17_BASELINE=1",
+                "MAKE=echo",
+            ],
+            cwd=self.root,
+            text=True,
+        ).split()
+        self.assertIn("PG_INSTALL_CACHED=", args)
+        self.assertIn("PG_V17_BASELINE=", args)
+        self.assertIn(f"BUILD_DIR={self.build}/csn", args)
+        self.assertIn(f"CARGO_TARGET_DIR={self.build}/csn/target", args)
+        self.assertIn(f"WALPROPOSER_LIB_DIR={self.build}/csn/walproposer-lib", args)
+        self.assertIn("PG_V17_SERIES=series.csn", args)
+
     def test_cache_and_configuration_follow_content_and_order(self) -> None:
         self.make("postgres-configure-v17")
         status = self.build / "v17/config.status"

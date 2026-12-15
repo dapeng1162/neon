@@ -18,6 +18,10 @@ def check_tenant(
         f"neon.safekeeper_proto_version = {safekeeper_proto_version}",
     ]
     endpoint = env.endpoints.create_start("main", tenant_id=tenant_id, config_lines=config_lines)
+    # Check the live server as well as the version in the pytest node ID.
+    version = int(endpoint.safe_psql_scalar("SHOW server_version_num"))
+    log.info("Connected to server_version_num=%d", version)
+    assert version // 10000 == int(env.pg_version)
     # we rely upon autocommit after each statement
     res_1 = endpoint.safe_psql_many(
         queries=[

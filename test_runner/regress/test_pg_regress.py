@@ -3,9 +3,11 @@
 #
 from __future__ import annotations
 
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Any, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 from fixtures.log_helper import log
@@ -21,8 +23,6 @@ from fixtures.remote_storage import s3_storage
 from fixtures.utils import skip_in_debug_build
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from fixtures.neon_fixtures import PgBin
     from pytest import CaptureFixture
 
@@ -129,6 +129,50 @@ def patch_tenant_conf(tenant_conf: dict[str, Any], reldir_type: str) -> dict[str
     return tenant_conf
 
 
+def _pg_regress_command(
+    base_dir: Path,
+    pg_distrib_dir: Path,
+    pg_version: PgVersion,
+    suite: Literal["regress", "isolation", "sql_regress"],
+) -> list[str]:
+    # postgres.mk mirrors the optional build profile under pg_install and
+    # build. An explicit override already names the final build directory.
+    if override := os.environ.get("POSTGRES_BUILD_DIR"):
+        build_root = Path(override).resolve()
+    elif pg_distrib_dir.name in ("csn", "baseline"):
+        build_root = pg_distrib_dir.parent.parent / "build" / pg_distrib_dir.name
+    else:
+        build_root = pg_distrib_dir.parent / "build"
+
+    version = pg_version.v_prefixed
+    test_dir = Path("src/test") / ("isolation" if suite == "isolation" else "regress")
+    build_path = build_root / version / test_dir
+    if suite == "sql_regress":
+        input_dir = base_dir / "test_runner/sql_regress"
+    else:
+        source = base_dir / "vendor" / f"postgres-{version}"
+        if pg_version == PgVersion.V17:
+            prepared = build_root / "postgres-src" / version
+            # Standard CI artifacts may contain just the compiled drivers.
+            # CSN tests require the patched schedules and expected output.
+            if prepared.is_dir():
+                source = prepared
+            elif pg_distrib_dir.name == "csn" or build_root.name == "csn":
+                raise FileNotFoundError(f"Missing prepared PostgreSQL sources: {prepared}")
+        input_dir = source / test_dir
+
+    driver = "pg_isolation_regress" if suite == "isolation" else "pg_regress"
+    schedule = "isolation_schedule" if suite == "isolation" else "parallel_schedule"
+    return [
+        str(build_path / driver),
+        "--use-existing",
+        f"--bindir={pg_distrib_dir / version / 'bin'}",
+        f"--dlpath={build_path}",
+        f"--schedule={input_dir / schedule}",
+        f"--inputdir={input_dir}",
+    ]
+
+
 # Run the main PostgreSQL regression tests, in src/test/regress.
 #
 @pytest.mark.timeout(3000)  # Contains many sub-tests, is slow in debug builds
@@ -173,26 +217,7 @@ def test_pg_regress(
     runpath = test_output_dir / "regress"
     (runpath / "testtablespace").mkdir(parents=True)
 
-    # Compute all the file locations that pg_regress will need.
-    #
-    # XXX: We assume that the `build` directory is a sibling of the
-    # pg_distrib_dir.  That is the default when you check out the
-    # repository; `build` and `pg_install` are created side by side.
-    build_path = pg_distrib_dir / f"../build/{env.pg_version.v_prefixed}/src/test/regress"
-    src_path = base_dir / f"vendor/postgres-{env.pg_version.v_prefixed}/src/test/regress"
-    bindir = pg_distrib_dir / f"v{env.pg_version}/bin"
-    schedule = src_path / "parallel_schedule"
-    pg_regress = build_path / "pg_regress"
-
-    pg_regress_command = [
-        str(pg_regress),
-        '--bindir=""',
-        "--use-existing",
-        f"--bindir={bindir}",
-        f"--dlpath={build_path}",
-        f"--schedule={schedule}",
-        f"--inputdir={src_path}",
-    ]
+    command = _pg_regress_command(base_dir, pg_distrib_dir, env.pg_version, "regress")
 
     env_vars = {
         "PGPORT": str(endpoint.default_options["port"]),
@@ -204,7 +229,7 @@ def test_pg_regress(
     # We don't capture the output. It's not too chatty, and it always
     # logs the exact same data to `regression.out` anyway.
     with capsys.disabled():
-        pg_bin.run(pg_regress_command, env=env_vars, cwd=runpath)
+        pg_bin.run(command, env=env_vars, cwd=runpath)
 
     post_checks(env, test_output_dir, DBNAME, endpoint)
 
@@ -254,25 +279,7 @@ def test_isolation(
     runpath = test_output_dir / "regress"
     (runpath / "testtablespace").mkdir(parents=True)
 
-    # Compute all the file locations that pg_isolation_regress will need.
-    #
-    # XXX: We assume that the `build` directory is a sibling of the
-    # pg_distrib_dir.  That is the default when you check out the
-    # repository; `build` and `pg_install` are created side by side.
-    build_path = pg_distrib_dir / f"../build/{env.pg_version.v_prefixed}/src/test/isolation"
-    src_path = base_dir / f"vendor/postgres-{env.pg_version.v_prefixed}/src/test/isolation"
-    bindir = pg_distrib_dir / f"v{env.pg_version}/bin"
-    schedule = src_path / "isolation_schedule"
-    pg_isolation_regress = build_path / "pg_isolation_regress"
-
-    pg_isolation_regress_command = [
-        str(pg_isolation_regress),
-        "--use-existing",
-        f"--bindir={bindir}",
-        f"--dlpath={build_path}",
-        f"--inputdir={src_path}",
-        f"--schedule={schedule}",
-    ]
+    command = _pg_regress_command(base_dir, pg_distrib_dir, env.pg_version, "isolation")
 
     env_vars = {
         "PGPORT": str(endpoint.default_options["port"]),
@@ -284,7 +291,7 @@ def test_isolation(
     # We don't capture the output. It's not too chatty, and it always
     # logs the exact same data to `regression.out` anyway.
     with capsys.disabled():
-        pg_bin.run(pg_isolation_regress_command, env=env_vars, cwd=runpath)
+        pg_bin.run(command, env=env_vars, cwd=runpath)
 
     # This fails with a mismatch on `pg_multixact/offsets/0000`
     post_checks(env, test_output_dir, DBNAME, endpoint)
@@ -322,25 +329,7 @@ def test_sql_regress(
     runpath = test_output_dir / "regress"
     (runpath / "testtablespace").mkdir(parents=True)
 
-    # Compute all the file locations that pg_regress will need.
-    #
-    # XXX: We assume that the `build` directory is a sibling of the
-    # pg_distrib_dir.  That is the default when you check out the
-    # repository; `build` and `pg_install` are created side by side.
-    build_path = pg_distrib_dir / f"../build/{env.pg_version.v_prefixed}/src/test/regress"
-    src_path = base_dir / "test_runner/sql_regress"
-    bindir = pg_distrib_dir / f"v{env.pg_version}/bin"
-    schedule = src_path / "parallel_schedule"
-    pg_regress = build_path / "pg_regress"
-
-    pg_regress_command = [
-        str(pg_regress),
-        "--use-existing",
-        f"--bindir={bindir}",
-        f"--dlpath={build_path}",
-        f"--schedule={schedule}",
-        f"--inputdir={src_path}",
-    ]
+    command = _pg_regress_command(base_dir, pg_distrib_dir, env.pg_version, "sql_regress")
 
     env_vars = {
         "PGPORT": str(endpoint.default_options["port"]),
@@ -352,7 +341,7 @@ def test_sql_regress(
     # We don't capture the output. It's not too chatty, and it always
     # logs the exact same data to `regression.out` anyway.
     with capsys.disabled():
-        pg_bin.run(pg_regress_command, env=env_vars, cwd=runpath)
+        pg_bin.run(command, env=env_vars, cwd=runpath)
 
     post_checks(env, test_output_dir, DBNAME, endpoint)
 

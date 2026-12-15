@@ -169,16 +169,17 @@ RUN case $DEBIAN_VERSION in \
 #########################################################################################
 FROM build-deps AS pg-build
 ARG PG_VERSION
+ARG PG_V17_SERIES=series
 COPY vendor/postgres-${PG_VERSION:?} /vendor/postgres-${PG_VERSION}
 COPY vendor/revisions.json /vendor/revisions.json
 COPY pg_patches/v17 /pg_patches/v17
 COPY scripts/prepare_postgres.py /scripts/prepare_postgres.py
 # Replay the same verified series as storage before applying compute-only contrib changes.
 RUN if [ "${PG_VERSION}" = v17 ]; then \
-        python3 /scripts/prepare_postgres.py /build && \
+        python3 /scripts/prepare_postgres.py /build --series "$PG_V17_SERIES" && \
         mv /build/postgres-src/v17 /postgres; \
     else \
-        mv "/vendor/postgres-${PG_VERSION}" /postgres; \
+        test "$PG_V17_SERIES" = series && mv "/vendor/postgres-${PG_VERSION}" /postgres; \
     fi
 COPY compute/patches/postgres_fdw.patch .
 COPY compute/patches/pg_stat_statements_pg14-16.patch .
@@ -1842,13 +1843,14 @@ RUN rm /usr/local/pgsql/lib/lib*.a
 #########################################################################################
 FROM build-deps AS sql_exporter_preprocessor
 ARG PG_VERSION
+ARG PG_V17_SERIES=series
 
 USER nonroot
 WORKDIR /home/nonroot
 
 COPY --chown=nonroot compute compute
 
-RUN make PG_VERSION="${PG_VERSION:?}" -C compute
+RUN make PG_VERSION="${PG_VERSION:?}" PG_V17_SERIES="${PG_V17_SERIES}" -C compute
 
 #########################################################################################
 #
