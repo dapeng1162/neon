@@ -1,0 +1,4 @@
+interface:
+  display_name: "Neon 与 PostgreSQL 多 Agent 研发"
+  short_description: "编排 Neon 与 LTAP 内核研发，先调研和审查方案，再实施、复验与重规划"
+  default_prompt: "用 $pg-kernel-dev init 调研当前研发目标，形成设计、计划和验证矩阵，独立审查后停止。"

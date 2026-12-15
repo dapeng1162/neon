@@ -1,0 +1,4 @@
+[agents]
+enabled = true
+# 两个调研任务可并行。实施与独立验收按任务交接，主会话负责调度。
+max_concurrent_threads_per_session = 2

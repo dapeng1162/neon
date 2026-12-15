@@ -1,37 +1,69 @@
-# Multi-Agent Development Workflow
+# Lakebase LTAP 开发指南
 
-## 角色与调度
+基于开源 Neon 演进 LTAP，在保障事务处理的同时支持慢 SQL 加速和独立分析。目标与设计选项见 [LTAP 方案](ltap-plan.md)。
 
-主会话担任 Main，负责计划、技术决策、进度、集成和最终验收。以下调度规则仅适用于 Main。
+## 多 Agent 研发
 
-- 对复杂开发任务，使用一个 `worker` 子 Agent 实现，并使用一个独立的 `checker` 子 Agent 审查。跨模块改动、公共接口变更、数据迁移和重要重构均走此流程。用户明确要求双角色时也使用此流程。
-- 同一任务每个角色只用一个线程。后续修复和复查复用原线程。只有 Main 可以委派，两个子 Agent 均不得再委派。
-- 简单问答、小范围低风险修改可由 Main 直接完成。纯审查任务按需只用 Checker。角色不可用时，说明限制和替代验证方式，明确区分自检与独立审查。
+对跨模块改造、事务与恢复语义变更、存储格式演进等复杂任务，使用 [`$pg-kernel-dev`](.agents/skills/pg-kernel-dev/SKILL.md)。简单问答和局部低风险修改可直接处理。
 
-## 计划
+- 主会话担任 Orchestrator。仅主会话委派子 Agent，按问题并行调度 `researcher`，由 `verifier` 独立审查设计和验证方案，通过后再由 `pg_worker` 实施，交回 `verifier` 独立验收。
+- 在 [docs/features/](docs/features/README.md) 按任务保存研发状态。先读已有记录，再决定下一步。遵守用户指定的停止点，常规阶段切换无需确认。
 
-1. Main 先阅读需求、相关代码、仓库约定和现有测试，检查工作区已有改动。识别影响范围和依赖，只向用户询问会改变方案且无法从仓库确定的问题。
-2. 使用 Plan 模式或用户只要求制定计划时，保持只读。给出目标、范围外事项、关键决策、分阶段任务、可验证的验收标准及测试方法。涉及迁移时说明回退方案。在此阶段不启动实现、不写计划文件。进入实施阶段后再执行。
-3. 在普通模式下收到明确的实施请求时，可直接给出简要计划并继续，无需额外等待确认。已有计划时沿用已定决策。跨会话任务优先读取项目现有计划和进度记录。
+## 方案选择
 
-## 实施与复查
+- **质量和架构简洁性优先。** 先保证正确性、数据一致性和可恢复性，再比较职责边界、状态复杂度、可测试性和长期维护成本。
+- **评估方案时不考虑实现工作量。** 按同一组验收标准比较候选方案，选出最佳设计并说明取舍，再安排实施步骤。
+- 性能优化优先级较低，但**每项关键性能指标相对基线的退化不得超过 20%**。任务有更严标准时从严执行。
 
-1. Main 给 Worker 指定本阶段目标、允许修改的范围、接口约束、验收标准和测试要求。Main 与 Worker 避免同时改动同一文件。保护已有用户改动。
-2. 将原始需求和验收标准独立交给 Checker。可让它在开发期间先列出边界用例，待 Worker 完成后再审查最终变更。中途检查不能代替最终审查。
-3. Worker 实现、补充测试并自测，报告变更文件、实际执行的命令、结果和遗留风险。遇到影响方案的阻塞时交给 Main 决策。
-4. Checker 只读检查实际变更及测试，关注需求遗漏、回归、异常路径和测试缺口。提供问题位置、影响、复现条件和证据。需要写入的验证由 Main 或 Worker 执行。
-5. Main 逐项判断发现，安排 Worker 修复成立的问题，让原 Checker 复查修复后的版本。Main 负责最终集成和回归验证。若范围或风险变化，及时更新计划和进度。
+## 按需导航
+
+Neon 将 PostgreSQL 计算与存储分离。计算节点把 WAL 发给 [Safekeeper](safekeeper/) 集群持久化。[Pageserver](pageserver/) 消费 WAL，按指定的 LSN 向计算节点提供数据页。
+
+| 要做的事 | 入口 |
+| --- | --- |
+| 搭建环境、定位代码 | [项目与本地环境](README.md) · [源码布局](docs/sourcetree.md) · [贡献指南](CONTRIBUTING.md) |
+| 理解架构与术语 | [开发文档](docs/SUMMARY.md) · [术语表](docs/glossary.md) · [架构提案](docs/rfcs/README.md) |
+| 修改 Rust 服务或共享库 | [工作区与依赖](Cargo.toml) · [共享库](libs/) · [构建目标](Makefile) · [CI](.github/workflows/build_and_test.yml) |
+| 修改 PostgreSQL 内核或 C 扩展 | [PG 构建规则](postgres.mk) · [扩展](pgxn/) · [PG17 补丁与 CSNLOG](pg_patches/v17/README.md) · [CSNLOG 验收记录](csnlog-task.md) |
+
+## 测试与验收
+
+按变更范围和风险选择检查，遵循贡献指南与模块文档。
+
+- 行为变更要覆盖正常、边界和异常路径。修复缺陷时，用回归测试复现原问题并验证修复。
+- 涉及跨模块交互、并发或持久化时，验证对应的集成、隔离或崩溃恢复场景。
+- 不得为通过测试而弱化断言、放宽阈值或跳过失败用例。跳过和中断的用例不计为通过。
+
+| 变更范围 | 在仓库根目录执行的检查 |
+| --- | --- |
+| Rust | 运行 `cargo fmt --all -- --check`、`./run_clippy.sh` 和受影响包的[单元测试](README.md#rust-unit-tests)，如 `cargo nextest run -p pageserver` |
+| PostgreSQL 内核与扩展 | 内核变更按版本运行核心回归，如 `make postgres-check-v17`。扩展变更运行相关的 [Neon SQL 回归](test_runner/regress/test_pg_regress.py)或集成测试 |
+| PG17 CSNLOG | 与标准版分开构建，使用独立数据目录。按[专用版说明](pg_patches/v17/README.md)运行 `poetry run bash scripts/check_csn.sh` |
+| Python | 执行 [Ruff 和 mypy 检查](docs/sourcetree.md#obligatory-checks)，运行相关测试 |
+| Neon 集成 | 按[运行指南](test_runner/README.md)启用 `testing` 构建，用 `./scripts/pytest` 指定相关文件或用例 |
+| 仅文档 | 核对链接、命令和描述与仓库一致，运行 `git diff --check` |
+
+### 性能对照
+
+可能影响性能时，先确定验收场景、关键指标和统计口径。以任务指定版本为基线，未指定时用变更前版本。在相同环境、构建配置和负载下，对两个版本交替进行多轮[基准测试](test_runner/performance/README.md)，避免并行干扰。
+
+- 按场景逐项报告基线值、变更后数值、变化百分比及异常波动。吞吐量看降幅，延迟看增幅，均以基线值为分母。超限时验收不通过，须修正并复测。证据不足时标明未验证。
+- 即使性能退化未超限，也要尽量用性能分析或对照实验解释原因。区分实测结论与推测，说明设计收益和可选优化，供开发者取舍。
+
+## Git 提交
+
+标题简述变更目的。每个 commit 的正文必须包含以下四节，不适用的部分写明原因。
+
+| 必填章节 | 内容 |
+| --- | --- |
+| Task（任务） | 要解决的问题、影响范围和验收标准 |
+| HLD（概要设计） | 总体方案、模块职责、数据流及关键取舍 |
+| LLD（详细设计） | 关键实现、接口或数据结构的变化、边界与错误处理 |
+| Test（测试） | 实际执行的命令和结果，未运行的检查及原因，涉及性能时附对照数据和退化分析 |
+
+涉及兼容性、迁移或回退时，补充风险和处理方案。
 
 ## 交付
 
-- 按变更范围选择验证命令，遵循 `CONTRIBUTING.md` 和相关模块文档。不得弱化测试以求通过。
+- 逐项对照验收标准报告实测结果、未验证项及原因、遗留风险和阻塞。分别说明自检结果和独立审查结论，未做独立审查时明确注明。
 - 跨阶段任务在已有项目记录或交付摘要中保留已完成项、关键决策、验证证据、阻塞和下一步。
-- 对照验收标准汇报结果，注明实际执行的检查、独立审查结论、未运行的验证及原因。仍有阻塞时明确标出。
-
-# Neon 项目索引
-
-Neon 将 PostgreSQL 的计算与存储分离。计算节点把 WAL 发给 Safekeeper 集群持久化。Pageserver 消费 WAL，按指定的 LSN 向计算节点提供数据页。服务和共享库以 Rust 为主，PostgreSQL 内核与扩展以 C 为主，集成测试使用 Python 和 pytest。
-
-- 初次阅读可从 [项目介绍与本地环境](README.md)、[开发文档目录](docs/SUMMARY.md)、[术语表](docs/glossary.md) 和 [架构提案](docs/rfcs/README.md) 开始。
-- 开发约定见 [贡献指南](CONTRIBUTING.md) 和 [源码布局](docs/sourcetree.md)。Rust 工作区成员和依赖见 [Cargo.toml](Cargo.toml)，构建目标见 [Makefile](Makefile)，CI 入口见 [build_and_test.yml](.github/workflows/build_and_test.yml)。
-
