@@ -775,3 +775,103 @@ def test_csn_checkpoint_horizon(neon_env_builder: NeonEnvBuilder):
     verify_horizon(writer)
     writer.stop_and_destroy(mode="fast")
     verify_horizon(env.endpoints.create_start("main", config_lines=cfg))
+
+
+def test_csn_heap_rebase_branches(
+    neon_env_builder: NeonEnvBuilder,
+    pg_bin: PgBin,
+    test_output_dir: Path,
+    vanilla_pg: VanillaPostgres,
+):
+    """Branch on both sides of a real heap XID base change on block zero."""
+    vanilla_pg.configure(["autovacuum=off"])
+    vanilla_pg.start()
+    vanilla_pg.safe_psql_many(
+        [
+            "CREATE TABLE changes(i int PRIMARY KEY)",
+            "INSERT INTO changes VALUES (0)",
+            "VACUUM FREEZE changes",
+        ]
+    )
+    [(low, tid)] = vanilla_pg.safe_psql("SELECT xmin::text, ctid::text FROM changes")
+    assert int(low) < 2**32 and tid == "(0,1)"
+    vanilla_pg.stop()
+    pg_bin.run_capture(["pg_resetwal", "-x", str(FIRST_XID), str(vanilla_pg.pgdatadir)])
+    vanilla_pg.start()
+    vanilla_pg.safe_psql("CREATE ROLE cloud_admin LOGIN SUPERUSER")
+    env = neon_env_builder.init_start(
+        initial_tenant_conf={"pitr_interval": "1h", "lsn_lease_length": "60s"}
+    )
+    tenant, timeline = env.initial_tenant, TimelineId.generate()
+    import_timeline_from_vanilla_postgres(
+        test_output_dir, env, pg_bin, tenant, timeline, "wide", vanilla_pg.connstr()
+    )
+    vanilla_pg.stop()
+    cfg = [*WRITER, "autovacuum=off"]
+    writer = env.endpoints.create_start("wide", config_lines=cfg)
+    with writer.cursor() as cur:
+        cur.execute("BEGIN")
+        cur.execute("CREATE EXTENSION neon_test_utils")
+        marker = int(query_scalar(cur, "SELECT pg_current_xact_id()::text"))
+        cur.execute("COMMIT")
+        before = Lsn(query_scalar(cur, f"SELECT pg_xact_csn('{marker}')"))
+
+    def page_base(ep: Endpoint, cut: Lsn | None = None) -> int:
+        # Bypass shared buffers. HeapPageXidData ends in the XID64HP1 magic.
+        at = "NULL" if cut is None else f"'{cut}'"
+        raw = ep.safe_psql_scalar(f"SELECT get_raw_page_at_lsn('changes','main',0,{at},NULL)")
+        assert int.from_bytes(raw[-8:], "little") == 0x5849443634485031
+        return int.from_bytes(raw[-16:-8], "little")
+
+    def rebase(ep: Endpoint, value: int) -> tuple[int, Lsn]:
+        [(xmin, ctid)] = ep.safe_psql(
+            f"INSERT INTO changes VALUES ({value}) RETURNING xmin::text, ctid::text"
+        )
+        xid = int(xmin)
+        assert xid >= FIRST_XID and ctid == "(0,2)"
+        end = Lsn(ep.safe_psql_scalar(f"SELECT pg_xact_csn('{xid}')"))
+        published(ep, end)
+        wait_for_wal_insert_lsn(env, ep, tenant, ep.show_timeline_id())
+        # The only preexisting tuple was frozen. The first normal offset is 3.
+        assert page_base(ep, end) == xid - 3
+        return xid, end
+
+    parent, after = rebase(writer, 1)
+    assert FIRST_XID <= marker < parent and before < after
+    assert page_base(writer, before) == 0
+    writer.stop_and_destroy(mode="fast")
+    old_id = env.create_branch(
+        "before_shift", ancestor_branch_name="wide", ancestor_start_lsn=before
+    )
+    env.create_branch("after_shift", ancestor_branch_name="wide", ancestor_start_lsn=after)
+    old = env.endpoints.create_start("before_shift", config_lines=cfg)
+    verify(old, [0], marker, before)
+    assert page_base(old) == 0
+    assert old.safe_psql("SELECT xmin::text, ctid::text FROM changes") == [(low, tid)]
+    # Give the old branch a distinct XID range before its first heap write.
+    old.safe_psql("SELECT test_consume_xids(2048)")
+    child, fork_end = rebase(old, 2)
+    assert child > parent and fork_end > before
+    old.stop_and_destroy(mode="fast")
+
+    for cut, expected in ((before, None), (after, str(after))):
+        batch = csn_request(
+            env, timeline, "lookup", csn=str(cut), xids=[str(marker), str(parent), str(child)]
+        )
+        assert batch["csns"] == [str(before), expected, None]
+    branch = csn_request(env, old_id, "lookup", csn=str(fork_end), xids=[str(marker), str(child)])
+    assert branch["csns"] == [str(before), str(fork_end)]
+
+    # New endpoints must reconstruct the correct base and tuple on each timeline.
+    for name, value, xid, end in (
+        ("before_shift", 2, child, fork_end),
+        ("after_shift", 1, parent, after),
+        ("wide", 1, parent, after),
+    ):
+        restored = env.endpoints.create_start(name, config_lines=cfg)
+        verify(restored, [0, value], xid, end)
+        assert page_base(restored) == xid - 3
+        assert restored.safe_psql("SELECT xmin::text, ctid::text FROM changes WHERE i <> 0") == [
+            (str(xid), "(0,2)")
+        ]
+        restored.stop_and_destroy(mode="fast")
