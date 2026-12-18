@@ -14,6 +14,33 @@ Prerequisites:
 - The neon git repo, including the postgres submodule
   (for some tests, e.g. `pg_regress`)
 
+### LTAP baseline
+
+Use a clean checkout as a non-root user, with the
+[build prerequisites](../README.md#running-a-local-development-environment)
+and Python environment described above. From the repository root run
+
+```bash
+git submodule update --init --recursive
+./scripts/pysync
+BUILD_TYPE=release make -s -j8 CARGO_BUILD_FLAGS="--locked --features testing" \
+    postgres-headers-install walproposer-lib
+cargo build --release --locked --features testing -p control_plane -p compute_tools \
+    -p pageserver -p safekeeper -p storage_broker -p storage_controller
+./scripts/ltap_baseline.py
+```
+
+The [LTAP baseline](../docs/ltap.md) uses the pinned PG17 build. The
+`walproposer-lib` target also builds PG17 and the Neon extensions.
+Neon needs the PG14–16 headers for Rust bindings. A full release build
+with `testing` also works. Point `NEON_BIN` and
+`POSTGRES_DISTRIB_DIR` at the matching release binaries and installation
+root if they live outside the checkout. Each invocation creates a new
+directory under `TEST_OUTPUT` (default `test_output`). The runner checks
+the collected and executed PG17 cases and rejects skipped tests.
+Keep other workloads off the host during
+[performance measurements](performance/README.md#ltap-baseline).
+
 ### Test Organization
 
 Regression tests are in the 'regress' directory. They can be run in

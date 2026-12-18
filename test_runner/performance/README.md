@@ -18,6 +18,40 @@ Some handy pytest flags for local development:
 - `--out-dir` to produce a JSON with the recorded test metrics.
   There is a post-processing tool at `test_runner/performance/out_dir_to_csv.py`.
 
+## LTAP baseline
+
+The [full entry](../README.md#ltap-baseline) runs the read controls and
+one isolated TP sample serially. It checks the installed PG17 binaries
+against the gitlink and version table, requires testing features and disables
+LFC. The PG17 release regression job runs the same entry on x64 without LFC.
+For a TP-only repetition on the verified build use
+
+```sh
+out=$(mktemp -d)
+TEST_OUTPUT="$out" BUILD_TYPE=release DEFAULT_PG_VERSION=17 USE_LFC=false \
+  ./scripts/pytest -n 0 -ra test_runner/performance/test_ltap_baseline_tp.py
+```
+
+Each run initializes a scale-1 pgbench database on a fresh primary.
+Four clients on one thread each warm up with 250 transactions and then
+run 2,500 simple updates using seed 42. Each transaction updates a random
+account and appends one history row. The primary uses 32 MiB of shared
+buffers and synchronous commit. The single Safekeeper and Compute use
+fixture defaults with fsync off. These local measurements offer no
+durability guarantee.
+
+The full entry prints the directory containing collection and JUnit
+reports. Under that directory (or `$out`), the TP case stores `tp.json`,
+raw `txn.*` data and pgbench output. Take TPS excluding initial connections
+from the measured pgbench stdout. For P50, P95 and P99 sort log column
+three in microseconds and take ranks 5,000, 9,500 and 9,900 starting at one.
+Divide `wal_bytes` by `transactions` for bytes per commit, or by
+`elapsed_ns / 1e9` for bytes per second including process startup, execution
+and polling until the Pageserver reaches the final flush LSN. Subtract the
+first counters from the last to recover received payload and committed
+record counts. See the [comparison protocol](../../docs/features/ltap-baseline/VERIFICATION.md#measurement-protocol)
+for run order, aggregation and thresholds.
+
 # What performance tests do we have and how we run them
 
 Performance tests are built using the same infrastructure as our usual python integration tests. There are some extra fixtures that help to collect performance metrics, and to run tests against both vanilla PostgreSQL and Neon for comparison.

@@ -395,6 +395,22 @@ jobs:
           PAGESERVER_VIRTUAL_FILE_IO_ENGINE: tokio-epoll-uring
           USE_LFC: ${{ matrix.lfc_state == 'with-lfc' && 'true' || 'false' }}
 
+      # The ordinary performance job targets PG16. Use the PG17 binaries
+      # and Python dependencies already installed by the regression action.
+      - name: Verify the LTAP baseline
+        if: |
+          inputs.arch == 'x64' && inputs.build-type == 'release' &&
+          matrix.pg_version == 'v17' && matrix.lfc_state == 'without-lfc' &&
+          inputs.sanitizers == 'disabled' && inputs.test-selection == ''
+        timeout-minutes: 15
+        env:
+          NEON_BIN: /tmp/neon/bin
+          POSTGRES_DISTRIB_DIR: /tmp/neon/pg_install
+          PAGESERVER_VIRTUAL_FILE_IO_ENGINE: tokio-epoll-uring
+          TEST_OUTPUT: /tmp/test_output
+          USE_LFC: 'false'
+        run: ./scripts/ltap_baseline.py
+
       # Temporary disable this step until we figure out why it's so flaky
       # Ref https://github.com/neondatabase/neon/issues/4540
       - name: Merge and upload coverage data

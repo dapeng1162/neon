@@ -146,6 +146,12 @@ logical size and you create a branch of it, both branches will have 1
 GB logical size, even though the branch is copy-on-write and won't
 consume any extra physical disk space until you make changes to it.
 
+### LTAP
+
+The [LTAP project](./ltap.md) evaluates SQL acceleration on a read-only
+Compute and independent analysis of published tables alongside transactional
+processing on Neon.
+
 ### Page (block)
 
 The basic structure used to store relation data. All pages are of the same size.
