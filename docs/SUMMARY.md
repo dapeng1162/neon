@@ -11,7 +11,7 @@ in this repository.
 
 [Introduction]()
 - [Separation of Compute and Storage](./separation-compute-storage.md)
-- [LTAP baseline](./ltap.md)
+- [LTAP baseline and prototypes](./ltap.md)
 
 - [Compute]()
   - [Postgres changes](./core_changes.md)

@@ -4,10 +4,35 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from fixtures.common_types import Lsn
+from fixtures.utils import query_scalar, wait_until
+
+if TYPE_CHECKING:
+    from psycopg2.extensions import cursor
 
 Rows = list[tuple[Any, ...]]
 LIMIT_NS = 30_000_000_000
+
+
+RC = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"
+REPLAY_MARKER = "SELECT pg_logical_emit_message(true, 'ltap', 'replay marker')"
+
+
+def catch_up(writer: cursor, reader: cursor) -> Lsn:
+    # An idle primary can flush a page ending in the middle of a WAL
+    # record. Emit a later complete record with its own commit behind it.
+    flushed = Lsn(query_scalar(writer, "SELECT pg_current_wal_flush_lsn()"))
+    target = Lsn(query_scalar(writer, REPLAY_MARKER))
+    assert target > flushed
+
+    def replayed() -> None:
+        replay = query_scalar(reader, "SELECT pg_last_wal_replay_lsn()")
+        assert replay is not None and Lsn(replay) >= target, f"{flushed=}, {target=}, {replay=}"
+
+    wait_until(replayed, interval=0.05)
+    return target
 
 
 def compare_rows(actual: Rows, expected: Rows, *, ordered: bool = False) -> None:

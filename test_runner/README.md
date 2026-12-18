@@ -41,6 +41,53 @@ the collected and executed PG17 cases and rejects skipped tests.
 Keep other workloads off the host during
 [performance measurements](performance/README.md#ltap-baseline).
 
+### LTAP prototypes
+
+Start with the [baseline build](#ltap-baseline) and a disposable local
+test host. The two optional suites are independent. For the
+[replica suite](regress/ltap-rc.md) use Linux x86-64 or AArch64 with
+glibc, PGXS, a C++17 compiler, liblz4 development headers, GNU make,
+patch and curl. Build in a new directory with no spaces in its path.
+
+```bash
+work=$(mktemp -d)
+./scripts/ltap_pg_duckdb.sh "$work/pg_install"
+POSTGRES_DISTRIB_DIR="$work/pg_install" ./scripts/ltap_prototypes.py --suite rc
+```
+
+The installer copies the standard PG17 installation and checks the
+three upstream archive digests. Set `LTAP_JOBS` to limit parallelism
+(default 4). For offline builds set `LTAP_ARCHIVES` to a directory with
+`pg_duckdb-1.2.3.tar.gz`, `duckdb-2.0.1.tar.gz` and the platform's
+`duckdb-shared-libs-linux-{arm64,amd64}.tar.gz` from the URLs in the
+[installer](../scripts/ltap_pg_duckdb.sh). Keep this prefix in place
+until testing finishes. The plugin links to its private library.
+
+For [open tables](regress/ltap-open-table.md), use Python 3.11 with the
+standard Poetry dependencies and an isolated directory for the additional
+[wheel set](../scripts/ltap-requirements.txt). A private PG build is
+unnecessary for this suite.
+
+```bash
+extra=$(mktemp -d)
+poetry run python -m pip install --only-binary=:all: --no-deps \
+  --target "$extra" -r scripts/ltap-requirements.txt
+PYTHONPATH="$extra" ./scripts/ltap_prototypes.py --suite open
+```
+
+With both directories prepared, the combined CI entry is
+
+```bash
+PYTHONPATH="$extra" POSTGRES_DISTRIB_DIR="$work/pg_install" ./scripts/ltap_prototypes.py
+```
+
+Each suite enforces exact collection and completion without retries on
+release PG17. Output goes into a new directory under `TEST_OUTPUT`.
+Run the [serial performance comparison](performance/README.md#ltap-replica-comparison)
+separately with the private `POSTGRES_DISTRIB_DIR`. After testing,
+discard the two temporary directories. No changes to the default
+installation, existing tenants or Poetry environment are required.
+
 ### Test Organization
 
 Regression tests are in the 'regress' directory. They can be run in

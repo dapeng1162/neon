@@ -1,11 +1,35 @@
-# LTAP baseline
+# LTAP baseline and prototypes
 
-LTAP currently consists of a test suite for standard Neon. Run the
-[baseline](../test_runner/README.md#ltap-baseline) before evaluating changes
-to either analytical read path. No service, extension, data migration or
-configuration change is required in an existing deployment.
+LTAP provides two opt-in experiments on standard Neon PG17.5.
+[Setup and entry points](../test_runner/README.md#ltap-prototypes)
+use isolated fixtures and synthetic data. Neither experiment changes
+the default server, heap, WAL or recovery. The [design](rfcs/2026-12-18-ltap-prototypes.md)
+records the alternatives and extension compatibility decision.
 
-## What the tests measure
+## Interactive SQL
+
+A dedicated read-only Compute on the primary timeline serves local
+READ COMMITTED. New statements can see replayed commits. An open cursor
+retains its original snapshot. A lagging replica can return older data.
+The [replica suite](../test_runner/regress/ltap-rc.md) configures the
+extension, exercises access controls and measures three configurations.
+An executed query needs positive evidence from the plugin to count as
+accelerated. Native fallback is reported separately. There is no automatic
+rerouting on error. The [verification record](features/ltap-rc-prototype/VERIFICATION.md)
+covers the report, replay and impact on a concurrent writer.
+
+## External queries
+
+A controlled writer advances a progress row in the transaction that changes
+the source table. The [publisher](../test_runner/regress/ltap-open-table.md)
+exports one PG snapshot to business-column Parquet and replaces the current
+Iceberg V2 table in a single REST commit. A separate DuckDB process binds
+one immutable metadata location per read transaction. The previous version
+remains readable across publication. Retain all files until readers and
+writers stop. The [verification record](features/ltap-open-table-prototype/VERIFICATION.md)
+describes visibility, failures and the local catalog and S3 test boundary.
+
+## Baseline controls
 
 Each integration case gets a new tenant on one Pageserver and one
 Safekeeper. The primary, replica and test driver run locally. The fixture
@@ -32,9 +56,8 @@ Compute. The results characterize this topology only.
 
 ## Qualification boundary
 
-The [architecture proposal](rfcs/2026-12-18-ltap-baseline.md) defines the
-freshness choices and the proposed online publication envelope. Accelerator
-execution, primary freshness barriers, Iceberg publication, external reader
-isolation and the 30-second external visibility bound remain unverified.
-See the [verification record](features/ltap-baseline/VERIFICATION.md) for
-the measured reference and remaining checks.
+The [initial architecture](rfcs/2026-12-18-ltap-baseline.md) defines the
+online experiment. The prototypes do not implement a primary freshness
+contract, general SQL routing, incremental publication, object reclamation
+or a production availability guarantee. See the [baseline evidence](features/ltap-baseline/VERIFICATION.md)
+for the original controls.

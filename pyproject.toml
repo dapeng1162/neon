@@ -81,6 +81,9 @@ strict = true
 module = [
     "_jsonnet.*",
     "asyncpg.*",
+    "duckdb.*",
+    "pyarrow.*",
+    "pyiceberg.*",
     "pg8000.*",
     "allure.*",
     "allure_commons.*",

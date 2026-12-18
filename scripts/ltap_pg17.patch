@@ -1,0 +1,10 @@
+--- a/src/pgduckdb_planner.cpp
++++ b/src/pgduckdb_planner.cpp
+@@ -710 +710 @@
+-			bool result = ExecCheckOneRelPerms(perminfo);
++			bool result = ExecCheckPermissions(query->rtable, query->rteperminfos, false);
+--- a/src/pgduckdb_ruleutils.cpp
++++ b/src/pgduckdb_ruleutils.cpp
+@@ -799 +799 @@
+-	bool allowed = ExecCheckOneRelPerms(getRTEPermissionInfo(query->rteperminfos, rte));
++	bool allowed = ExecCheckPermissions(query->rtable, query->rteperminfos, false);

@@ -146,6 +146,11 @@ logical size and you create a branch of it, both branches will have 1
 GB logical size, even though the branch is copy-on-write and won't
 consume any extra physical disk space until you make changes to it.
 
+### Iceberg snapshot
+
+An immutable version of a single Iceberg table. The [LTAP publisher](./ltap.md#external-queries)
+associates the source transaction progress with the files of that version.
+
 ### LTAP
 
 The [LTAP project](./ltap.md) evaluates SQL acceleration on a read-only

@@ -124,6 +124,7 @@ RUN set -e \
         libcurl4-openssl-dev \
         libbz2-dev \
         libffi-dev \
+        liblz4-dev \
         liblzma-dev \
         libncurses5-dev \
         libncursesw5-dev \

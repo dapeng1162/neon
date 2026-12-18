@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,7 +18,7 @@ from fixtures.utils import USE_LFC, query_scalar
 
 if TYPE_CHECKING:
     from fixtures.benchmark_fixture import NeonBenchmarker
-    from fixtures.neon_fixtures import NeonEnv, PgBin
+    from fixtures.neon_fixtures import Endpoint, NeonEnv, PgBin
 
 CLIENTS = 4
 WARMUP = 250
@@ -68,14 +69,23 @@ def _latencies(log_file: Path) -> list[int]:
 def test_ltap_tp(
     neon_simple_env: NeonEnv, pg_bin: PgBin, zenbenchmark: NeonBenchmarker, test_output_dir: Path
 ) -> None:
-    env = neon_simple_env
+    config = ["shared_buffers=32MB", "synchronous_commit=on"]
+    with neon_simple_env.endpoints.create_start("main", config_lines=config) as primary:
+        measure_tp(primary, pg_bin, zenbenchmark, test_output_dir)
+
+
+def measure_tp(
+    primary: Endpoint,
+    pg_bin: PgBin,
+    zenbenchmark: NeonBenchmarker,
+    test_output_dir: Path,
+    concurrent_reads: AbstractContextManager[None] | None = None,
+) -> None:
+    """Run exactly the same transaction stream with or without a replica reader."""
+    env = primary.env
     tenant, timeline = env.initial_tenant, env.initial_timeline
     ps = env.pageserver.http_client()
-    config = ["shared_buffers=32MB", "synchronous_commit=on"]
-    with (
-        env.endpoints.create_start("main", config_lines=config) as primary,
-        primary.cursor() as cur,
-    ):
+    with primary.cursor() as cur:
         cur.execute(
             "SELECT current_setting('shared_buffers'), current_setting('synchronous_commit'), "
             "current_setting('fsync'), pg_size_bytes(current_setting('neon.file_cache_size_limit')), "
@@ -94,14 +104,15 @@ def test_ltap_tp(
         start = Lsn(query_scalar(cur, flush))
         ps_start = wait_for_last_record_lsn(ps, tenant, timeline, start)
         before = ps.get_metrics_values(INGEST_COUNTERS)
-        t0 = time.monotonic_ns()
-        output = pg_bin.run_capture(
-            [*cmd, f"-t{TRANSACTIONS}", "-l", f"--log-prefix={test_output_dir}/txn", dsn]
-        )
-        end = Lsn(query_scalar(cur, flush))
-        ps_end = wait_for_last_record_lsn(ps, tenant, timeline, end)
-        elapsed_ns = time.monotonic_ns() - t0
-        after = ps.get_metrics_values(INGEST_COUNTERS)
+        with concurrent_reads or nullcontext():
+            t0 = time.monotonic_ns()
+            output = pg_bin.run_capture(
+                [*cmd, f"-t{TRANSACTIONS}", "-l", f"--log-prefix={test_output_dir}/txn", dsn]
+            )
+            end = Lsn(query_scalar(cur, flush))
+            ps_end = wait_for_last_record_lsn(ps, tenant, timeline, end)
+            elapsed_ns = time.monotonic_ns() - t0
+            after = ps.get_metrics_values(INGEST_COUNTERS)
         assert query_scalar(cur, history) == CLIENTS * (WARMUP + TRANSACTIONS)
 
     assert end > start and ps_end > ps_start

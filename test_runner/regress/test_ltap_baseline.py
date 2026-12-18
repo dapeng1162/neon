@@ -12,7 +12,7 @@ import psycopg2
 import pytest
 from fixtures.common_types import Lsn
 from fixtures.log_helper import log
-from fixtures.ltap import LIMIT_NS, Rows, VisibilityProbe, compare_rows
+from fixtures.ltap import LIMIT_NS, RC, REPLAY_MARKER, Rows, VisibilityProbe, catch_up, compare_rows
 from fixtures.utils import USE_LFC, query_scalar, run_only_on_default_postgres, wait_until
 
 if TYPE_CHECKING:
@@ -26,24 +26,6 @@ pytestmark = [
     run_only_on_default_postgres("LTAP baseline uses PG17"),
     pytest.mark.skipif(USE_LFC, reason="LTAP baseline requires USE_LFC=false"),
 ]
-
-RC = "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY"
-REPLAY_MARKER = "SELECT pg_logical_emit_message(true, 'ltap', 'replay marker')"
-
-
-def _catch_up(writer: cursor, reader: cursor) -> Lsn:
-    # An idle primary can flush a page ending in the middle of a WAL
-    # record. Emit a later complete record with its own commit behind it.
-    flushed = Lsn(query_scalar(writer, "SELECT pg_current_wal_flush_lsn()"))
-    target = Lsn(query_scalar(writer, REPLAY_MARKER))
-    assert target > flushed
-
-    def replayed() -> None:
-        replay = query_scalar(reader, "SELECT pg_last_wal_replay_lsn()")
-        assert replay is not None and Lsn(replay) >= target, f"{flushed=}, {target=}, {replay=}"
-
-    wait_until(replayed, interval=0.05)
-    return target
 
 
 def _paired_sql(sql: str, order: str = "") -> str:
@@ -121,7 +103,7 @@ def test_ltap_queries(neon_simple_env: NeonEnv, test_output_dir: Path) -> None:
     replica = env.endpoints.new_replica_start(primary, config_lines=["shared_buffers=32MB"])
     plans = {}
     with primary.cursor() as writer, replica.cursor() as reader:
-        _catch_up(writer, reader)
+        catch_up(writer, reader)
         assert query_scalar(reader, "SHOW neon.file_cache_size_limit") == "0"
         reader.execute(RC)
         for name, (sql, order, expected) in queries.items():
@@ -187,7 +169,7 @@ def test_ltap_interleaving(neon_simple_env: NeonEnv) -> None:
     )
     replica = env.endpoints.new_replica_start(primary)
     with primary.cursor() as writer, replica.cursor() as reader:
-        _catch_up(writer, reader)
+        catch_up(writer, reader)
         sql = "SELECT n, code, body FROM hot CROSS JOIN events"
         reader.execute(RC)
         reader.execute("SET LOCAL max_parallel_workers_per_gather=0")
@@ -208,7 +190,7 @@ def test_ltap_interleaving(neon_simple_env: NeonEnv) -> None:
             writer.execute("UPDATE hot SET n=n+1 WHERE id=1")
             writer.execute("INSERT INTO events VALUES (%s,'append')", (i,))
             writer.execute("COMMIT")
-        marker = _catch_up(writer, reader)
+        marker = catch_up(writer, reader)
         reader.execute("FETCH ALL FROM paired")
         reference = reader.fetchall()
         assert len(reference) == 2 and all(row[0] == "reference" for row in reference)
@@ -228,7 +210,7 @@ def test_ltap_interleaving(neon_simple_env: NeonEnv) -> None:
         reader.execute("COMMIT")
 
         _concurrent_ddl(primary)
-        _catch_up(writer, reader)
+        catch_up(writer, reader)
         reader.execute("SELECT kind FROM events")
         compare_rows(reader.fetchall(), [(7,)] * len(expected))
 
@@ -260,7 +242,7 @@ def test_ltap_visibility(neon_simple_env: NeonEnv, test_output_dir: Path) -> Non
         primary.safe_psql(f"INSERT INTO {probe.table} VALUES (1,0,0),(2,0,0)")
     replica = env.endpoints.new_replica_start(primary)
     with primary.cursor() as writer, replica.cursor(options="-cstatement_timeout=5s") as reader:
-        _catch_up(writer, reader)
+        catch_up(writer, reader)
         assert reader.connection.autocommit
         assert query_scalar(reader, "SELECT pg_is_in_recovery()")
 
@@ -301,7 +283,7 @@ def test_ltap_visibility(neon_simple_env: NeonEnv, test_output_dir: Path) -> Non
             assert (a.visible, b.visible) == (3, 2)
             for probe in (a, b):
                 probe.require_complete(time.monotonic_ns())
-            _catch_up(writer, reader)
+            catch_up(writer, reader)
         finally:
             reports = [probe.report(time.monotonic_ns()) for probe in (a, b)]
             (test_output_dir / "visibility.json").write_text(json.dumps(reports, indent=2))

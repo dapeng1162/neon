@@ -9,6 +9,10 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 CASES = {
     "test_runner/regress/test_ltap_baseline.py": (
@@ -55,7 +59,7 @@ def check_report(expected: list[str], report: Path) -> None:
     check_cases(expected, executed)
 
 
-def main() -> None:
+def run_cases(cases: Mapping[str, tuple[str, ...]], *, lfc: bool = False) -> Path:
     neon = Path(os.getenv("NEON_BIN", "target/release")).resolve()
     pg = Path(os.getenv("POSTGRES_DISTRIB_DIR", "pg_install")).resolve()
     parent = Path(os.getenv("TEST_OUTPUT", "test_output")).resolve()
@@ -69,7 +73,7 @@ def main() -> None:
         TEST_OUTPUT=str(output),
         BUILD_TYPE="release",
         DEFAULT_PG_VERSION="17",
-        USE_LFC="false",
+        USE_LFC="true" if lfc else "false",
     )
     os.environ.pop("PLATFORM", None)  # avoid additional benchmark parametrization
     check_build(neon, pg / "v17/bin")
@@ -77,8 +81,8 @@ def main() -> None:
     # Match fixtures.parametrize, including the optional std-fs variant.
     engine = os.getenv("PAGESERVER_VIRTUAL_FILE_IO_ENGINE")
     params = "release-pg17" + ("-std-fs" if engine == "std-fs" else "")
-    expected = [f"{path}::{name}[{params}]" for path, names in CASES.items() for name in names]
-    pytest = ["./scripts/pytest", "-n", "0", "--reruns", "0", "-o", "xfail_strict=true", *CASES]
+    expected = [f"{path}::{name}[{params}]" for path, names in cases.items() for name in names]
+    pytest = ["./scripts/pytest", "-n", "0", "--reruns", "0", "-o", "xfail_strict=true", *cases]
     collection = subprocess.run(
         [*pytest, "--collect-only", "-q"], stdout=subprocess.PIPE, text=True
     )
@@ -90,7 +94,8 @@ def main() -> None:
     report = output / "results.xml"
     subprocess.run([*pytest, "-ra", f"--junitxml={report}"], check=True)
     check_report(expected, report)
+    return output
 
 
 if __name__ == "__main__":
-    main()
+    run_cases(CASES)

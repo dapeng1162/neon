@@ -75,3 +75,46 @@ All tests run only once. Usually to obtain more consistent performance numbers, 
 Local test results for main branch, and results of daily performance tests, are stored in a [neon project](https://console.neon.tech/app/projects/withered-sky-69117821) deployed in production environment. There is a Grafana dashboard that visualizes the results. Here is the [dashboard](https://observer.zenith.tech/d/DGKBm9Jnz/perf-test-results?orgId=1). The main problem with it is the unavailability to point at particular commit, though the data for that is available in the database. Needs some tweaking from someone who knows Grafana tricks.
 
 There is also an inconsistency in test naming. Test name should be the same across platforms, and results can be differentiated by the platform field. But currently, platform is sometimes included in test name because of the way how parametrization works in pytest. I.e. there is a platform switch in the dashboard with neon-local-ci and neon-staging variants. I.e. some tests under neon-local-ci value for a platform switch are displayed as `Test test_runner/performance/test_bulk_insert.py::test_bulk_insert[vanilla]` and `Test test_runner/performance/test_bulk_insert.py::test_bulk_insert[neon]` which is highly confusing.
+
+## LTAP replica comparison
+
+After the [private PG17 setup](../README.md#ltap-prototypes), run
+`./scripts/ltap_prototypes.py --suite campaign` on an idle host. Do not
+run other tests in parallel. [test_ltap_mix](test_ltap_mix.py) reuses the
+[baseline](#ltap-baseline) transaction driver, counters, seed and warmup.
+All modes load the same extra tables before pgbench initialization.
+Use a fresh tenant, no primary LFC and 32 MiB shared buffers. A and B
+are separate pure runs of the same executable and harness. Both the
+project and pre-phase revisions have the same server code. N, L and D
+add one replica with native PG, native PG with 64 MiB LFC and pg_duckdb
+with 64 MiB LFC respectively. Only D preloads the plugin. The report
+joins 65,536 facts with 32 weights per key on 32 keys and sums integer
+products. All 32 ordered sums must match independent expectations.
+
+The [runner](../../scripts/ltap_prototypes.py) rotates the five runs in
+four blocks. Each folder contains a fresh collection and JUnit report,
+`tp.json`, pgbench outputs and transaction logs. For the replica modes
+`mix.json` also includes the following measurements.
+
+* Wait for a fresh transactional WAL marker before the first query.
+  Measure polling time from receipt of the marker position separately.
+  There is no wait for primary freshness in the timed report.
+* Time through receipt of all result rows. Cold means a fresh replica
+  with shared buffers cleared and positive fact heap reads. Warm requires
+  more hits and zero additional heap reads. For refill clear shared
+  buffers while retaining LFC and check file cache hits separately.
+  Read-ahead can already hit LFC during the first scan. Neither the OS
+  nor storage caches are flushed. Check the plan and both DuckDB table
+  scan notices in each accelerated execution.
+* Start one client at 100 ms into the measured interval, then schedule a
+  report every 500 ms. Keep all attempts. Require at least one complete
+  execution between the first and last logged pgbench completions. Use
+  only those fully overlapping reports for each run's mixed median.
+
+`samples.json` contains all four values per mode per metric. Compare
+medians using the [measurement protocol](../../docs/features/ltap-rc-prototype/VERIFICATION.md#measurement-protocol).
+The command fails on a missing path, an individual TP degradation above
+20% against A or a missing report benefit over either native mode.
+Replay wait and raw process counters are diagnostic. CI runs one sample
+of B, N, L and D to verify coverage. Use the repeated comparison for
+performance acceptance.
