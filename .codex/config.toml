@@ -1,0 +1,4 @@
+[agents]
+enabled = true
+# 主会话并行调研，按任务安排实施和独立复核。
+max_concurrent_threads_per_session = 2

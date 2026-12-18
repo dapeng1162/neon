@@ -1,0 +1,4 @@
+interface:
+  display_name: "PostgreSQL 与 Neon 内核研发"
+  short_description: "组织 LTAP 设计评审、分步实施、永久回归、独立验收与跨会话恢复"
+  default_prompt: "用 $pg-kernel-dev init 为当前研发目标准备设计、计划和验证矩阵，独立审查后停止。"
