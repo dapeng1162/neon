@@ -148,3 +148,116 @@ Recompute these 24 runs with `summarize(root, paired=True)` in
 `scripts/ltap_prototypes.py`. Use `summarize(root)` for the original 20.
 CI runs `poetry run python scripts/test_ltap_campaign.py` with synthetic
 data to check the paired threshold and rejection of identical builds.
+
+## LTAP phase three
+
+Use [the functional setup](../README.md#ltap-phase-three) first. The
+four-block [guard campaign](../../scripts/ltap_guard_mix.py) requires
+three PG17 release testing builds of the Neon services, at the fixed
+reference `b3df668`, the preceding stage `0ffd47b` and the working
+revision. Build each in an independent checkout with the same toolchain
+and flags. Point `NEON_BIN` at the current service binaries. Keep the
+phase-two and guarded plugin installations in their original build
+locations. Their loader search paths include those prefixes.
+Build the previous adapter with the phase-two permission fix at `0ffd47b`.
+The runner verifies both previous RC cases in `previous-rc` before
+measuring. Matching PG and DuckDB libraries alone cannot distinguish
+the two phase-two builds.
+
+```sh
+POSTGRES_DISTRIB_DIR="$work/guard" ./scripts/ltap_guard_mix.py \
+  --fixed-bin "$fixed/target/release" --previous-bin "$previous/target/release" \
+  --previous-pg-install "$work/pg_install" --suite core
+```
+
+The core rotates nine runs per block. A and B use the reference services,
+C uses the current services with no plugin, P preloads the guarded
+extension on the primary only, N and L use native replicas without and
+with LFC, D keeps the registered extension with acceleration disabled,
+O forces the old engine and G admits the guarded report. Compare
+`--suite steady` for an additional 60-second TP stream, `--suite large`
+for N/L/O/G on 4,194,304 rows and `--suite scale` for separate thread,
+memory and client settings. `--suite all` runs all profiles serially.
+Keep the host idle during measurement.
+
+Retain the whole output directory. The manifest identifies the selected
+builds. Each profile contains raw PG17 client logs, execution samples,
+JUnit results and `summary.json` with all samples, medians, ranges and
+directional percentage changes. Replay the profile from the repository
+root, replacing the argument with the output path. Review the previous
+RC results alongside the manifest when accepting a replay. Validate
+each client's nominal 100 ms start delay and 500 ms cadence within
+100 ms and reject a gap longer than one interval at the end of the TP
+window. Require at least one fully overlapping report per client.
+
+```sh
+PYTHONPATH=scripts python3 - "$campaign/core" <<'PY'
+from pathlib import Path
+import sys
+from ltap_guard_mix import summarize
+folder = Path(sys.argv[1])
+failures = summarize(folder, folder.name)
+if failures:
+    raise SystemExit("\n".join(failures))
+PY
+```
+
+The [publication control](test_ltap_publish.py) runs in the incremental
+suite. It writes `costs.json` for six methods on fresh copies of one
+6,400-row integer-key stream, with 100 inserts, 100 sparse updates and
+100 clustered updates. Full replacement uses one file. The single-cut
+reader compares groups of 8, 32 and 128 heap pages. The two-cut control
+compares both complete historical row sets by key. Logical decoding
+imports the snapshot exported by the slot, peeks at one committed
+`test_decoding` transaction and consumes exactly that batch after CAS.
+These last two controls replace affected 512-key ranges. Logical parsing
+only accepts the fixed synthetic stream and keeps an in-memory key map.
+
+The result includes rows fetched via SQL, logical message bytes, physical
+stream bytes, written and live Parquet bytes, elapsed time through a
+verified external query and its reader component. Zero stream bytes
+indicate an unused interface. These metrics exclude protocol overhead,
+catalog traffic and object-store metadata. The controls establish path
+coverage and absolute latency on this stream. Single runs cannot establish
+TP overhead, comparative steady-state performance or crash recovery for
+the alternative methods.
+
+### Concurrent incremental publication
+
+Use the same release binaries and test host as the guarded experiment.
+Select the standard PG installation. Supply the optional wheel directory
+from the [functional setup](../README.md#ltap-phase-three).
+
+```sh
+PYTHONPATH="$work/python" ./scripts/ltap_publish_mix.py \
+  --fixed-bin "$fixed/target/release" --previous-bin "$previous/target/release"
+```
+
+The [publication driver](../../scripts/ltap_publish_mix.py) rotates
+ABCI, BCIA, CIAB and IABC. Each uses a fresh primary, the same 10,000
+measured transactions and the same acknowledged single-row update. A
+and B use the two reference builds. C and I use the current build.
+Only I registers a source and warms a real Iceberg reader. After pgbench
+warmup, I publishes the initial image before the common update. After
+the first logged pgbench transaction the publisher reads the interval,
+replaces one eight-page group, commits it and checks a new external
+query against 1,500 expected rows. The entire advance and external
+read must fall inside the measured TP window. Visibility includes
+the wait from acknowledgement. Report incomplete overlap as failure.
+The separate `--smoke` command runs I once without baseline comparisons.
+Each full run writes a manifest, individual JUnit reports, `mix.json`,
+`tp.json`, raw client logs and a recomputable `summary.json`.
+
+To recompute a publication campaign, use the root containing the ABCI
+subdirectories. Supply `smoke=True` only for the separate smoke folder.
+
+```sh
+PYTHONPATH=scripts python3 - "$campaign" <<'PY'
+from pathlib import Path
+import sys
+from ltap_publish_mix import summarize
+failures = summarize(Path(sys.argv[1]))
+if failures:
+    raise SystemExit("\n".join(failures))
+PY
+```

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Build the optional plugin in a new PG17 prefix. Run from the repository root.
 set -euo pipefail
+if [[ $# != 1 && ! ( $# == 2 && ${2:-} == --guard ) ]]; then
+    echo "usage: $0 new-prefix [--guard]" >&2
+    exit 2
+fi
 prefix=$(realpath -m "${1:?pass a new destination for POSTGRES_DISTRIB_DIR}")
 source_pg=$(realpath "${POSTGRES_DISTRIB_DIR:-pg_install}/v17")
 patch_file=$(realpath scripts/ltap_pg17.patch)
@@ -44,6 +48,10 @@ tar xzf pg_duckdb-1.2.3.tar.gz
 cd pg_duckdb-1.2.3
 tar xzf ../duckdb-2.0.1.tar.gz -C third_party/duckdb --strip-components=1
 patch --fuzz=0 -p1 < "$patch_file"
+if [[ ${2:-} == --guard ]]; then
+    cp "${patch_file%/*}"/ltap_guard.{c,h} src/
+    patch --fuzz=0 -p1 < "${patch_file%/*}/ltap_guard.patch"
+fi
 # Use the matching shared library instead of building DuckDB and its
 # optional extensions or initializing Git submodules in the tarball.
 out=third_party/duckdb/build/release/src

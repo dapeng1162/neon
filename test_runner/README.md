@@ -88,6 +88,34 @@ separately with the private `POSTGRES_DISTRIB_DIR`. After testing,
 discard the two temporary directories. No changes to the default
 installation, existing tenants or Poetry environment are required.
 
+### LTAP phase three
+
+Use a new private prefix on the [baseline build](#ltap-baseline).
+Keep the standard PG distribution selected for incremental publication.
+The guarded extension and the [previous prototype](#ltap-prototypes) have
+different routing policies and require separate installations. Run in a
+disposable environment without cloud credentials.
+
+```bash
+work=$(mktemp -d)
+./scripts/ltap_pg_duckdb.sh "$work/guard" --guard
+poetry run python -m pip install --only-binary=:all: --no-deps \
+  --target "$work/python" -r scripts/ltap-requirements.txt
+PYTHONPATH="$work/python" ./scripts/ltap_phase3.py --guard-prefix "$work/guard"
+PYTHONPATH="$work/python" ./scripts/ltap_publish_mix.py --smoke
+```
+
+Use `--suite guard --guard-prefix "$work/guard"` for guarded SQL alone or
+`--suite incremental` with the wheel directory on `PYTHONPATH` for the
+[physical publisher](regress/ltap-incremental.md) and [external reader](regress/ltap-iceberg.md).
+Each invocation checks the collected names and final JUnit outcomes in a
+fresh output directory. The dedicated CI step uses both suites, including
+a mixed guarded report and a serial comparison of publication costs. It
+also runs one incremental batch during the TP workload. See
+the [performance protocol](performance/README.md#ltap-phase-three) for
+campaigns outside the functional gate. Stop the isolated endpoints before
+removing the private prefix.
+
 ### Test Organization
 
 Regression tests are in the 'regress' directory. They can be run in

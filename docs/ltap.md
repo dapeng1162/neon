@@ -62,10 +62,33 @@ Compute. The results characterize this topology only.
   replay makes that distinction observable. The probe and its timing
   counterexamples are reusable when an external reader becomes available.
 
+## Phase three experiments
+
+The [guarded adapter](rfcs/2026-12-21-ltap-query-acceleration.md)
+retains the native PG plan for a single bounded integer report. Only a
+matching read replica can select accelerated scans. PG performs permission
+checks. Unsupported shapes keep native execution. An error once execution
+has started propagates to the client. The separate installation preserves
+the earlier prototype as a control.
+
+The [physical experiment](rfcs/2026-12-21-ltap-incremental-publish.md)
+registers the source once and tracks outstanding transactions in the
+Iceberg snapshot. A testing-only helper reads committed physical WAL.
+A Static Compute reads affected page groups at the selected cut. A
+separate DuckDB process resolves the table through the REST catalog.
+The [setup and tests](../test_runner/README.md#ltap-phase-three) include
+single-cut, two-cut, full-copy and logical-decoding controls.
+
+The [guarded comparison](features/ltap-query-acceleration/VERIFICATION.md#core-campaign)
+found faster bounded reports but failed the startup and first replay
+checks. The [publication comparison](features/ltap-incremental-publish/VERIFICATION.md#final-local-pg17-run)
+met the deadline on the tested stream and found write amplification on
+sparse updates. Both experiments remain opt-in. Engine selection is open.
+
 ## Qualification boundary
 
 The [initial architecture](rfcs/2026-12-18-ltap-baseline.md) defines the
 online experiment. The prototypes do not implement a primary freshness
-contract, general SQL routing, incremental publication, object reclamation
+contract, general SQL routing, automatic failover, object reclamation
 or a production availability guarantee. See the [baseline evidence](features/ltap-baseline/VERIFICATION.md)
 for the original controls.
