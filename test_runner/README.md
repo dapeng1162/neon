@@ -111,7 +111,9 @@ Use `--suite guard --guard-prefix "$work/guard"` for guarded SQL alone or
 Each invocation checks the collected names and final JUnit outcomes in a
 fresh output directory. The dedicated CI step uses both suites, including
 a mixed guarded report and a serial comparison of publication costs. It
-also runs one incremental batch during the TP workload. See
+also runs one incremental batch during the TP workload and a small
+[scan and column cache experiment](performance/README.md#ltap-scan-ablation)
+with negative replay checks. See
 the [performance protocol](performance/README.md#ltap-phase-three) for
 campaigns outside the functional gate. Stop the isolated endpoints before
 removing the private prefix.

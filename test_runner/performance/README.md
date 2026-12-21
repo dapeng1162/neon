@@ -261,3 +261,51 @@ if failures:
     raise SystemExit("\n".join(failures))
 PY
 ```
+
+## LTAP scan ablation
+
+Use the [PG17 guarded installation and extra wheels](../README.md#ltap-phase-three)
+in a clean test environment. A single small case exercises the real
+replica, the column controls and the refresh checks. Keep the output for
+the [negative checks](../../scripts/test_ltap_scan.py).
+
+```bash
+study=$(mktemp -d)
+export POSTGRES_DISTRIB_DIR="$work/guard"
+export PYTHONPATH="$work/python"
+TEST_OUTPUT="$study" ./scripts/ltap_scan.py --smoke
+poetry run python scripts/test_ltap_scan.py "$study"/scan-*
+./scripts/ltap_scan.py --smoke --replay "$study"/scan-*
+```
+
+For the full study, use isolated testing builds of the reference services
+as in the [phase-three protocol](#ltap-phase-three). Select stage services
+with the `0ffd47b` revision banner through `NEON_BIN`. The guarded plugin
+and pinned PG installation are common test inputs. Use an idle machine,
+a new output directory and no concurrent benchmarks.
+
+```bash
+study=$(mktemp -d)
+NEON_BIN="$previous/target/release" TEST_OUTPUT="$study" \
+  ./scripts/ltap_scan.py --fixed-bin "$fixed/target/release"
+./scripts/ltap_scan.py --replay "$study"/scan-*
+```
+
+The [driver](../../scripts/ltap_scan.py) records a manifest, exact pytest
+collection, JUnit outcomes, individual `scan.json` files and a
+`summary.json`. The replay checks those cases and reconstructs the summary.
+A comparison above the 20 percent threshold returns failure even if all
+workloads completed. Retain failed runs. Read the
+[measurement protocol](../../docs/features/ltap-scan-ablation/VERIFICATION.md#measurement)
+for the order and controls.
+
+[Replica measurements](test_ltap_scan.py) use ordinary SELECT under local
+read committed, with roles that have the same table privileges. The
+[local controls](../fixtures/ltap_arrow.py) take two binary COPY streams in
+one read-only repeatable-read transaction. The local image is discarded
+after the case. The same process compares Arrow tables with 4,096 rows per
+chunk, combined Arrow columns, and tables materialized with CREATE TABLE
+AS inside DuckDB. It checks a second cut after a known two-key update.
+Do not use the changed-key shortcut for untracked changes. A snapshot
+identifier or replay LSN alone cannot authorize reuse at a new statement.
+The runner creates no shared cache or new persistent database format.

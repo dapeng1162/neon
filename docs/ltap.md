@@ -85,6 +85,11 @@ checks. The [publication comparison](features/ltap-incremental-publish/VERIFICAT
 met the deadline on the tested stream and found write amplification on
 sparse updates. Both experiments remain opt-in. Engine selection is open.
 
+The [scan ablation](features/ltap-scan-ablation/PLAN.md) compares the
+same replica with two LFC sizes, a preaggregated SQL control, and separate
+snapshot-local Arrow and DuckDB representations. These cached images
+are confined to the test driver and cannot serve application statements.
+
 ## Qualification boundary
 
 The [initial architecture](rfcs/2026-12-18-ltap-baseline.md) defines the
