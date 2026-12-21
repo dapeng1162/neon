@@ -1,4 +1,4 @@
-"""Standalone DuckDB client. Its only inputs are the REST and S3 endpoints."""
+"""Standalone DuckDB client using the REST table URL and mock S3 settings."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 import requests
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterator, Mapping
     from multiprocessing.connection import Connection
 
     from fixtures.ltap import Rows
@@ -20,7 +20,7 @@ def _quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _run(channel: Connection, table_url: str, s3_endpoint: str) -> None:
+def _run(channel: Connection, table_url: str, storage: Mapping[str, str]) -> None:
     import duckdb
 
     with duckdb.connect(config={"threads": 2}) as db:
@@ -30,9 +30,12 @@ def _run(channel: Connection, table_url: str, s3_endpoint: str) -> None:
             db.execute(f"LOAD {_quote(str(path))}")
 
         # The disposable Moto instance is accessed with test credentials only.
-        db.execute(f"""CREATE SECRET (TYPE S3, KEY_ID 'test', SECRET 'test',
-            ENDPOINT {_quote(s3_endpoint.removeprefix("http://"))},
-            REGION 'us-east-1', USE_SSL false, URL_STYLE 'path')""")
+        db.execute(f"""CREATE SECRET (TYPE S3,
+            KEY_ID {_quote(storage["s3.access-key-id"])},
+            SECRET {_quote(storage["s3.secret-access-key"])},
+            SESSION_TOKEN {_quote(storage["s3.session-token"])},
+            ENDPOINT {_quote(storage["s3.endpoint"].removeprefix("http://"))},
+            REGION {_quote(storage["s3.region"])}, USE_SSL false, URL_STYLE 'path')""")
 
         while command := channel.recv():
             if command in ("open", "fresh"):
@@ -65,21 +68,27 @@ def _run(channel: Connection, table_url: str, s3_endpoint: str) -> None:
 
 @contextmanager
 def external_reader(
-    table_url: str, s3_endpoint: str
+    table_url: str, storage: Mapping[str, str]
 ) -> Iterator[Callable[[str], tuple[int, Rows]]]:
     """Start a clean interpreter, with bounded IPC and teardown on errors."""
     ctx = get_context("spawn")
     parent, child = ctx.Pipe()
-    proc = ctx.Process(target=_run, args=(child, table_url, s3_endpoint))
+    proc = ctx.Process(target=_run, args=(child, table_url, storage))
     proc.start()
     child.close()
 
     def read(command: str) -> tuple[int, Rows]:
         assert command in ("open", "close", "fresh")
-        parent.send(command)
-        if not parent.poll(15):
-            raise TimeoutError("DuckDB reader blocked")
-        version, rows = parent.recv()
+        try:
+            parent.send(command)
+            if not parent.poll(15):
+                raise TimeoutError(f"DuckDB reader blocked during {command}")
+            version, rows = parent.recv()
+        except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
+            proc.join(5)
+            raise RuntimeError(
+                f"DuckDB reader failed during {command} (exitcode={proc.exitcode})"
+            ) from exc
         return version, rows
 
     try:

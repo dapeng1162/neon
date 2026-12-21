@@ -58,8 +58,11 @@ replacing an empty version. Query planning can prune its zero-row file.
 
 After interruption, a lost response or a rejected stale commit, invoke the
 same method again. It reloads catalog state, returns matching progress or
-re-exports from a new source snapshot. Stop on unexpected identity, schema
-or progress regression. Isolate and rebuild into a new destination if
+re-exports from a new source snapshot. An existing snapshot must identify
+the registered source and contain a nonnegative decimal `ltap.version`
+in the format written by the publisher. Reject missing or malformed history
+before export. Stop on unexpected identity, schema or progress regression.
+Isolate and rebuild into a new destination if
 continuity is uncertain. Never rebase an old export onto a new head.
 Preserve old and abandoned objects. This experiment implements no GC.
 To roll back, stop the publisher and readers and discard their disposable
@@ -70,18 +73,29 @@ test environment.
 The [REST fixture](../fixtures/ltap_open_catalog.py) implements configuration,
 load and commit requests over HTTP. Apache PyIceberg's SQL catalog validates
 requirements and conditionally updates its SQLite metadata pointer.
-The repository's Moto server provides S3. The fixture disables optional
-AWS checksum trailers because Moto 5.0.6 can store those bytes in the object.
+The repository's Moto fixture provides the S3 endpoint, region and test
+credentials to the catalog, publisher and reader. The fixture disables
+optional AWS checksum trailers because Moto 5.0.6 can store those bytes in
+the object.
 
 The [reader](../fixtures/ltap_open_reader.py) starts an independent Python
-interpreter with DuckDB's HTTPFS, Avro and Iceberg extensions. Each new
-transaction resolves the REST head and binds its immutable metadata URI
-to a DuckDB view. Queries read the Iceberg manifests and Parquet over S3.
+interpreter with DuckDB's HTTPFS, Avro and Iceberg extensions. For each new
+transaction the Python client loads the REST head and binds its immutable
+metadata URI to a DuckDB view. DuckDB uses `iceberg_scan` to read the
+metadata, manifests and Parquet over S3. The probe checks the complete
+result against the expected rows for the version in the REST response.
 An open transaction repeats a scan and self-join across publication while
 a second process observes the new version. A fresh reader also runs after
 the source stops and the synchronous publisher exits. All reads here
 explicitly accept the last published state, which can be stale. No client
 requiring primary freshness should use this interface.
+
+Snapshot isolation here depends on the client pinning the URI. Before
+selecting an incremental publication design, verify the target engine's
+native REST catalog client, including configuration, table loading, cache
+refresh, transaction isolation and the 30-second visibility bound. Also
+verify type and default-value handling, position deletes and equality
+deletes. This experiment uses only complete replacements of a fixed schema.
 
 Inspect `visibility.json` in the online case output. Bootstrap time is
 separate. The four online commits overwrite the same 100 rows twice,

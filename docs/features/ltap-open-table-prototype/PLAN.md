@@ -1,8 +1,7 @@
 # Single-table publication prototype
 
-Run requested phase 2B through independent acceptance. Same checkout,
-[baselines and exclusions](../ltap-rc-prototype/PLAN.md) as 2A. No
-incremental protocol, GC, production service, commits or push.
+Phase 2B uses the same [baselines](../ltap-rc-prototype/PLAN.md) as 2A.
+Incremental publication, GC and production deployment are out of scope.
 
 | ID | Origin | Acceptance and review trigger |
 | --- | --- | --- |
@@ -20,3 +19,13 @@ instructions. See the [matrix](VERIFICATION.md).
 | B/V/F | DONE | PG worker after review, prototype, fixtures and regression |
 | G | DONE | Lead after review, optional dependencies, exact CI selection and documentation |
 | I | DONE | Independent verifier after full integration |
+
+## Review of dec133d
+
+The original results above describe the initial prototype. Repeat
+[the affected checks](VERIFICATION.md#review-of-dec133d) for this revision.
+
+| Task | Status | Scope |
+| --- | --- | --- |
+| B/V/F | DONE | Stop the publisher before inspecting history, check malformed progress, propagate reader failures and use the configured Moto settings |
+| G/I | DONE | Isolated CI environment, integrated regression and independent acceptance |

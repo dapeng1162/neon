@@ -115,13 +115,42 @@ def _history(catalog: Catalog, versions: list[int]) -> None:
 
 
 def test_ltap_open_retry(publication: tuple[Endpoint, Publisher, Catalog]) -> None:
-    from fixtures.ltap_open import source_snapshot
+    from fixtures.ltap_open import NAME, source_snapshot
     from pyiceberg.exceptions import CommitFailedException
 
     primary, publisher, catalog = publication
     assert publisher.publish() == 0
     _history(catalog, [0])
     _check_file(catalog, 300)
+
+    # Corrupt only the client's copy. Unknown progress must never be treated
+    # as an empty destination or a safe reason to overwrite the current head.
+    table = catalog.client.load_table(NAME)
+    head = table.current_snapshot()
+    assert head and head.summary
+    properties = head.summary.additional_properties
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(catalog.client, "load_table", lambda name: table)
+        del properties["ltap.version"]
+        with pytest.raises(ValueError, match="unknown destination history"):
+            publisher.publish()
+        for invalid in ("-1", "1.5", ""):
+            properties["ltap.version"] = invalid
+            with pytest.raises(ValueError, match="unknown destination history"):
+                publisher.publish()
+        properties["ltap.version"] = "0"
+        del properties["ltap.source"]
+        with pytest.raises(ValueError, match="unknown destination history"):
+            publisher.publish()
+    assert publisher.publish() == 0
+    assert len(catalog.posts) == 1
+
+    # A child that exits on an HTTP error must identify the failed command.
+    with (
+        pytest.raises(RuntimeError, match=r"DuckDB reader failed during fresh .*exitcode=1"),
+        external_reader(catalog.table_url + "/missing", catalog.storage) as read,
+    ):
+        read("fresh")
 
     def interrupted() -> None:
         raise InterruptedError("publication interrupted")
@@ -141,7 +170,7 @@ def test_ltap_open_retry(publication: tuple[Endpoint, Publisher, Catalog]) -> No
     with pytest.raises(InterruptedError):
         publisher.publish(after_upload=interrupted)
     assert len(catalog.posts) == 1
-    with external_reader(catalog.table_url, catalog.s3_endpoint) as read:
+    with external_reader(catalog.table_url, catalog.storage) as read:
         assert read("open") == (0, INITIAL)
         catalog.lose_response = True
         with pytest.raises(requests.ConnectionError):
@@ -190,7 +219,7 @@ def test_ltap_open_retry(publication: tuple[Endpoint, Publisher, Catalog]) -> No
 
     # Each publication is synchronous. No scheduler or PG connection survives.
     primary.stop()
-    with external_reader(catalog.table_url, catalog.s3_endpoint) as read:
+    with external_reader(catalog.table_url, catalog.storage) as read:
         assert read("fresh") == (7, [(7, "restored"), (8, "again")])
 
 
@@ -215,8 +244,8 @@ def test_ltap_open_table(
     bootstrap_start = time.monotonic_ns()
     assert publisher.publish() == 0
     with (
-        external_reader(catalog.table_url, catalog.s3_endpoint) as long_read,
-        external_reader(catalog.table_url, catalog.s3_endpoint) as fresh,
+        external_reader(catalog.table_url, catalog.storage) as long_read,
+        external_reader(catalog.table_url, catalog.storage) as fresh,
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
         assert fresh("fresh") == long_read("open") == (0, INITIAL)
@@ -278,8 +307,6 @@ def test_ltap_open_table(
                 poll()
             probe.require_complete(time.monotonic_ns())
             assert not probe.outages
-            assert len(catalog.posts) == 5
-            _history(catalog, [0, 1, 2, 3, 4])
         finally:
             stop.set()
             resume.set()
@@ -287,4 +314,9 @@ def test_ltap_open_table(
             report = probe.report(time.monotonic_ns())
             report.update(bootstrap_ns=bootstrap_ns, observations=observations)
             (test_output_dir / "visibility.json").write_text(json.dumps(report, indent=2))
-            worker.result(timeout=15)
+        # Propagate a background failure only if the main assertions succeeded.
+        worker.result(timeout=15)
+
+    # The publisher has stopped using the shared REST session.
+    assert len(catalog.posts) == 5
+    _history(catalog, [0, 1, 2, 3, 4])

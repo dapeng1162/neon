@@ -29,7 +29,7 @@ PATH = f"/v1/namespaces/{NAME[0]}/tables/{NAME[1]}"
 class Catalog:
     client: RestCatalog
     table_url: str
-    s3_endpoint: str
+    storage: dict[str, str] = field(repr=False)
     posts: list[list[dict[str, str | int | None]]] = field(default_factory=list)
     lose_response: bool = False
 
@@ -40,6 +40,7 @@ def test_catalog(directory: Path, s3: MockS3Server, bucket: str) -> Iterator[Cat
         "s3.endpoint": s3.endpoint(),
         "s3.access-key-id": s3.access_key(),
         "s3.secret-access-key": s3.secret_key(),
+        "s3.session-token": s3.session_token(),
         "s3.region": s3.region(),
     }
     backend = SqlCatalog(
@@ -102,7 +103,7 @@ def test_catalog(directory: Path, s3: MockS3Server, bucket: str) -> Iterator[Cat
         worker.start()
         try:
             url = f"http://127.0.0.1:{server.server_port}"
-            state = Catalog(RestCatalog("test", uri=url, **storage), url + PATH, s3.endpoint())
+            state = Catalog(RestCatalog("test", uri=url, **storage), url + PATH, storage)
             yield state
         finally:
             server.shutdown()

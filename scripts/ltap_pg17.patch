@@ -1,10 +1,10 @@
 --- a/src/pgduckdb_planner.cpp
 +++ b/src/pgduckdb_planner.cpp
-@@ -710 +710 @@
+@@ -710 +710 @@ check_view_perms_recursive(Query *query)
 -			bool result = ExecCheckOneRelPerms(perminfo);
-+			bool result = ExecCheckPermissions(query->rtable, query->rteperminfos, false);
++			bool result = ExecCheckPermissions(query->rtable, query->rteperminfos, true);
 --- a/src/pgduckdb_ruleutils.cpp
 +++ b/src/pgduckdb_ruleutils.cpp
-@@ -799 +799 @@
+@@ -799 +799 @@ CheckForeignTablePrivileges(Query *query, RangeTblEntry *rte)
 -	bool allowed = ExecCheckOneRelPerms(getRTEPermissionInfo(query->rteperminfos, rte));
-+	bool allowed = ExecCheckPermissions(query->rtable, query->rteperminfos, false);
++	bool allowed = ExecCheckPermissions(query->rtable, query->rteperminfos, true);

@@ -423,6 +423,9 @@ jobs:
           PAGESERVER_VIRTUAL_FILE_IO_ENGINE: tokio-epoll-uring
           TEST_OUTPUT: /tmp/test_output
         run: |
+          # The preceding regression action uses AWS. This step uses only Moto.
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION
+          poetry run python scripts/test_ltap_campaign.py
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
           ./scripts/ltap_pg_duckdb.sh "$work/pg_install"

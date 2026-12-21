@@ -68,11 +68,12 @@ following Linux AArch64 SHA-256 digests in the private installation.
 | pg_duckdb.so | `7c8c472ccf66263f34b29332a5ed82fc7f4f198c7eafca0fbcf80850af2c44c2` |
 | libduckdb.so | `dd5376a6a9b7c3ea3e1bcbddc8b7a112f96dc98d2ad8ce99f8dcffa8b1a71529` |
 
-The first source-build run (a2) exposed silent native execution in an
+The first source build used an explicit `-O1` for plugin C++ sources.
+The measurements below describe that binary. It exposed silent native execution in an
 explicit transaction following EXPLAIN or while another portal remained
 open. Standalone plan probes and actual scan notices distinguish these
-cases. The open-portal SELECT is a required fallback control. The worker
-verified both cases in a4. The integrated run under `all` counted five
+cases. The open-portal SELECT is a required fallback control.
+The original integrated run counted five
 accelerated executions, one explicit native execution, two fallbacks
 and a separate interrupted execution. Each completed accelerated report
 had notices for both base relations. The analyst could read both tables,
@@ -95,7 +96,8 @@ The standard [release testing binaries](../ltap-baseline/VERIFICATION.md#environ
 matched all nine recorded hashes. The server source, versions and flags
 are identical for the fixed and pre-phase revisions. A represents both.
 The same harness drives all modes. A and B differ only in repetition.
-Only the optional D mode loads the extra libraries. Fixture durability
+Only the optional D mode preloads the plugin on **both** primary and
+replica. The TP results include the primary hooks. Fixture durability
 defaults apply. No other suite or build ran during these 20 measurements.
 
 Every collection and JUnit report had the one required node. All 200,000
@@ -185,6 +187,15 @@ or I/O cause for the tail variation. D spent much less time in the join
 and aggregation and showed a smaller P95 increase. These medians apply
 only to this fanout, data size and request rate.
 
+The measured transaction intervals spanned 1.944 to 2.271 seconds with
+four or five fully overlapping reports each. The fact heap alone occupies
+about 2.4 MiB and the working set fits in 32 MiB of shared buffers. Cache
+counters end at refill, so they cannot establish a mixed hit rate or
+attribute tail latency to disk contention. L's P99 was 13.753% above
+the predefined A reference and 23.221% above the B repetition. This
+sensitivity warrants a longer steady state, a larger working set and
+direct I/O measurements before selecting a production configuration.
+
 From the fixture's endpoint start log to its last cache setting log,
 replica startup in milliseconds was N 113.5 [111,114], L 113.5 [110,116]
 and D 115 [114,175]. Barrier polling varied across runs, with three D
@@ -218,17 +229,17 @@ Only evidence and task status were finalized after review.
 * The independent replica run counted the same routes. Replay after
   resume took 53.676 ms and cancellation 1004.699 ms. The baseline
   entry with the original installation passed 5/5 again after extracting
-  the shared replay helper. See `baseline` and `logs/baseline2`.
+  the shared replay helper.
 * The first repository mypy check detected a duplicate import of a test
   module. The helper now lives in the shared fixture. From the clone root
   `poetry run ruff format --check .` (280 files), `poetry run ruff check .`
   and `poetry run mypy .` (288 files) all exited 0. Mypy passed with
   and without the optional packages. The reviewer repeated the three
-  commands. See `logs/lint2` and `logs/independent-lint`.
+  commands.
 * A partial copy for PG core initially omitted the repository install
   helper. With the repository files restored in the separate build,
   `BUILD_TYPE=release LANG=C LC_ALL=C make -s -j5 postgres-check-v17`
-  exited 0, 222/222. See `logs/pgcore`. This is a standard server check.
+  exited 0, 222/222. This is a standard server check.
   Plugin behavior is covered in the dedicated gate.
 * The local workflow matrix expansion selected the x64 release PG17
   without-LFC lane once for ordinary eligible PR and main events.
@@ -238,8 +249,7 @@ Only evidence and task status were finalized after review.
   and Poetry environment before the private install. A failure propagates
   to the conclusion job. Deliberately excluding either the retry test
   or the RC replay test made the corresponding gate exit 1. Synthetic
-  skipped, failed and erroneous JUnit cases were rejected. See
-  `logs/ci`, `logs/negative` and `logs/independent-negative`.
+  skipped, failed and erroneous JUnit cases were rejected.
 * Both Git whitespace checks passed. The complete patch, including
   new files, reapplied with whitespace errors fatal. The evidence bundle
   includes link validation and hashes for the reapplied tree.
@@ -247,3 +257,146 @@ Only evidence and task status were finalized after review.
 Hosted CI, x86-64 runtime verification, full repository integration and
 human approval remain outstanding. This local result establishes neither
 production readiness nor qualification for other PG or DuckDB versions.
+
+## Review of dec133d
+
+The original results describe the 2026-12-18 build. Its A1 scan ran
+before the update, so even a scan taking a new snapshot at execution
+could pass. It also lacked a denial with a permitted view first.
+The following review matrix replaces the affected evidence for this build.
+
+| ID | Required evidence |
+| --- | --- |
+| A1 | Native old rows before replay, independent new rows after replay, first DuckDB scan and native old rows on the original backend, new sums after commit. An RC substitution must fail. Reproduce incorrect attribution with the previous plugin and require 42501 for the actual denied object. |
+| A2 | Retain the RC cursor, pause, replay, cancellation and backend reuse checks, and verify both actual table scans for completed accelerated reports. |
+| P | Same report, driver, overlap and directional metrics as the original comparison. Add the old plugin as a stage control and verify both plugin identities. |
+| G/I | Build with COPT=-Werror in the outer environment, run PG17 core, baseline, both prototypes, Python checks, validate CI selection, then independently review the full delta and results. |
+
+### Paired plugin comparison
+
+Use the same release PG17.5 and Neon testing binaries for all samples.
+There are no server code differences between the project baseline
+`b3df668`, pre-review `dec133d` and this change. A is their shared pure
+reference. B is a pure repetition. N and L share the same native execution
+across revisions. O uses the plugin built by `dec133d` at -O1. D uses the
+updated PGXS build. Keep the same headers and DuckDB library. Run four
+serial blocks ABNLOD, BNLDOA, NLODAB and LDOABN on one idle host with
+fresh tenants. Alternate which plugin goes first. Keep the original
+10,000 timed transactions per run and 2 Hz report schedule.
+Compare all six directional TP medians with A, and D against O for
+the six TP and four report medians. Each comparable degradation must
+be at most 20%. D must also beat both N and L on each report median.
+Replay and raw counters remain diagnostic. Do not combine different
+hosts, failed campaigns or compiler settings into one sample.
+
+### ECS results on 2026-12-21
+
+Ubuntu 26.04.1 x86-64, 16 vCPUs on AMD EPYC 9T24, 61 GiB RAM,
+GCC/G++ 14, Rust 1.88.0 and Python 3.11.18. The PG17.5 gitlink
+matched the version table. The server binaries came from the same
+release build with the testing feature and no sanitizers. Tests ran
+as a non-root user with private network, PID and mount namespaces.
+All 24 collections and JUnit reports contained one completed case each.
+The 24,000 warmups and 240,000 measured transactions all succeeded.
+
+The [paired command](../../../test_runner/performance/README.md#comparing-two-plugin-builds)
+recorded these SHA-256 digests in every installation record. The same
+PostgreSQL binary and DuckDB library were selected on every run.
+Before measuring either plugin the primary and replica both reported
+the expected private library path through `pg_config`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| postgres | `49ab8ba8f779e5db755d05d571c92259eb74afdb286e3def820b56da3f82679a` |
+| libduckdb.so | `8c21ed8e6016bda56658332f00cc3c36c9fe37950a18ce5fd25d963d848e2b8b` |
+| O pg_duckdb.so | `f3dba3d2704852701dd938bb9ac1c53808f264dddb5f4956e92274f4610839e0` |
+| D pg_duckdb.so | `5377b2ca09a174b061a899571760a55609027f06d83228172d38bb629119739d` |
+
+Values are medians [minimum, maximum] across four runs. Signed
+percentages indicate degradation relative to A, except in the final
+column. Positive numbers indicate worse performance. The two process
+counters and the replay barrier have no percentage gate. The external
+evidence archive contains `ecs/campaign/samples.json` and the per-run
+inputs under `ecs/campaign/<mode><round>`.
+
+| Metric | A | B | N | L | O | D | D vs O |
+|---|---|---|---|---|---|---|---|
+| TPS | 12074.37 [11889.29, 12220.64] | 12088.96 [11818.40, 12354.51] -0.121% | 11531.72 [11472.89, 11645.43] +4.494% | 11604.68 [11474.92, 11638.52] +3.890% | 11263.69 [11227.10, 11649.89] +6.714% | 11393.94 [11244.82, 11418.33] +5.635% | -1.156% |
+| P50 µs | 317.5 [314.0, 323.0] | 315.0 [309.0, 326.0] -0.787% | 333.0 [330.0, 337.0] +4.882% | 332.0 [331.0, 336.0] +4.567% | 341.0 [330.0, 343.0] +7.402% | 337.5 [337.0, 342.0] +6.299% | -1.026% |
+| P95 µs | 368.0 [365.0, 373.0] | 370.5 [365.0, 375.0] +0.679% | 382.5 [380.0, 385.0] +3.940% | 382.0 [379.0, 386.0] +3.804% | 391.0 [383.0, 394.0] +6.250% | 390.0 [387.0, 396.0] +5.978% | -0.256% |
+| P99 µs | 397.0 [395.0, 399.0] | 399.5 [394.0, 406.0] +0.630% | 412.5 [412.0, 415.0] +3.904% | 408.0 [405.0, 413.0] +2.771% | 422.0 [417.0, 426.0] +6.297% | 423.0 [419.0, 427.0] +6.549% | +0.237% |
+| WAL B/tx | 382.967 [382.953, 382.980] | 382.934 [382.712, 383.013] -0.008% | 383.008 [382.898, 383.026] +0.011% | 383.024 [382.926, 383.062] +0.015% | 383.004 [382.880, 383.091] +0.010% | 382.804 [382.476, 383.155] -0.042% | -0.052% |
+| Ingest MB/s | 4.5446 [4.4768, 4.5984] | 4.5501 [4.4495, 4.6453] -0.122% | 4.3435 [4.3227, 4.3843] +4.425% | 4.3699 [4.3238, 4.3837] +3.844% | 4.2387 [4.2240, 4.3834] +6.731% | 4.2838 [4.2325, 4.2909] +5.738% | -1.065% |
+| Received B | 2614623.0 [2504074.0, 2643164.0] | 2642824.5 [2509210.0, 2695464.0] | 2514531.5 [2480322.0, 2537008.0] | 2500416.0 [2455851.0, 2541584.0] | 2511997.0 [2476704.0, 2546016.0] | 2524151.5 [2473551.0, 2539332.0] | — |
+| Records | 40979.5 [40977.0, 40982.0] | 40976.0 [40937.0, 40989.0] | 40986.5 [40969.0, 40990.0] | 40989.0 [40974.0, 40995.0] | 40986.5 [40966.0, 40999.0] | 40953.5 [40899.0, 41009.0] | — |
+| Cold ms | — | — | 311.233 [309.274, 318.585] | 248.064 [247.043, 253.994] | 55.479 [33.260, 97.589] | 32.916 [32.806, 37.734] | -40.669% |
+| Warm ms | — | — | 245.356 [244.453, 250.047] | 243.774 [242.945, 246.142] | 27.241 [27.028, 27.524] | 26.620 [26.589, 27.429] | -2.278% |
+| Refill ms | — | — | 310.538 [309.545, 316.295] | 246.665 [245.202, 249.779] | 29.133 [29.018, 30.037] | 28.553 [28.311, 29.436] | -1.989% |
+| Mixed ms | — | — | 286.488 [276.876, 293.036] | 281.706 [276.519, 296.365] | 33.494 [31.411, 35.116] | 33.370 [32.207, 35.942] | -0.372% |
+| Replay ms | — | — | 26.613 [0.250, 42.475] | 5.685 [0.223, 10.930] | 1.350 [1.178, 57.785] | 1.335 [1.251, 64.833] | — |
+
+All comparisons passed the 20% ceiling. D improved on N by 9.46×
+cold, 9.22× warm, 10.88× refill and 8.59× mixed. The O cold sample
+range is wide, so the measured cold difference cannot be attributed
+to compiler optimization alone. Mixed throughput fell with a replica
+and reader in every mode. WAL per transaction stayed within 0.05% of
+A, so the timed ingest rate closely followed transaction throughput.
+The difference in D versus O P99 was 1 µs with overlapping ranges.
+Neither primary hook cost nor LFC device contention was isolated.
+
+The first-to-last transaction intervals were 0.808–0.889 seconds.
+Of eight scheduled reports per mode, five each for N and L and all
+eight each for O and D fit entirely in those intervals. The remaining
+six are preserved and excluded from the mixed medians. These short
+CPU-intensive runs exercise the existing acceptance workload. They
+cannot establish a steady-state or sustained cache-miss bound.
+
+### Review controls and reproducibility
+
+* The previous plugin reported `permission denied for view permitted`
+  for an allowed view joined to the restricted table. The same test with
+  the updated plugin returned SQLSTATE 42501 for the correct table or
+  view in all four cases. The local PGXS command trace retained
+  `-O2` and the upstream C++17 options without a global `-Werror`.
+  The x86-64 installer succeeded with `COPT=-Werror` in its environment.
+  Permission-hook deduplication and general view or foreign-table
+  support remain outside the approved scope.
+* One backend read 10 and 28 natively. After confirmed replay a second
+  backend saw 14 and 32. The first accelerated execution on the original
+  backend and its native control both returned 10 and 28. After commit
+  the accelerated query returned 14 and 32. Replacing RR with RC in an
+  isolated copy failed on the first accelerated result with 14 and 32.
+  The two replica tests recorded six completed accelerated executions,
+  three native reads, two fallbacks and one separate cancellation.
+* The paired summary originally allowed the default replay call to drop
+  O. Review reproduced this with a 25% P95 regression. The runner now
+  recognizes paired input even without the flag. The permanent
+  `poetry run python scripts/test_ltap_campaign.py` checks both replay
+  calls and refuses identical builds. Recomputing the 2026-12-18
+  20-run archive produced byte-identical `samples.json`.
+* CI workflow expansion selected the release x64 PG17 lane without
+  LFC once. The job clears AWS credentials and both region variables
+  before installing or running the optional components. Test selection
+  and environment checks were local. Hosted CI remains unverified.
+
+### Integrated verification on 2026-12-21
+
+On the ECS host, `BUILD_TYPE=release LANG=C LC_ALL=C make -s -j9 postgres-check-v17`
+passed 222/222 and `./scripts/ltap_baseline.py` passed 5/5. The initial
+and final `./scripts/ltap_prototypes.py` runs passed 8/8 each without
+retries, skips or deselections. The final run included the added server
+library directory check. A2 replay after resume took 50.769 ms, the
+cancelled execution lasted 1001.775 ms and the same backend was reused.
+The [publication report](../ltap-open-table-prototype/VERIFICATION.md#results-on-2026-12-21)
+covers the online interval and the two failure controls.
+
+From the repository root, `poetry run ruff format --check .` and
+`poetry run ruff check .` passed. `poetry run mypy .` passed for 289 files
+both with and without the optional wheels. A second reviewer independently
+rebuilt the measurement tables from all 24 transaction logs and checked
+the two negative controls. An independent AArch64 rerun passed 8/8 using
+the new private installation. The first attempt to relocate that build
+lost its absolute library search path. Keeping the original prefix
+restored startup before the full rerun. These are targeted checks.
+Full repository integration, hosted CI and production qualification
+remain outside these results.

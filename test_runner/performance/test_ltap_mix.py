@@ -86,13 +86,22 @@ def test_ltap_mix(
     samples: list[dict[str, int | str]] = []
     with primary.cursor() as writer, replica.cursor() as reader, replica.cursor() as monitor:
         require_replica(reader, replica, 64 * 1024 * 1024 if cached else 0)
+        if accelerated:
+            # Both Computes must use this run's private installation.
+            library = os.path.join(os.environ["POSTGRES_DISTRIB_DIR"], "v17/lib/postgresql")
+            for cur in (writer, reader):
+                assert (
+                    query_scalar(cur, "SELECT setting FROM pg_config WHERE name = 'PKGLIBDIR'")
+                    == library
+                )
         target = Lsn(
             query_scalar(writer, "SELECT pg_logical_emit_message(true, 'ltap', 'barrier')")
         )
         start = time.monotonic_ns()
 
         def replayed() -> None:
-            assert Lsn(query_scalar(monitor, "SELECT pg_last_wal_replay_lsn()")) >= target
+            replay = query_scalar(monitor, "SELECT pg_last_wal_replay_lsn()")
+            assert replay is not None and Lsn(replay) >= target, f"{target=}, {replay=}"
 
         wait_until(replayed, interval=0.005, timeout=20)
         replay_ns = time.monotonic_ns() - start

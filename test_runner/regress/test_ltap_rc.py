@@ -30,6 +30,7 @@ REPORT = """SELECT bucket, sum(amount * weight)
              GROUP BY bucket ORDER BY bucket"""
 CATALOG = "SELECT relname FROM pg_class WHERE oid = 'sales'::regclass"
 OLD = [(1, 10), (2, 28)]
+SALES_UPDATED = [(1, 14), (2, 32)]
 NEW = [(1, 16), (2, 80)]
 
 
@@ -46,7 +47,8 @@ def _setup(env: NeonEnv) -> tuple[Endpoint, Endpoint]:
             "INSERT INTO rates VALUES (1,2),(2,4)",
             "CREATE TABLE restricted AS SELECT 42 AS secret",
             "CREATE VIEW withheld AS SELECT * FROM sales",
-            "GRANT SELECT ON sales, rates TO analyst",
+            "CREATE VIEW permitted AS SELECT * FROM sales",
+            "GRANT SELECT ON sales, rates, permitted TO analyst",
         ]
     )
     replica = env.endpoints.new_replica_start(primary, config_lines=DUCK_CONFIG)
@@ -80,45 +82,61 @@ def _execute(cur: cursor, sql: str, expected: Rows, *, route: str) -> dict[str, 
     forced = query_scalar(cur, "SHOW duckdb.force_execution") == "on"
     cur.connection.notices.clear()
     cur.execute(sql)
-    compare_rows(cur.fetchall(), expected, ordered=True)
+    rows = cur.fetchall()
+    compare_rows(rows, expected, ordered=True)
     scans = table_scans(cur)
     actual = "accelerated" if scans else "fallback" if forced else "native"
     assert actual == route, (actual, cur.connection.notices)
     if scans:
         assert len(scans) == 2, scans
         assert all(any(f"FROM public.{table}" in n for n in scans) for table in ("sales", "rates"))
-    return {"route": actual, "scans": scans}
+    return {"route": actual, "scans": scans, "rows": rows}
 
 
 def test_ltap_rc(neon_simple_env: NeonEnv, test_output_dir: Path) -> None:
     primary, replica = _setup(neon_simple_env)
-    with replica.cursor(user="analyst") as reader, primary.cursor() as writer:
+    with (
+        replica.cursor(user="analyst") as reader,
+        replica.cursor(user="analyst") as observer,
+        primary.cursor() as writer,
+    ):
         native_plan = _plan(reader, REPORT, duck=False)
         _enable(reader, replica)
         plan = _plan(reader, REPORT, duck=True)
         fallback_plan = _plan(reader, CATALOG, duck=False)
+        # Pin the old snapshot in PG. The first accelerated execution in
+        # this transaction must happen after new rows are visible on the replica.
         reader.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        fast = _execute(reader, REPORT, OLD, route="accelerated")
+        reader.execute("SET LOCAL duckdb.force_execution = off")
+        initial = _execute(reader, REPORT, OLD, route="native")
         writer.execute("UPDATE sales SET amount = amount + 1")
-        catch_up(writer, reader)
+        target = catch_up(writer, observer)
+        assert query_scalar(observer, "SHOW transaction_isolation") == "read committed"
+        observed = _execute(observer, REPORT, SALES_UPDATED, route="native")
+        reader.execute("SET LOCAL duckdb.force_execution = on")
+        fast = _execute(reader, REPORT, OLD, route="accelerated")
         reader.execute("SET LOCAL duckdb.force_execution = off")
         native = _execute(reader, REPORT, OLD, route="native")
         reader.execute("COMMIT")
+        fresh = _execute(reader, REPORT, SALES_UPDATED, route="accelerated")
         # Catalog access deliberately falls back even with forced execution.
         fallback = _execute(reader, CATALOG, [("sales",)], route="fallback")
-        with pytest.raises(
-            psycopg2.errors.InsufficientPrivilege, match="permission denied for table restricted"
-        ):
-            reader.execute("SELECT * FROM restricted")
-        # The same role can read the base table but has no grant on this view.
-        with pytest.raises(
-            psycopg2.errors.InsufficientPrivilege, match="permission denied for view withheld"
-        ):
-            reader.execute("SELECT * FROM withheld")
+        # The plugin checks the whole query while visiting the first view.
+        # The diagnostic must identify the object that actually failed.
+        assert query_scalar(reader, "SELECT count(*) FROM permitted") == 3
+        for kind, name in (("table", "restricted"), ("view", "withheld")):
+            for prefix in ("", "permitted CROSS JOIN "):
+                with pytest.raises(psycopg2.errors.InsufficientPrivilege) as error:
+                    reader.execute(f"SELECT * FROM {prefix}{name}")
+                assert error.value.pgcode == "42501"
+                # DuckDB can prefix a PG executor error with scan context.
+                message = error.value.diag.message_primary
+                assert message and message.endswith(f"permission denied for {kind} {name}")
         with pytest.raises(psycopg2.errors.ReadOnlySqlTransaction):
             reader.execute("UPDATE sales SET amount = 0")
-    executions = [fast, native, fallback]
+    executions = [initial, observed, fast, native, fresh, fallback]
     result = {
+        "target": str(target),
         "plans": [plan, native_plan, fallback_plan],
         "executions": executions,
         "counts": Counter(item["route"] for item in executions),

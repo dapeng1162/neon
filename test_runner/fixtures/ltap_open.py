@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -97,9 +98,13 @@ class Publisher:
             if source != self.source:
                 raise ValueError("source identity changed")
             if head:
-                if not head.summary or head.summary["ltap.source"] != source:
+                if not head.summary or head.summary.get("ltap.source") != source:
                     raise ValueError("unknown destination history")
-                published = int(head.summary["ltap.version"])
+                progress = head.summary.get("ltap.version")
+                # Accept only the decimal representation written by this publisher.
+                if not isinstance(progress, str) or not re.fullmatch(r"0|[1-9][0-9]*", progress):
+                    raise ValueError("unknown destination history")
+                published = int(progress)
                 if version < published:
                     raise ValueError("source progress regressed")
                 if version == published:

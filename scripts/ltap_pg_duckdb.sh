@@ -49,9 +49,10 @@ patch --fuzz=0 -p1 < "$patch_file"
 out=third_party/duckdb/build/release/src
 mkdir -p "$out"
 tar xzf "../$artifact" -C "$out" libduckdb.so
+# Keep PGXS and upstream C++ flags. Clear the Neon CI warning policy
+# only for this third-party build, including its vendored PostgreSQL C.
 make -s -j"${LTAP_JOBS:-4}" -o .git/modules/third_party/duckdb/HEAD \
-    -o "$out/libduckdb.so" PG_CONFIG="$pg" PG_DUCKDB_VERSION=v1.2.3 \
-    CXXFLAGS="-O1 -fPIC -std=c++17 -Wno-register" pg_duckdb.so
+    -o "$out/libduckdb.so" PG_CONFIG="$pg" PG_DUCKDB_VERSION=v1.2.3 COPT= pg_duckdb.so
 install -m 755 pg_duckdb.so "$out/libduckdb.so" "$lib/"
 install -m 644 pg_duckdb.control sql/pg_duckdb--*.sql "$share/extension/"
 sha256sum "$lib/pg_duckdb.so" "$lib/libduckdb.so"

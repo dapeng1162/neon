@@ -13,6 +13,11 @@ READ COMMITTED. New statements can see replayed commits. An open cursor
 retains its original snapshot. A lagging replica can return older data.
 The [replica suite](../test_runner/regress/ltap-rc.md) configures the
 extension, exercises access controls and measures three configurations.
+In the accelerated configuration both Computes preload pg_duckdb. The
+primary registers the extension and runs its hooks even though the
+report runs on the replica. Enabling it on an existing primary without
+the preload requires a restart. Before choosing a production integration,
+measure the primary-only preload cost separately from the replica load.
 An executed query needs positive evidence from the plugin to count as
 accelerated. Native fallback is reported separately. There is no automatic
 rerouting on error. The [verification record](features/ltap-rc-prototype/VERIFICATION.md)
@@ -23,11 +28,14 @@ covers the report, replay and impact on a concurrent writer.
 A controlled writer advances a progress row in the transaction that changes
 the source table. The [publisher](../test_runner/regress/ltap-open-table.md)
 exports one PG snapshot to business-column Parquet and replaces the current
-Iceberg V2 table in a single REST commit. A separate DuckDB process binds
-one immutable metadata location per read transaction. The previous version
+Iceberg V2 table in a single REST commit. The Python client in a separate
+process loads the catalog head and binds one immutable metadata location
+per read transaction for DuckDB. The previous version
 remains readable across publication. Retain all files until readers and
 writers stop. The [verification record](features/ltap-open-table-prototype/VERIFICATION.md)
 describes visibility, failures and the local catalog and S3 test boundary.
+Native engine catalog isolation and cache refresh remain
+[prerequisites for incremental design selection](../test_runner/regress/ltap-open-table.md#external-reads-and-evidence).
 
 ## Baseline controls
 

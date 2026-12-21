@@ -1,12 +1,10 @@
 # Interactive SQL prototype
 
-Run the requested phase 2A through independent acceptance. No commits,
-push, kernel change, general routing, or production rollout. Preserve
-the local planning drafts and desktop metadata. Fixed baseline
+Phase 2A covers a read-only replica, without kernel changes, general
+routing or production rollout. Fixed baseline
 `b3df668`, pre-phase `ltap2@dc63d83`. The difference is test infrastructure
 and documentation only. Both use standard release testing binaries and
 [PG17.5](../../../vendor/revisions.json) at `1e01fcea2a6b38180021aa83e0051d95286d9096`.
-The outer submodule is unregistered, the nested checkout matches.
 
 | ID | Origin | Acceptance and review trigger |
 | --- | --- | --- |
@@ -24,3 +22,15 @@ and installation steps accompany the relevant prototype. See the [matrix](VERIFI
 | P | DONE | PG worker and lead after review, performance suite |
 | G | DONE | Lead after review, isolated installer, exact CI selection, documentation |
 | I | DONE | Independent verifier after full integration |
+
+## Review of dec133d
+
+The original results above describe the initial prototype. The
+[review matrix](VERIFICATION.md#review-of-dec133d) supersedes its A1,
+plugin build, performance and integrated acceptance for this revision.
+
+| Task | Status | Scope |
+| --- | --- | --- |
+| A1/A2 | DONE | Hold a native snapshot before the first accelerated scan, verify denial attribution, rebuild the private plugin and repeat both cases |
+| P | DONE | Repeat the serial comparison with the previous and current plugin on the same host |
+| G/I | DONE | Isolate CI, run the full gate and obtain independent acceptance |

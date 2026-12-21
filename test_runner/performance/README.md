@@ -87,7 +87,8 @@ Use a fresh tenant, no primary LFC and 32 MiB shared buffers. A and B
 are separate pure runs of the same executable and harness. Both the
 project and pre-phase revisions have the same server code. N, L and D
 add one replica with native PG, native PG with 64 MiB LFC and pg_duckdb
-with 64 MiB LFC respectively. Only D preloads the plugin. The report
+with 64 MiB LFC respectively. D preloads the plugin on **both** the
+primary and replica. The report
 joins 65,536 facts with 32 weights per key on 32 keys and sums integer
 products. All 32 ordered sums must match independent expectations.
 
@@ -118,3 +119,32 @@ The command fails on a missing path, an individual TP degradation above
 Replay wait and raw process counters are diagnostic. CI runs one sample
 of B, N, L and D to verify coverage. Use the repeated comparison for
 performance acceptance.
+
+### Comparing two plugin builds
+
+For a plugin change, also build the previous plugin in a separate private
+prefix from the same standard installation. For example, run the following
+from the repository root with the standard `POSTGRES_DISTRIB_DIR` and the
+new private installation at `$work/pg_install`.
+
+```bash
+POSTGRES_DISTRIB_DIR=$(realpath "${POSTGRES_DISTRIB_DIR:-pg_install}")
+export POSTGRES_DISTRIB_DIR
+mkdir "$work/previous"
+git archive dec133d scripts/ltap_pg_duckdb.sh scripts/ltap_pg17.patch | tar -x -C "$work/previous"
+(cd "$work/previous" && env -u COPT ./scripts/ltap_pg_duckdb.sh "$work/old")
+POSTGRES_DISTRIB_DIR="$work/pg_install" ./scripts/ltap_prototypes.py \
+  --suite campaign --previous-pg-install "$work/old"
+```
+
+The [paired protocol](../../docs/features/ltap-rc-prototype/VERIFICATION.md#paired-plugin-comparison)
+adds a sixth mode O with the previous plugin on both Computes. Each run
+records its selected prefix and binary digests in `installation.json`.
+The runner checks that only the plugin differs among the three recorded
+binaries and rejects a changed installation within a series. Both
+Computes report their active PG library directory before a plugin run.
+D must also meet the 20% limit against O on each TP and report metric.
+Recompute these 24 runs with `summarize(root, paired=True)` in
+`scripts/ltap_prototypes.py`. Use `summarize(root)` for the original 20.
+CI runs `poetry run python scripts/test_ltap_campaign.py` with synthetic
+data to check the paired threshold and rejection of identical builds.
