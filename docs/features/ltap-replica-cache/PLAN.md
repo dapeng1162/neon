@@ -1,9 +1,9 @@
 # Replica report acceleration
 
-Run the user's three requested changes in priority order and ablate them
-on the designated ECS. Continue on tmp/ltap3-column-cache at ef4200a
-(guard at 3438259). Do not include the local plan edits or drafts. Leave
-ltap2 unchanged pending qualification. See [design 2](../../rfcs/2026-12-21-ltap-replica-cache.md)
+The three changes were evaluated on the designated ECS from
+`tmp/ltap3-column-cache` at `ef4200a` (guard at `3438259`). See the
+[integration status](../ltap-arrow-duckdb/PLAN.md#integration-status),
+[design 2](../../rfcs/2026-12-21-ltap-replica-cache.md)
 and [verification](VERIFICATION.md). No production rollout or format change.
 
 | ID | Source | Acceptance |

@@ -156,6 +156,11 @@ Iceberg snapshots give no cross-table consistency guarantee.
 
 ## Sustained writes with a long transaction
 
+**Open capacity issue.** Sustained writes with a low XID exceeded
+the throughput limit in the 16-client test. See the
+[C1 reproduction and exit criteria](features/ltap-arrow-duckdb/PLAN.md#open-issue-c1-for-sustained-writes-with-a-low-xid)
+before sizing a deployment or setting a transaction age policy.
+
 The [open writer experiment](features/ltap-arrow-duckdb/VERIFICATION.md#open-writer-on-the-primary)
 keeps the original same-database transaction open through the full
 minute. The [driver](../test_runner/performance/README.md) can vary

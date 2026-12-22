@@ -1,10 +1,62 @@
 # Phase three follow-up
 
-The user selected Arrow + DuckDB and requested sequential implementation
-and tests in priority order on the designated ECS. Preserve earlier C and
-guard controls on tmp/ltap3-column-cache. Start at ef4200a plus the reviewed
+## Integration status
+
+The local integration into `ltap2` includes the opt-in experiments and
+the [P0 measurements](VERIFICATION.md#p0-execution-on-linux-x86-64).
+The code at `2fa8a01` passed the publication, shared cache and joint
+matrices. **Long-transaction capacity remains open** and prevents
+overall performance acceptance. No deployment or change to production
+defaults is part of this integration.
+
+## Open issue C1 for sustained writes with a low XID
+
+**Status** — Open since 2026-12-22. No safe maximum transaction age
+has been established for this workload.
+
+Reproduce with the [capacity driver](../../../test_runner/performance/README.md#retained-versions-and-page-reuse)
+on a disposable PG17.5 tenant. Hold one assigned XID in the same
+database for 1800 seconds, run 16 pgbench clients at scale one with
+fillfactor 30 and execute the prepared replica report every 500 ms.
+Keep the 300, 900 and 1800 second observations, including actual
+transaction overlap, visibility and post-commit space reuse.
+
+* **Primary throughput.** With 256 MiB of shared buffers, the heap
+  exceeded the buffer budget by minute five. TPS fell from 25460.4
+  to 346.4 between the opening and closing five seconds. All 3600
+  timed reports hit the pending image. VACUUM recovered space on
+  572 sampled pages and later updates reused 49. See the
+  [eligible diagnostic](VERIFICATION.md#c1-default-profile).
+* **Replica cache.** In the last 16 GiB attempt, 1293 timed pending
+  hits were followed by 2307 bypasses. All rows matched. The first
+  post-commit read reported overflow. This establishes lost history
+  by release. The initial trigger is unknown. Preserve the fallback
+  to a scan under PG visibility when history cannot be proved.
+* **Evidence limits.** None of the 16 GiB runs qualified. The
+  [first](VERIFICATION.md#first-large-buffer-run) and
+  [last](VERIFICATION.md#final-large-buffer-reproduction) triggered
+  disk eviction. The [second](VERIFICATION.md#second-large-buffer-run)
+  missed a scheduled report and failed teardown. Retain all failures.
+
+**Next investigation.** Separate retained-version and index work
+from page fetches using the [primary diagnostics](../../ltap.md#diagnosing-retained-versions).
+On the first bypass capture the reason, relcache invalidation state,
+snapshot bounds and the replay ring head and reader position. Use
+enough disk for the data, WAL, layer creation, compaction and test
+logs without triggering eviction. Keep application transactions intact.
+
+**Close when** a fresh full run passes the
+[original gates](VERIFICATION.md#p0-capacity-and-coexistence) with
+no teardown error, missed slot, unexpected cache action or incorrect
+result. Each interval and the closing five seconds must retain at least
+80% of opening TPS. Verify the writer's release, replay, balances,
+VACUUM and actual page reuse. Preserve the earlier failures and
+recheck both performance baselines for any change to the execution path.
+
+## Development history
+
+Work started on `tmp/ltap3-column-cache` at `ef4200a` plus the reviewed
 [cache increment](../ltap-replica-cache/PLAN.md) (tree 87dde09f0e30b9e16055a06a9088ac9aab879456).
-Leave local drafts and ltap2 alone. No push or deployment.
 
 * USER LOCKED. P0 first, PG snapshot SQL, local Arrow, DuckDB, preaggregation,
   changed-page refresh, TP impact and independent recoverable publication.
@@ -26,7 +78,7 @@ Leave local drafts and ltap2 alone. No push or deployment.
 | B | PARTIAL | Publication worker. Passed B4, B8, B9 and B10 on both platforms. Method selection among the [outstanding gates](../ltap-incremental-publish/PLAN.md) remains open, V5 |
 | S1 | DONE | SQL worker. Independent admission and per-reader refresh checks, V6a |
 | S | PLANNED | SQL and resource workers. Expand admitted shapes and cost routing, multitable cache, types, quotas and concurrency after P0, V6 |
-| I | BLOCKED | Lead and independent verifier. Local integration checks complete. L6b qualifies one open writer profile. The original V4 and Q3 failures and publication decisions remain open, V7 |
+| I | DONE for local integration | The 60-second L6b profile is bounded. C1 remains open for full performance acceptance. |
 
 Design 1 covers E1–3 and measurement. Re-review changes to admission,
 resource ownership and publication separately before implementing them.
@@ -52,7 +104,7 @@ PG17 deferred suite and record the outcome separately from throughput.
 
 USER LOCKED. Resolve the long-transaction interference, improve replay
 waiting and repeat mixed workload acceptance on the designated ECS.
-Keep the temporary branch and prior changes. No push or merge.
+This work was first evaluated on the temporary branch.
 DERIVED VERIFIED. The pre-change tree is 0713f7e0e95046aa5fc2e1cf4a3c3d962420b4eb.
 PG17.5 is pinned at 1e01fce. The provider and the SQL workload are
 unchanged. ARCHITECTURE ACCEPTED. See the
@@ -117,15 +169,15 @@ space after commit and actual durability settings.
 
 ## P0 capacity and coexistence
 
-USER LOCKED. Stop integration into ltap2. Continue the four P0 items
-on the temporary branch. DERIVED VERIFIED. Start from f6d92b93 on
+The four P0 items were completed before local integration.
+DERIVED VERIFIED. Start from f6d92b93 on
 ef4200a with the same PG17.5 gitlink and service controls.
 [Measurement design](../../rfcs/2026-12-22-ltap-capacity-and-publication.md)
 and [matrix](VERIFICATION.md#p0-capacity-and-coexistence).
 
 | Item | State | Responsibility and dependencies |
 | --- | --- | --- |
-| C1 | DONE, CAPACITY FAILED | [Default diagnostic](VERIFICATION.md#c1-default-profile) complete, three ineligible large-buffer attempts including the [last reproduction](VERIFICATION.md#final-large-buffer-reproduction) |
+| C1 | OPEN, CAPACITY FAILED | [Default diagnostic](VERIFICATION.md#c1-default-profile) complete, three ineligible large-buffer attempts including the [last reproduction](VERIFICATION.md#final-large-buffer-reproduction) |
 | C2 | DONE | Four rotations, both restart profiles and [physical candidate](VERIFICATION.md#c2-results-and-candidate) reviewed |
 | C3 | DONE | Shared suite, BPS negative checks and ABPS timing independently accepted after [memory and visibility review](../../rfcs/2026-12-22-ltap-shared-arrow.md) |
 | C4 | DONE | All [joint cells](VERIFICATION.md#c4-results) reviewed with the private reader and eight-page recovery reference |
@@ -249,6 +301,5 @@ retained versions on the primary independently of reader cache hits.
 No change to application transactions, defaults or retention policy.
 
 P0 implementation and the four experimental evaluations are complete.
-C1 prevents overall performance acceptance. Leave integration into
-ltap2 on hold. Neither this matrix nor a successful offline replay
-constitutes production approval.
+C1 prevents overall performance acceptance. Neither local integration
+nor a successful offline replay constitutes production approval.
