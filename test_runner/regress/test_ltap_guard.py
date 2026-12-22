@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,7 +11,7 @@ from typing import TYPE_CHECKING
 import psycopg2
 import pytest
 from fixtures.ltap import RC, REPLAY_MARKER, Rows, catch_up, compare_rows
-from fixtures.ltap_guard import REPORT, SETTINGS, replica_settings, schema
+from fixtures.ltap_guard import REPORT, SETTINGS, compare_notices, replica_settings, schema
 from fixtures.ltap_rc import require_replica, table_scans
 from fixtures.utils import USE_LFC, query_scalar, wait_until
 
@@ -200,15 +199,6 @@ def test_ltap_guard_report(neon_simple_env: NeonEnv) -> None:
         assert not table_scans(reader)
 
 
-def _compare_notices(notices: list[str], expected: Rows) -> None:
-    reference = [
-        tuple(map(int, match.groups()))
-        for notice in notices
-        if (match := re.search(r"LTAP reference (-?\d+) (\d+)", notice))
-    ]
-    compare_rows(reference, expected, ordered=True)
-
-
 def test_ltap_guard_snapshot(neon_simple_env: NeonEnv) -> None:
     primary, replica = _setup(neon_simple_env)
     with (
@@ -270,8 +260,8 @@ def test_ltap_guard_snapshot(neon_simple_env: NeonEnv) -> None:
                 _run(reader, fresh)
                 holder.execute("COMMIT")
             else:
-                _compare_notices(notices, expected)
-            _compare_notices(_run(reader, fresh), fresh)
+                compare_notices(notices, expected)
+            compare_notices(_run(reader, fresh), fresh)
             assert query_scalar(reader, "SELECT pg_backend_pid()") == pid
 
 
@@ -403,6 +393,11 @@ def test_ltap_guard_limits(neon_simple_env: NeonEnv) -> None:
             _enable(disk)
             temporary = Path(query_scalar(disk, "SHOW duckdb.temporary_directory"))
             before = set(temporary.rglob("*"))
+            # With two threads the x86-64 build can exhaust its working
+            # memory before opening a spill file. Keep the 24 MB cap and
+            # the same input while forcing the file access attempt.
+            disk.execute("SET duckdb.threads=1")
+            assert query_scalar(disk, "SHOW duckdb.threads") == "1"
             disk.execute("SET duckdb.max_memory='24MB'")
             disk.execute("SET ROLE analyst")
             disk.connection.notices.clear()

@@ -49,7 +49,7 @@ cd pg_duckdb-1.2.3
 tar xzf ../duckdb-2.0.1.tar.gz -C third_party/duckdb --strip-components=1
 patch --fuzz=0 -p1 < "$patch_file"
 if [[ ${2:-} == --guard ]]; then
-    cp "${patch_file%/*}"/ltap_guard.{c,h} src/
+    cp "${patch_file%/*}"/ltap_{guard.c,guard.h,report.c,cache.c,cache.h,batch.cpp} src/
     patch --fuzz=0 -p1 < "${patch_file%/*}/ltap_guard.patch"
 fi
 # Use the matching shared library instead of building DuckDB and its

@@ -11,11 +11,20 @@ from ltap_baseline import run_cases
 from ltap_guard_mix import MIX, _run_values
 
 GUARD = {
+    "test_runner/regress/test_ltap_cache.py": (
+        "test_ltap_cache_report",
+        "test_ltap_cache_replay",
+        "test_ltap_cache_move",
+        "test_ltap_cache_portal",
+        "test_ltap_cache_overflow",
+        "test_ltap_cache_off",
+        "test_ltap_cache_unsafe",
+    ),
     "test_runner/regress/test_ltap_guard.py": (
         "test_ltap_guard_report",
         "test_ltap_guard_snapshot",
         "test_ltap_guard_limits",
-    )
+    ),
 }
 INCREMENTAL = {
     "test_runner/performance/test_ltap_publish.py": ("test_ltap_publish_costs",),

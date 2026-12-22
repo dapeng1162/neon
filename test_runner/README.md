@@ -113,6 +113,7 @@ fresh output directory. The dedicated CI step uses both suites, including
 a mixed guarded report and a serial comparison of publication costs. It
 also runs one incremental batch during the TP workload and a small
 [scan and column cache experiment](performance/README.md#ltap-scan-ablation)
+and the [online report ablation](performance/README.md#ltap-online-report-ablation)
 with negative replay checks. See
 the [performance protocol](performance/README.md#ltap-phase-three) for
 campaigns outside the functional gate. Stop the isolated endpoints before

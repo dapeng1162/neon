@@ -21,7 +21,13 @@
 +		}
 +		if (Query *candidate = ltap_candidate(parse, cursor_options)) {
 +			return ltap_wrap(prev_planner_hook(parse, query_string, cursor_options, bound_params), candidate);
-@@ -424,2 +420,15 @@
+@@ -421,0 +418,5 @@
++extern "C" bool
++ltap_report_allowed(void) {
++	return pgduckdb::IsExtensionRegistered() && pgduckdb::IsDuckdbExecutionAllowed();
++}
++
+@@ -424,2 +425,15 @@
 -	pgduckdb::executor_nest_level++;
 -	if (!pgduckdb::IsExtensionRegistered()) {
 +	using namespace pgduckdb;
@@ -39,9 +45,9 @@
 +	ltap_choose(queryDesc, eflags, allowed, &duckdb_scan_scan_methods);
 +	executor_nest_level++;
 +	if (!registered) {
-@@ -458,0 +468 @@
+@@ -458,0 +473 @@
 +	ltap_release(queryDesc->plannedstmt, &duckdb_scan_scan_methods);
-@@ -600 +610,2 @@
+@@ -600 +615,2 @@
 -	DuckdbInitUtilityHook();
 +	/* Leave COPY and utility commands in PostgreSQL. */
 +	ltap_init();

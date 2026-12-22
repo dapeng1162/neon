@@ -1,7 +1,7 @@
 /*
  * Private pg_duckdb adapter for one family of bounded reports on PG17.
  * The cached object is always a PG plan with the original dependencies.
- * Only the execution's private copy can become a DuckDB scan.
+ * Only the execution's private copy can become a guarded scan.
  */
 #include "ltap_guard.h"
 
@@ -53,6 +53,7 @@ void
 ltap_init(void)
 {
     RegisterCustomScanMethods(&candidate_methods);
+    ltap_report_init();
     DefineCustomStringVariable("ltap.tenant_id", "Expected Neon tenant", NULL,
                                &tenant, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
     DefineCustomStringVariable("ltap.timeline_id", "Expected Neon timeline", NULL,
@@ -279,32 +280,35 @@ ltap_wrap(PlannedStmt *native, Query *candidate)
  * HUGEINT for the latter, mapped to numeric. The validated facts, join
  * fanout and operands bound the total by 4194304 * 32 * 96 * 32.
  * Describe this shape without contacting DuckDB before InitPlan's ACL
- * check. BeginCustomScan verifies DuckDB's prepared result types. */
+ * check. BeginCustomScan verifies DuckDB's prepared result types.
+ * The local report provider produces int8 directly. */
 static void
-use_duckdb(PlannedStmt *plan, Query *query, const CustomScanMethods *methods, int slot)
+use_scan(PlannedStmt *plan, Query *query, const CustomScanMethods *methods, int slot)
 {
+    bool local = ltap_report_enabled();
     CustomScan *scan = makeNode(CustomScan);
     RangeTblEntry *rte = makeNode(RangeTblEntry);
     List *names = NIL;
     int varno = list_length(plan->rtable) + 1;
-    scan->methods = methods;
+    scan->methods = local ? &ltap_report_methods : methods;
     scan->custom_private = list_make3(query, makeInteger(slot), makeInteger((int) GetUserId()));
     for (int i = 1; i <= 2; i++)
     {
         TargetEntry *output = copyObject(list_nth_node(TargetEntry, query->targetList, i - 1));
-        Var *v = makeVar(varno, i, i == 1 ? INT4OID : NUMERICOID, -1, InvalidOid, 0);
+        Oid type = i == 1 ? INT4OID : (local ? INT8OID : NUMERICOID);
+        Var *v = makeVar(varno, i, type, -1, InvalidOid, 0);
         TargetEntry *raw = makeTargetEntry((Expr *) v, i, output->resname, false);
         scan->custom_scan_tlist = lappend(scan->custom_scan_tlist, raw);
         names = lappend(names, makeString(output->resname));
         v = copyObject(v);
         v->varno = INDEX_VAR;
-        output->expr = i == 1 ? (Expr *) v :
+        output->expr = (i == 1 || local) ? (Expr *) v :
             (Expr *) makeFuncExpr(F_INT8_NUMERIC, INT8OID, list_make1(v),
                                   InvalidOid, InvalidOid, COERCE_IMPLICIT_CAST);
         scan->scan.plan.targetlist = lappend(scan->scan.plan.targetlist, output);
     }
     rte->rtekind = RTE_NAMEDTUPLESTORE;
-    rte->eref = makeAlias("duckdb_scan", names);
+    rte->eref = makeAlias(local ? "ltap_report" : "duckdb_scan", names);
     rte->inFromCl = true;
     plan->rtable = lappend(plan->rtable, rte);
     plan->planTree = &scan->scan.plan;
@@ -396,7 +400,7 @@ ltap_choose(QueryDesc *desc, int flags, bool allowed, const CustomScanMethods *m
             continue;
         if (verify && !(flags & EXEC_FLAG_EXPLAIN_ONLY))
             reference(desc);
-        use_duckdb(plan, query, methods, i);
+        use_scan(plan, query, methods, i);
         return;
     }
     elog(NOTICE, "LTAP native fallback: no available slot");
@@ -426,7 +430,9 @@ void
 ltap_release(PlannedStmt *stmt, const CustomScanMethods *methods)
 {
     Plan *plan = stmt->planTree;
-    if (plan && IsA(plan, CustomScan) && ((CustomScan *) plan)->methods == methods)
+    if (plan && IsA(plan, CustomScan) &&
+        (((CustomScan *) plan)->methods == methods ||
+         ((CustomScan *) plan)->methods == &ltap_report_methods))
     {
         CustomScan *scan = (CustomScan *) plan;
         LOCKTAG tag = admission_tag(intVal(lsecond(scan->custom_private)));

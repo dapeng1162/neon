@@ -462,6 +462,10 @@ jobs:
           PYTHONPATH="$work/python" POSTGRES_DISTRIB_DIR="$work/guard" TEST_OUTPUT="$scan" \
             ./scripts/ltap_scan.py --smoke
           poetry run python scripts/test_ltap_scan.py "$scan"/scan-*
+          cache=$(mktemp -d "$TEST_OUTPUT"/ltap-cache.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/guard" TEST_OUTPUT="$cache" \
+            ./scripts/ltap_cache.py --smoke
+          poetry run python scripts/test_ltap_cache_replay.py "$cache"/cache-*
 
       # Temporary disable this step until we figure out why it's so flaky
       # Ref https://github.com/neondatabase/neon/issues/4540

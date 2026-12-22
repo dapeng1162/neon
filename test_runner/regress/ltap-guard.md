@@ -28,7 +28,8 @@ sources and shared library as phase two, applies the
 parallel build jobs. Installing without `--guard` retains the phase-two
 planner and execution policy.
 
-The guard suite runs [three regressions](test_ltap_guard.py) and one
+The guard suite runs the [original cases](test_ltap_guard.py),
+[replica report cases](test_ltap_cache.py) and one
 [mixed workload](../performance/test_ltap_guard_mix.py) in fresh tenants
 with LFC. Run the [comparison](../../scripts/ltap_guard_mix.py) separately
 on an idle host following the [measurement protocol](../../docs/features/ltap-query-acceleration/VERIFICATION.md#measurement-protocol).
@@ -85,9 +86,74 @@ The configured temporary storage limit is 64 MB. Local file access stays
 disabled, so a query that requires a disk spill can fail. Do not enable
 external access to make such a query succeed.
 
+## Replica report modes
+
+The [report executor](../../scripts/ltap_report.c) accepts the same SQL,
+parameters, schema and permissions as the default guard. Select a mode on
+the admitted connection. The setting cannot override PG permissions,
+the role gate, supported query shape or endpoint restrictions.
+
+| ltap.report_mode | Execution |
+| --- | --- |
+| guard (default) | Existing DuckDBScan |
+| join | Diagnostic control evaluating every matching product in LTAPReport |
+| preagg | Stream PG rows and multiply sums once per matched key |
+| arrow | Same reduction over backend-local Arrow batches, rebuild all on fact changes |
+| delta | Same batches with changed page groups replaced independently |
+
+For the two cached modes add these settings **at replica startup**, keeping
+the preload order from the [fixture](../fixtures/ltap_rc.py) and matching
+primary and standby PG capacity settings.
+
+```ini
+ltap.track_pages = on
+ltap.page_slots = 65536
+neon.running_xacts_overflow_policy = wait
+```
+
+```sql
+SET statement_timeout = '30s';
+SET duckdb.log_pg_explain = on;
+SET ltap.report_mode = 'delta';
+SELECT fact.bucket, sum(amount * weight)
+FROM public.fact JOIN public.weights ON fact.bucket = weights.bucket
+GROUP BY fact.bucket ORDER BY fact.bucket;
+```
+
+Check for LTAPReport in EXPLAIN and the LTAP report notice on execution.
+The notice records the action, total and refreshed groups, batches, maximum
+batch length, matching page events, facts consumed and multiplications.
+A hit reads weights and all cached fact columns. The cache stores no
+aggregates. A refresh rescans selected physical ranges under the statement
+snapshot. A rebuild reads the entire fact heap. Overflow indicates a gap
+in the page ring and forces a full scan. A build can also follow a change
+in identity or relation metadata.
+
+The [cache](../../scripts/ltap_cache.c) observes main-fork page references
+during replica recovery. It uses one shared ring of 16 to 65536 entries
+(about 1 MiB by default). The ring contains no tuple values. Clean recovery
+snapshots with no pending XIDs at the observed transaction frontier can
+publish or reuse an image. A replay LSN alone cannot establish this.
+Tracking is off by default. Missing history at startup, other CLOG overflow
+policies, snapshots outside that frontier and fact heaps above 32768
+blocks use streaming preaggregation (bypass). Expect bypasses on busy
+replicas and after startup until the transaction horizon catches up.
+
+Each backend owns at most one image. The [Arrow C Data buffers](../../scripts/ltap_batch.cpp)
+hold signed int32 buckets and amounts in groups of 128 heap blocks.
+The two value buffers together reserve at most 72.75 MiB per backend,
+plus descriptors and allocator overhead. They can remain allocated between
+statements even if the report mode changes. Slots cap simultaneous scans,
+not the number of idle backends holding images. Each report supports
+524288 distinct weight buckets, with a separate hash table and sorted
+output in the portal. A larger weight set raises SQLSTATE 54000.
+These allocations are independent of DuckDB's memory settings.
+Closing the connection frees its image. Drain all sessions and restart
+without tracking to reclaim the ring. Rollback requires no data migration.
+
 ## Evidence and cleanup
 
-Check the `DuckDBScan` provider in a separate EXPLAIN, the binding notice
+In guard mode check the `DuckDBScan` provider in a separate EXPLAIN, the binding notice
 and both `PGDuckDB/PostgresTableReader` notices on the executed report.
 An empty result may allow the engine to omit scans. The regression checks
 the bind for those cases. The test harness exercises both PG plan cache
@@ -101,6 +167,9 @@ accelerated rows against independently expected rows.
 `ltap.pause_before_choice` and `ltap.pause_after_scan` synchronize replay
 and cancellation through advisory keys 331101 and 331102.
 `ltap.fail_after_row` injects a failure after one delivered row.
+In LTAPReport the after-scan barrier waits on the same key after materialization.
+The superuser-only ltap.fail_refresh setting injects an error during a
+group load. The next cacheable report must rebuild from scratch.
 Keep these controls disabled while measuring throughput.
 
 Results describe the replica's statement snapshot and provide no

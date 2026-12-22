@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
+from fixtures.ltap import Rows, compare_rows
 from fixtures.ltap_rc import DUCK_CONFIG
 
 if TYPE_CHECKING:
@@ -36,3 +38,12 @@ def schema(fact_limit: int = 65536) -> list[str]:
               weight int NOT NULL CHECK (weight >= 1 AND weight <= 32),
               PRIMARY KEY (bucket, weight))""",
     ]
+
+
+def compare_notices(notices: list[str], expected: Rows) -> None:
+    reference = [
+        tuple(map(int, match.groups()))
+        for notice in notices
+        if (match := re.search(r"LTAP reference (-?\d+) (\d+)", notice))
+    ]
+    compare_rows(reference, expected, ordered=True)

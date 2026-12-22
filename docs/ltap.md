@@ -90,6 +90,17 @@ same replica with two LFC sizes, a preaggregated SQL control, and separate
 snapshot-local Arrow and DuckDB representations. These cached images
 are confined to the test driver and cannot serve application statements.
 
+The [replica report experiment](rfcs/2026-12-21-ltap-replica-cache.md)
+runs the original guarded SELECT directly in PG. Its optional executor
+reduces the join to one product per output group. A backend can reuse
+two Arrow fact columns and rebuild only the groups touched by replay.
+Weights are always read under the same PG snapshot. Reuse requires a
+clean transaction horizon. Uncertain snapshots use streaming aggregation,
+so sustained writes can eliminate cache hits. The
+[operating conditions](../test_runner/regress/ltap-guard.md#replica-report-modes)
+and [measurements](features/ltap-replica-cache/VERIFICATION.md)
+apply only to the private PG17.5 installation.
+
 ## Qualification boundary
 
 The [initial architecture](rfcs/2026-12-18-ltap-baseline.md) defines the

@@ -309,3 +309,46 @@ AS inside DuckDB. It checks a second cut after a known two-key update.
 Do not use the changed-key shortcut for untracked changes. A snapshot
 identifier or replay LSN alone cannot authorize reuse at a new statement.
 The runner creates no shared cache or new persistent database format.
+
+## LTAP online report ablation
+
+Use the [guarded PG17 installation](../regress/ltap-guard.md#build-and-test)
+and an idle host. This experiment issues the original SELECT on a Neon
+read replica. It needs no Python Arrow installation. The
+[smoke case](test_ltap_cache.py) checks 65536 facts with the page tracking
+mode, including a real sparse update. Run the
+[negative checks](../../scripts/test_ltap_cache_replay.py) on that archive.
+
+```sh
+export NEON_BIN="$previous/target/release"
+export POSTGRES_DISTRIB_DIR="$work/guard"
+smoke=$(mktemp -d)
+TEST_OUTPUT="$smoke" ./scripts/ltap_cache.py --smoke
+poetry run python scripts/test_ltap_cache_replay.py "$smoke"/cache-*
+./scripts/ltap_cache.py --smoke --replay "$smoke"/cache-*
+```
+
+For a full comparison use the two service builds from
+[phase three](#ltap-phase-three). Build the earlier guard from ef4200a
+against the same original PG distribution. Keep both prefixes in place.
+Here standard_pg points to the original PG installation, containing v17.
+
+```sh
+mkdir "$work/earlier"
+git archive ef4200a scripts | tar -x -C "$work/earlier"
+(cd "$work/earlier" && POSTGRES_DISTRIB_DIR="$standard_pg" \
+  ./scripts/ltap_pg_duckdb.sh "$work/earlier-guard" --guard)
+study=$(mktemp -d)
+TEST_OUTPUT="$study" ./scripts/ltap_cache.py --fixed-bin "$fixed/target/release" \
+  --previous-prefix "$work/earlier-guard"
+./scripts/ltap_cache.py --replay "$study"/cache-*
+```
+
+The [runner](../../scripts/ltap_cache.py) checks collection, JUnit outcomes,
+plan provider, actual operation counts, ordered results, replay progress
+and heap block counts. Retain the manifest, per-cell collection, JUnit
+and cache.json files and summary.json. Replay needs only Python 3.11 and
+the repository scripts. The [protocol and results](../../docs/features/ltap-replica-cache/VERIFICATION.md#performance-protocol)
+define the four rotations, comparison metrics and scope. The first report
+starts with a primed LFC and no backend image. Construction and refresh
+times include the report itself. Write and replay timings are separate.
