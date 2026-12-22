@@ -116,6 +116,12 @@ separate that cost from replay and subsequent scans. Backend-local
 engine reuse remains experimental. The default installation and report
 mode remain unchanged.
 
+The [mixed workload requalification](features/ltap-arrow-duckdb/VERIFICATION.md#p0-mixed-workload-requalification)
+passed when the probe released its own writer after testing pending
+visibility. Holding it through sustained writes exceeded the primary
+performance limits on native and accelerated replicas alike. The
+probe never changes application transaction lifetimes.
+
 The [incremental publisher](../test_runner/regress/ltap-incremental.md)
 revalidates a branch against its registered physical timeline and stops
 if the stored parent has fallen behind the applied GC cutoff.

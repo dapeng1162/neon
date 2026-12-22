@@ -8,6 +8,7 @@ import re
 import sys
 import tempfile
 from copy import deepcopy
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -15,10 +16,14 @@ from unittest.mock import Mock, patch
 from ltap_engine_mix import (
     FORMAT_VERSION,
     PROMPT_VERSION,
+    QUALIFIED_VERSION,
     RELEASE_VERSION,
     check_accounts,
+    check_barrier_clocks,
     check_barriers,
+    check_release,
     compare,
+    profile_version,
     read,
     summarize,
     values,
@@ -45,11 +50,15 @@ def check_prompt() -> None:
             nonlocal attempts, now
             if cur is writer:
                 assert sql == REPLAY_MARKER and attempts == 0
+                if fault == "null_marker":
+                    return None
                 return "0/3"
             assert cur is monitor and sql == "SELECT pg_last_wal_replay_lsn()"
             attempts += 1
             assert attempts <= count
             now += 100
+            if fault == "regression":
+                return "0/2" if attempts == 1 else "0/1"
             if attempts < count:
                 return "0/1"
             if fault == "sql":
@@ -98,8 +107,10 @@ def check_prompt() -> None:
         assert trace["attempts"] == count and trace["thread_cpu_ns"] == 1
     for invalid in ("null", "0/0", "0/ZZ", "0/100000000"):
         exercise(1, invalid, ValueError)
+    exercise(0, "null_marker", ValueError)
     exercise(1, "sql", RuntimeError)
     exercise(1, "late", TimeoutError)
+    exercise(2, "regression", ValueError)
     exercise(8, "before_sleep", TimeoutError)
     exercise(8, "oversleep", TimeoutError)
 
@@ -303,6 +314,72 @@ def check_timing(directory: Path, data: dict[str, Any], deferred: bool) -> None:
     print("Rejected seven malformed steady clocks and transaction logs")
 
 
+def check_pure_controls(data: dict[str, Any]) -> None:
+    # The CI smoke collects H only. Exercise the A/B schema independently
+    # with one read-side field at a time from that same cell.
+    mixed = {
+        "replica_ns",
+        "reader_preload",
+        "plan",
+        "barriers",
+        "catchups",
+        "mappings",
+        "monitor",
+        "samples",
+        "release",
+        "writer_pid",
+        "xid",
+        "mixed",
+        "steady",
+        "steady_replay",
+        "resolved_lsn",
+        "resolved_marker",
+    }
+    for arm in ("A", "B"):
+        control = {k: v for k, v in data.items() if k not in mixed}
+        control["arm"] = arm
+        check_release(control, {}, {})
+        for field in sorted(mixed):
+            try:
+                check_release({**control, field: data[field]}, {}, {})
+            except ValueError:
+                continue
+            raise ValueError(f"Accepted {field} in pure TP control {arm}")
+    print(f"Rejected {len(mixed)} mixed fields in each pure TP control")
+
+
+def shifted_trace(trace: dict[str, Any], delta: int) -> dict[str, Any]:
+    """Keep every individual duration and polling gap intact while moving the entire wait."""
+    changed = deepcopy(trace)
+    changed["start_ns"] += delta
+    for poll in changed["polls"]:
+        poll["start_ns"] += delta
+        poll["end_ns"] += delta
+    return changed
+
+
+def check_clock_boundaries() -> None:
+    # Each end falls on the last ns of its truncated wall timestamp.
+    # The two successive gaps have exactly enough room for the streams.
+    traces: list[dict[str, Any]] = [
+        dict(start_us=100 + i * 10, end_us=101 + i * 10, start_ns=1 + i * 10000, elapsed_ns=1999)
+        for i in range(7)
+    ]
+    check_barrier_clocks(traces, 8001, 8001)
+    for mixed, steady in ((8002, 8001), (8001, 8002)):
+        try:
+            check_barrier_clocks(traces, mixed, steady)
+        except ValueError:
+            continue
+        raise ValueError("Accepted a stream longer than the gap between waits")
+    traces[0]["start_ns"] += 1
+    try:
+        check_barrier_clocks(traces, 8001, 8001)
+    except ValueError:
+        return
+    raise ValueError("Accepted disjoint wall clock offsets")
+
+
 def check(
     root: Path,
     steady: bool = False,
@@ -343,11 +420,21 @@ def check(
     ]
     if prompt_retry:
         check_prompt()
-        for phase, barrier in zip(("first", "repeat"), data["barriers"], strict=True):
+        phases = ["first", "repeat"]
+        traces = data["barriers"].copy()
+        if release_writer:
+            phases.extend(("warmup", "image", "pending", "release", "final"))
+            traces.extend(data["catchups"])
+        if len(replay["polling"]) != 5 * len(phases):
+            raise ValueError("Incomplete prompt retry costs")
+        for phase, barrier in zip(phases, traces, strict=True):
+            polls = barrier["polls"]
             for field, amount in (
                 ("thread_cpu_ns", barrier["thread_cpu_ns"]),
                 ("queries", len(barrier["polls"])),
                 ("extra_queries", len(barrier["polls"]) - 1),
+                ("sql_ns", sum(p["end_ns"] - p["start_ns"] for p in polls)),
+                ("gap_ns", sum(b["start_ns"] - a["end_ns"] for a, b in pairwise(polls))),
             ):
                 if replay["polling"][f"{phase}.{field}"]["H"] != dict(median=amount, raw=[amount]):
                     raise ValueError("Incorrect prompt retry costs")
@@ -363,7 +450,7 @@ def check(
                 (["barriers", 1, "polls", 0, "gap_ns"], -1),
             ]
         )
-    if version in (FORMAT_VERSION, PROMPT_VERSION, RELEASE_VERSION):
+    if version in (FORMAT_VERSION, PROMPT_VERSION, RELEASE_VERSION, QUALIFIED_VERSION):
         check_polling()
         changes.extend(
             [
@@ -386,7 +473,7 @@ def check(
             invalid_manifests = [
                 {k: v for k, v in manifest.items() if k != "format_version"},
                 dict(manifest, format_version=FORMAT_VERSION if prompt_retry else PROMPT_VERSION),
-                dict(manifest, format_version=RELEASE_VERSION + 1),
+                dict(manifest, format_version=QUALIFIED_VERSION + 1),
                 dict(manifest, retry_policy="interval"),
                 dict(manifest, writer_policy="held"),
             ]
@@ -488,6 +575,66 @@ def check(
             for field in accounts[0]:
                 missing = {k: v for k, v in accounts[0].items() if k != field}
                 changes.append((["accounts", 0], missing))
+            if prompt_retry:
+                check_pure_controls(data)
+                check_clock_boundaries()
+                for flags in (
+                    (True, False, True, True),
+                    (True, True, False, True),
+                    (True, True, True, False),
+                ):
+                    try:
+                        profile_version(*flags)
+                    except ValueError:
+                        continue
+                    raise ValueError(f"Accepted incomplete qualification flags {flags}")
+                traces = data["catchups"]
+                for index in (3, 4):
+                    previous = traces[index - 1]
+                    compressed = previous["start_ns"] + previous["elapsed_ns"] + 10_000_000
+                    trace = traces[index]
+                    changes.append(
+                        (["catchups", index], shifted_trace(trace, compressed - trace["start_ns"]))
+                    )
+                changes.extend(
+                    [
+                        (["format_version"], RELEASE_VERSION),
+                        (["format_version"], PROMPT_VERSION),
+                        (["monitor", "timeout"], "2min"),
+                        (["monitor", "isolation"], "repeatable read"),
+                        (["barriers", 0, "monitor_pid"], data["writer_pid"]),
+                        (["barriers", 0, "flush_lsn"], "0/1"),
+                        (["barriers", 1, "start_us"], data["barriers"][0]["start_us"]),
+                        (["samples", -2, "end_us"], data["steady"]["end_us"]),
+                        (["catchups"], traces[:-1]),
+                        (["catchups"], traces[::-1]),
+                        (["catchups", 1, "end_us"], samples[0]["start_us"] + 1),
+                        (["catchups", 2, "rows"], [-2, -1]),
+                        (["catchups", 2, "start_us"], samples[1]["end_us"] - 1),
+                        (["catchups", 2, "end_us"], samples[2]["start_us"] + 1),
+                        (["catchups", 3, "flush_lsn"], traces[2]["target"]),
+                        (["catchups", 3, "start_us"], release["marker"]["start_us"] - 1),
+                        (["catchups", 4, "thread_cpu_ns"], 0),
+                        (["catchups", 4, "polls", 0, "gap_ns"], -1),
+                        (["catchups", 4], shifted_trace(traces[4], 10**15)),
+                        (["release", "held", "backend_xmin"], "4294967299"),
+                        (["release", "released", "backend_xmin"], data["xid"]),
+                        (["release", "released", "snapshot_xmin"], data["xid"]),
+                        (["accounts", 0, "snapshot_xmin"], data["xid"]),
+                        (["accounts", 1, "snapshot_xmin"], accounts[0]["snapshot_xmin"]),
+                        (["accounts", 1, "snapshot_xmin"], "4294967299"),
+                        (["accounts", 1, "n_tup_upd"], accounts[1]["n_tup_upd"] + 1),
+                    ]
+                )
+                for index, trace in enumerate(traces):
+                    changes.extend(
+                        [
+                            (["catchups", index, "monitor_pid"], data["writer_pid"]),
+                            (["catchups", index, "phase"], "repeat"),
+                            (["catchups", index, "flush_lsn"], trace["target"]),
+                            (["catchups", index, "polls", -1, "replay_lsn"], "0/1"),
+                        ]
+                    )
     if deferred:
         maps = data["mappings"]
         loaded = maps["after_first"]["reader"]["libraries"]

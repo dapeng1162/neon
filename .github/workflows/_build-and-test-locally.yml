@@ -493,6 +493,10 @@ jobs:
           POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$released" \
             ./scripts/ltap_engine_mix.py --deferred --steady --release-writer --smoke
           poetry run python scripts/test_ltap_engine_mix.py --deferred --steady --release-writer "$released"/engine-mix-*
+          qualified=$(mktemp -d "$TEST_OUTPUT"/ltap-qualified.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$qualified" \
+            ./scripts/ltap_engine_mix.py --deferred --steady --prompt-retry --release-writer --smoke
+          poetry run python scripts/test_ltap_engine_mix.py --deferred --steady --prompt-retry --release-writer "$qualified"/engine-mix-*
           ./scripts/ltap_wrap.sh "$work/wrap"
           PYTHONPATH="$work/python" POSTGRES_DISTRIB_DIR="$work/wrap" \
             ./scripts/ltap_phase3.py --suite wrap

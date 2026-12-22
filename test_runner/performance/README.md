@@ -505,8 +505,8 @@ the same runner, replay and negative commands with fresh output paths.
 ### Prompt retry diagnostic
 
 Use `--deferred --prompt-retry` for a separate core study. Keep the
-default study and any failed gates. This option changes monitoring
-traffic and cannot be combined with `--steady`. It keeps the same marker,
+default study and any failed gates. This version 3 diagnostic changes
+monitoring traffic and omits `--steady`. It keeps the same marker,
 first SQL call, four rotations and performance gates. After a miss the
 client retries immediately through the eighth query, counting the first.
 From the ninth query on it sleeps for 5 ms after each miss. One monotonic
@@ -538,7 +538,7 @@ These diagnostic costs are separate from the original elapsed-time gates.
 Use `--deferred --steady --release-writer` to test how much the open
 transaction contributes to the slowdown during the minute-long stream.
 This diagnostic keeps the original 5 ms barrier poll, four rotations,
-overlap checks and performance gates. It cannot use `--prompt-retry`.
+overlap checks and performance gates. Omit `--prompt-retry` for version 4.
 Keep its results separate from the steady study with the writer held
 open. Version 4 requires `writer_policy` equal to `release-writer` in
 the manifest and in every cell.
@@ -571,3 +571,47 @@ observations retain the relation OID, heap and index bytes, total, HOT
 and new-page updates, maintenance counts and snapshot xmin. The dead
 tuple estimate can decrease. Use the raw `steady.*` completion log
 to compare the first and last five seconds within each run.
+
+### Combined mixed workload qualification
+
+Use all four options together with the dedicated replica installation
+for the [version 5 study](../../docs/rfcs/2026-12-22-ltap-mixed-qualification.md).
+Keep both policy fields and the version in the manifest and every cell.
+Replay older studies with their original options. Preserve their results,
+including the separate stress case that holds the writer open.
+
+```bash
+flags=(--deferred --steady --prompt-retry --release-writer)
+smoke=$(mktemp -d)
+TEST_OUTPUT="$smoke" ./scripts/ltap_engine_mix.py "${flags[@]}" --smoke
+poetry run python scripts/test_ltap_engine_mix.py "${flags[@]}" "$smoke"/engine-mix-*
+study=$(mktemp -d)
+TEST_OUTPUT="$study" ./scripts/ltap_engine_mix.py "${flags[@]}" --fixed-bin "$fixed/target/release"
+./scripts/ltap_engine_mix.py "${flags[@]}" --replay "$study"/engine-mix-*
+```
+
+The same READ COMMITTED monitor runs all seven prompt waits. Its startup
+options set a 5 s statement timeout without a warmup query. The 20 s
+monotonic deadline rejects late replies but cannot interrupt a blocked
+transport. In each mixed arm, `engine.json` records the monitor PID and
+settings in `monitor`, the two timed observations in `barriers`, and the
+warmup, image, pending, release and final waits in `catchups`. Each of
+these five waits records a primary flush LSN before emitting the marker.
+Check `summary.json` for polling costs by phase. Only the original first
+and repeat observations enter the replay timing gates.
+
+Replay rejects any reader fields in the A and B controls. In M, N and H
+the monotonic gaps from pending to release and from release to final
+must each cover the corresponding measured transaction stream. All seven
+monotonic waits must fit their outer wall timestamps with one common
+clock offset, accounting for microsecond truncation. A wall clock step
+that makes these bounds incompatible invalidates the run.
+
+The pending check must see only `[-2]`. After 10000 transactions, the
+driver commits its own test writer. The idle writer must have neither
+XID nor xmin, and the observer's snapshot xmin must advance past the
+old XID in this fresh tenant. Check for `[-2, -1]` before and after the
+steady stream. All 120 scheduled reports must overlap transactions and
+finish inside the measured stream. In every arm the accounts update
+delta must equal the raw transaction count and the snapshot xmin must
+advance. The driver never ends an application transaction.

@@ -36,38 +36,45 @@ PROMPT_VERSION = 3
 PROMPT_POLICY = "prompt-retry"
 RELEASE_VERSION = 4
 RELEASE_POLICY = "release-writer"
+QUALIFIED_VERSION = 5
+TIMED_PHASES = ("first", "repeat")
+CATCHUP_PHASES = ("warmup", "image", "pending", "release", "final")
 POLL_INTERVAL_NS = 5_000_000
 POLL_TIMEOUT_NS = 20_000_000_000
+
+
+def profile_version(prompt_retry: bool, deferred: bool, steady: bool, release_writer: bool) -> int:
+    if release_writer:
+        if not deferred or not steady:
+            raise ValueError("--release-writer requires --deferred --steady")
+        return QUALIFIED_VERSION if prompt_retry else RELEASE_VERSION
+    if prompt_retry:
+        if not deferred or steady:
+            raise ValueError("--prompt-retry requires --deferred and, if steady, --release-writer")
+        return PROMPT_VERSION
+    return FORMAT_VERSION
 
 
 def check_version(
     record: dict[str, Any], prompt_retry: bool, deferred: bool, steady: bool, release_writer: bool
 ) -> int:
     version = record.get("format_version", 1)
-    if type(version) is not int:
+    expected = profile_version(prompt_retry, deferred, steady, release_writer)
+    if type(version) is not int or (
+        version != expected and not (expected == FORMAT_VERSION and version == 1)
+    ):
         raise ValueError("Invalid engine evidence version")
+    if version != QUALIFIED_VERSION and {"catchups", "monitor"} & record.keys():
+        raise ValueError("Unexpected qualification observations")
     if release_writer:
-        if (
-            not deferred
-            or not steady
-            or prompt_retry
-            or "retry_policy" in record
-            or version != RELEASE_VERSION
-            or record.get("writer_policy") != RELEASE_POLICY
-            or "steady_xid" in record
-        ):
+        if record.get("writer_policy") != RELEASE_POLICY or "steady_xid" in record:
             raise ValueError("Incorrect released writer profile or evidence")
     elif {"writer_policy", "release", "accounts", "resolved_marker", "writer_pid"} & record.keys():
         raise ValueError("Unexpected writer release observations")
-    elif prompt_retry:
-        if (
-            not deferred
-            or steady
-            or version != PROMPT_VERSION
-            or record.get("retry_policy") != PROMPT_POLICY
-        ):
+    if prompt_retry:
+        if record.get("retry_policy") != PROMPT_POLICY:
             raise ValueError("Incorrect prompt retry profile or evidence")
-    elif version not in (1, FORMAT_VERSION) or "retry_policy" in record:
+    elif "retry_policy" in record:
         raise ValueError("Unsupported engine evidence version or retry policy")
     return version
 
@@ -175,21 +182,22 @@ def check_steady_timing(
         raise ValueError("Steady report started outside a transaction")
 
 
+def position(lsn: Any, strict: bool = True) -> int:
+    if not isinstance(lsn, str) or not re.fullmatch("[0-9A-F]{1,8}/[0-9A-F]{1,8}", lsn):
+        raise ValueError("Missing or malformed replay LSN")
+    value = _lsn(lsn)
+    if strict and (not value or lsn != f"{value >> 32:X}/{value & 0xFFFFFFFF:X}"):
+        raise ValueError("Invalid replay LSN")
+    return value
+
+
 def check_barriers(barriers: list[dict[str, Any]], version: int, flush: int) -> None:
     if version == 1:
         if any(b.keys() != {"target", "elapsed_ns"} for b in barriers):
             raise ValueError("Unexpected legacy barrier fields")
         return
-    prompt = version == PROMPT_VERSION
+    prompt = version in (PROMPT_VERSION, QUALIFIED_VERSION)
     immediate = 8 if prompt else 1
-
-    def position(lsn: Any) -> int:
-        if not isinstance(lsn, str) or not re.fullmatch("[0-9A-F]{1,8}/[0-9A-F]{1,8}", lsn):
-            raise ValueError("Missing or malformed replay LSN")
-        value = _lsn(lsn)
-        if prompt and (not value or lsn != f"{value >> 32:X}/{value & 0xFFFFFFFF:X}"):
-            raise ValueError("Invalid replay LSN")
-        return value
 
     previous_end = 0
     previous_lsn = 0
@@ -198,7 +206,7 @@ def check_barriers(barriers: list[dict[str, Any]], version: int, flush: int) -> 
         elapsed = barrier.get("elapsed_ns")
         attempts = barrier.get("attempts")
         polls = barrier.get("polls")
-        target = position(barrier["target"])
+        target = position(barrier.get("target"), prompt)
         if (
             type(start) is not int
             or start <= previous_end
@@ -221,7 +229,7 @@ def check_barriers(barriers: list[dict[str, Any]], version: int, flush: int) -> 
         for number, poll in enumerate(polls, 1):
             begin = poll.get("start_ns")
             end = poll.get("end_ns")
-            actual = position(poll.get("replay_lsn"))
+            actual = position(poll.get("replay_lsn"), prompt)
             sleep = 0 if number <= immediate else POLL_INTERVAL_NS
             if (
                 type(begin) is not int
@@ -290,6 +298,41 @@ def valid_xid(value: Any) -> bool:
 
 def check_release(data: dict[str, Any], tp: dict[str, Any], timed: dict[str, Any]) -> None:
     """Tie the pending writer and replica visibility to the two transaction streams."""
+    if data["arm"] in ("A", "B"):
+        if data.get("format_version") == QUALIFIED_VERSION:
+            if data.keys() != {
+                "format_version",
+                "arm",
+                "profile",
+                "provider",
+                "block",
+                "tenant",
+                "timeline",
+                "primary_ns",
+                "role_ns",
+                "writer_preload",
+                "extension_ns",
+                "retry_policy",
+                "writer_policy",
+                "maintenance",
+                "accounts",
+            }:
+                raise ValueError("Incorrect fields in qualified pure TP control")
+        elif {
+            "release",
+            "writer_pid",
+            "xid",
+            "mixed",
+            "steady",
+            "steady_replay",
+            "resolved_lsn",
+            "resolved_marker",
+            "monitor",
+            "catchups",
+        } & data.keys():
+            raise ValueError("Unexpected writer or marker in pure TP control")
+        return
+
     release = data.get("release")
     pid = data.get("writer_pid")
     xid = data.get("xid")
@@ -379,6 +422,117 @@ def check_release(data: dict[str, Any], tp: dict[str, Any], timed: dict[str, Any
         raise ValueError("Unordered writer release, replay or steady stream")
 
 
+def check_barrier_clocks(traces: list[dict[str, Any]], mixed_ns: int, steady_ns: int) -> None:
+    """Bind the seven monotonic waits to the wall clock and the intervening streams."""
+    pending, release, final = traces[-3:]
+    for before, after, elapsed in ((pending, release, mixed_ns), (release, final, steady_ns)):
+        gap = after["start_ns"] - (before["start_ns"] + before["elapsed_ns"])
+        if type(elapsed) is not int or not 0 < elapsed <= gap:
+            raise ValueError("Replay waits do not bracket the measured transaction stream")
+
+    # The collector samples wall time outside each wait. A single offset
+    # must place every monotonic interval inside its own wall interval.
+    # Wall timestamps are truncated to microseconds, so the upper bound
+    # is exclusive at the beginning of the following microsecond.
+    earliest = max(t["start_us"] * 1000 - t["start_ns"] for t in traces)
+    latest = min((t["end_us"] + 1) * 1000 - t["start_ns"] - t["elapsed_ns"] for t in traces)
+    if earliest >= latest:
+        raise ValueError("Replay waits disagree with their wall timestamps")
+
+
+def check_qualification(data: dict[str, Any], tp: dict[str, Any], timed: dict[str, Any]) -> None:
+    """Cross-check v5 horizons and all seven replay observations against the two streams."""
+    initial, final = data["accounts"]
+    if (
+        final["n_tup_upd"] - initial["n_tup_upd"] != timed["transactions"]
+        or not int(initial["snapshot_xmin"]) < int(final["snapshot_xmin"]) <= 0xFFFFFFFF
+    ):
+        raise ValueError("Incorrect steady updates or transaction horizon")
+    if data["arm"] in ("A", "B"):
+        return
+
+    release = data["release"]
+    released = release["released"]
+    # The activity view reports 32-bit XIDs, while a snapshot exposes full XIDs.
+    # Only the first epoch of a fresh fixture permits direct comparison.
+    held_xmin = release["held"]["backend_xmin"]
+    if (
+        (held_xmin is not None and int(held_xmin) > 0xFFFFFFFF)
+        or released["backend_xmin"] is not None
+        or not int(data["xid"]) < int(released["snapshot_xmin"]) <= int(initial["snapshot_xmin"])
+    ):
+        raise ValueError("Writer release did not advance the transaction horizon")
+    samples = data["samples"]
+    if sum(s["phase"] == "steady" for s in samples) != 120:
+        raise ValueError("Expected exactly 120 steady reports")
+    pid = release["marker"]["monitor_pid"]
+    if (
+        data.get("monitor") != dict(pid=pid, isolation="read committed", timeout="5s")
+        or type(data["monitor"]["pid"]) is not int
+    ):
+        raise ValueError("Incorrect monitor identity, isolation or statement timeout")
+
+    auxiliary = data.get("catchups")
+    if not isinstance(auxiliary, list) or len(auxiliary) != len(CATCHUP_PHASES):
+        raise ValueError("Incomplete catch-up evidence")
+    traces = [*data["barriers"], *auxiliary]
+    # A single pass checks monotonic time and LSN across all waits. The
+    # individual stage ceilings below differ after the first pgbench run.
+    check_barriers(traces, QUALIFIED_VERSION, 1 << 64)
+    previous_end = 0
+    previous_lsn = 0
+    for phase, trace in zip((*TIMED_PHASES, *CATCHUP_PHASES), traces, strict=True):
+        start, end = trace.get("start_us"), trace.get("end_us")
+        target = position(trace["target"])
+        actual = position(trace["polls"][-1]["replay_lsn"])
+        if (
+            trace.get("phase") != phase
+            or type(trace.get("monitor_pid")) is not int
+            or trace["monitor_pid"] != pid
+            or type(start) is not int
+            or type(end) is not int
+            or start <= 0
+            or not previous_end <= start < end
+            or trace["elapsed_ns"] > (end - start + 1) * 1000
+        ):
+            raise ValueError("Unexpected monitor, barrier order or duration")
+        if phase in CATCHUP_PHASES:
+            flushed = position(trace.get("flush_lsn"))
+            if not previous_lsn <= flushed < target:
+                raise ValueError("Catch-up marker did not follow the primary flush")
+        elif "flush_lsn" in trace:
+            raise ValueError("Unexpected pre-query in a timed barrier")
+        if phase not in ("release", "final"):
+            if not target < position(tp["flush_lsn"][0]) or actual > position(tp["flush_lsn"][0]):
+                raise ValueError("Late setup barrier")
+        else:
+            stream, marker = (
+                (tp, release["marker"]) if phase == "release" else (timed, data["resolved_marker"])
+            )
+            if (
+                position(trace["flush_lsn"]) < position(stream["flush_lsn"][1])
+                or trace["target"] != marker["target"]
+                or start != marker["start_us"]
+                or end > marker["end_us"]
+                or actual > position(marker["replay_lsn"])
+            ):
+                raise ValueError("Release or final marker does not match the replay wait")
+        previous_end = end
+        previous_lsn = actual
+
+    check_barrier_clocks(traces, tp["elapsed_ns"], timed["elapsed_ns"])
+    _, image, pending, _, resolved = auxiliary
+    before, after = map(position, data["steady_replay"])
+    if (
+        image["end_us"] > samples[0]["start_us"]
+        or pending["start_us"] < samples[1]["end_us"]
+        or pending["end_us"] > samples[2]["start_us"]
+        or pending.get("rows") != [-2]
+        or not before < after <= position(resolved["polls"][0]["replay_lsn"])
+    ):
+        raise ValueError("Incorrect initial image, pending visibility or final replay position")
+
+
 def values(
     directory: Path,
     data: dict[str, Any],
@@ -388,9 +542,9 @@ def values(
     deferred: bool = False,
     version: int | None = None,
 ) -> dict[str, float]:
-    release_writer = version == RELEASE_VERSION
+    release_writer = version in (RELEASE_VERSION, QUALIFIED_VERSION)
     actual_version = check_version(
-        data, version == PROMPT_VERSION, deferred, steady, release_writer
+        data, version in (PROMPT_VERSION, QUALIFIED_VERSION), deferred, steady, release_writer
     )
     if version is not None and actual_version != version:
         raise ValueError("Incorrect engine evidence version")
@@ -434,19 +588,9 @@ def values(
         timed = json.loads((directory / "long.json").read_text())
         if release_writer:
             check_accounts(data.get("accounts"))
-            if key in "MNH":
-                check_release(data, tp, timed)
-            elif {
-                "release",
-                "writer_pid",
-                "xid",
-                "mixed",
-                "steady",
-                "steady_replay",
-                "resolved_lsn",
-                "resolved_marker",
-            } & data.keys():
-                raise ValueError("Unexpected writer or marker in pure TP control")
+            check_release(data, tp, timed)
+            if version == QUALIFIED_VERSION:
+                check_qualification(data, tp, timed)
         if (
             any(timed[k] != tp[k] for k in ("tenant", "timeline"))
             or any(_lsn(timed[k][0]) < _lsn(tp[k][1]) for k in ("flush_lsn", "last_record_lsn"))
@@ -469,7 +613,8 @@ def values(
 
     engine = key == "H"
     first, repeat = data["barriers"]
-    check_barriers(data["barriers"], actual_version, _lsn(tp["flush_lsn"][0]))
+    if actual_version != QUALIFIED_VERSION:
+        check_barriers(data["barriers"], actual_version, _lsn(tp["flush_lsn"][0]))
     if (
         not 0 < _lsn(first["target"]) < _lsn(repeat["target"]) < _lsn(tp["flush_lsn"][0])
         or int(data["xid"]) < 3
@@ -567,7 +712,10 @@ def values(
         elif sample["action"] != "native" or stats or sample["engine"]:
             raise ValueError("Unexpected acceleration in native control")
     for phase, interval in bounds.items():
-        metrics[phase + "_ms"] = statistics.median(_overlap(samples, phase, 1, interval))
+        latencies = _overlap(samples, phase, 1, interval)
+        if actual_version == QUALIFIED_VERSION and phase == "steady" and len(latencies) != 120:
+            raise ValueError("Steady report did not finish within the measured stream")
+        metrics[phase + "_ms"] = statistics.median(latencies)
     return metrics
 
 
@@ -613,7 +761,12 @@ def summarize(
             for name, value in values(case, data, key, block, steady, deferred, version).items():
                 runs.setdefault(name, {}).setdefault(key, []).append(value)
             if prompt_retry and key in "MNH":
-                for phase, barrier in zip(("first", "repeat"), data["barriers"], strict=True):
+                phases: tuple[str, ...] = TIMED_PHASES
+                barriers = data["barriers"]
+                if version == QUALIFIED_VERSION:
+                    phases = (*TIMED_PHASES, *CATCHUP_PHASES)
+                    barriers = [*barriers, *data["catchups"]]
+                for phase, barrier in zip(phases, barriers, strict=True):
                     extra = dict(
                         queries=barrier["attempts"],
                         extra_queries=barrier["attempts"] - 1,
@@ -675,13 +828,7 @@ def run(
     prompt_retry: bool = False,
     release_writer: bool = False,
 ) -> Path:
-    if prompt_retry and (not deferred or steady):
-        raise ValueError("--prompt-retry requires --deferred without --steady")
-    if release_writer and (not deferred or not steady or prompt_retry):
-        raise ValueError("--release-writer requires --deferred --steady without --prompt-retry")
-    version = (
-        RELEASE_VERSION if release_writer else PROMPT_VERSION if prompt_retry else FORMAT_VERSION
-    )
+    version = profile_version(prompt_retry, deferred, steady, release_writer)
     prefix = Path(os.environ["POSTGRES_DISTRIB_DIR"]).resolve()
     bins = {"B": Path(os.environ["NEON_BIN"]).resolve()}
     if not smoke:

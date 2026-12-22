@@ -35,14 +35,22 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _prompt_barrier(writer: cursor, monitor: cursor) -> dict[str, Any]:
+def _prompt_barrier(
+    writer: cursor, monitor: cursor, previous_lsn: Lsn | None = None
+) -> dict[str, Any]:
     """Retry a short replay lag immediately, then resume 5 ms sleeps."""
     marker = query_scalar(writer, REPLAY_MARKER)
+    if not isinstance(marker, str):
+        raise ValueError("Missing replay marker")
     target = Lsn(marker)
     start = time.monotonic_ns()
     cpu_start = time.thread_time_ns()
     deadline = start + 20_000_000_000
-    if not int(target) or str(target) != marker:
+    if (
+        not int(target)
+        or str(target) != marker
+        or (previous_lsn is not None and target <= previous_lsn)
+    ):
         raise ValueError("Invalid replay marker")
     polls: list[tuple[int, int, str, bool, int, int]] = []
     previous_end = start
@@ -62,8 +70,13 @@ def _prompt_barrier(writer: cursor, monitor: cursor) -> dict[str, Any]:
         if not isinstance(replay, str):
             raise ValueError("Missing replay LSN")
         actual = Lsn(replay)
-        if not int(actual) or str(actual) != replay:
+        if (
+            not int(actual)
+            or str(actual) != replay
+            or (previous_lsn is not None and actual < previous_lsn)
+        ):
             raise ValueError("Invalid replay LSN")
+        previous_lsn = actual
         reached = actual >= target
         polls.append((begin, end, replay, reached, begin - previous_end, sleep_ns))
         previous_end = end
@@ -144,10 +157,12 @@ def _writer_state(pending: cursor, observer: cursor) -> dict[str, Any]:
     )
 
 
-def _visible_marker(writer: cursor, monitor: cursor) -> dict[str, Any]:
+def _visible_marker(
+    writer: cursor, monitor: cursor, trace: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Prove that a fresh marker and both earlier inserts are visible on the replica."""
-    start = time.time_ns() // 1000
-    target = catch_up(writer, monitor)
+    start = trace["start_us"] if trace else time.time_ns() // 1000
+    target = Lsn(trace["target"]) if trace else catch_up(writer, monitor)
     actual = Lsn(query_scalar(monitor, "SELECT pg_last_wal_replay_lsn()"))
     rows = query_scalar(monitor, "SELECT array_agg(i ORDER BY i) FROM warmup WHERE i < 0")
     assert actual >= target and rows == [-2, -1]
@@ -169,8 +184,9 @@ def test_ltap_engine_mix(
     deferred = os.getenv("LTAP_ENGINE_DEFERRED") == "1"
     prompt_retry = os.getenv("LTAP_ENGINE_PROMPT_RETRY") == "1"
     release_writer = os.getenv("LTAP_ENGINE_RELEASE_WRITER") == "1"
-    assert not prompt_retry or (deferred and not steady)
-    assert not release_writer or (deferred and steady and not prompt_retry)
+    qualify = prompt_retry and release_writer
+    assert not prompt_retry or (deferred and (not steady or release_writer))
+    assert not release_writer or (deferred and steady)
     provider = "ltap_replica" if deferred else "pg_duckdb"
     assert USE_LFC and key in ("A", "B", "M", "N", "H")
     engine = key == "H"
@@ -206,7 +222,7 @@ def test_ltap_engine_mix(
         assert "pg_duckdb" not in preload and "ltap_replica" not in preload
         assert not query_scalar(writer, installed)
     data: dict[str, Any] = dict(
-        format_version=4 if release_writer else 3 if prompt_retry else 2,
+        format_version=5 if qualify else 4 if release_writer else 3 if prompt_retry else 2,
         arm=key,
         profile="steady" if steady else "core",
         provider=provider,
@@ -292,12 +308,44 @@ def test_ltap_engine_mix(
     for i in range(1, 65537):
         expected[i % 32] += i % 97 * 528
 
+    # Do not warm the monitor with a SET or SHOW before the timed barriers.
+    monitor_cursor = (
+        replica.cursor(options="-cstatement_timeout=5s") if qualify else replica.cursor()
+    )
     with (
         primary.cursor() as writer,
         primary.cursor() as pending,
-        replica.cursor() as monitor,
+        monitor_cursor as monitor,
         replica.cursor(user="analyst") as reader,
     ):
+        previous_lsn = None
+
+        def prompt(phase: str) -> dict[str, Any]:
+            nonlocal previous_lsn
+            start = time.time_ns() // 1000
+            auxiliary = phase not in ("first", "repeat")
+            if auxiliary:
+                flushed = query_scalar(writer, "SELECT pg_current_wal_flush_lsn()")
+                assert int(Lsn(flushed)) and str(Lsn(flushed)) == flushed
+            trace = _prompt_barrier(writer, monitor, previous_lsn)
+            trace.update(
+                phase=phase,
+                monitor_pid=monitor.connection.get_backend_pid(),
+                start_us=start,
+                end_us=time.time_ns() // 1000,
+            )
+            previous_lsn = Lsn(trace["polls"][-1]["replay_lsn"])
+            if auxiliary:
+                assert Lsn(flushed) < Lsn(trace["target"])
+                trace["flush_lsn"] = flushed
+                data.setdefault("catchups", []).append(trace)
+            return trace
+
+        def synchronize(phase: str) -> None:
+            if qualify:
+                prompt(phase)
+            else:
+                catch_up(writer, monitor)
 
         def barrier() -> dict[str, Any]:
             polls: list[tuple[int, int, str | None, bool]] = []
@@ -340,7 +388,17 @@ def test_ltap_engine_mix(
             )
             return result
 
-        if prompt_retry:
+        if qualify:
+            data["barriers"] = [prompt("first"), prompt("repeat")]
+            data["monitor"] = dict(
+                pid=monitor.connection.get_backend_pid(),
+                isolation=query_scalar(monitor, "SHOW transaction_isolation"),
+                timeout=query_scalar(monitor, "SHOW statement_timeout"),
+            )
+            assert monitor.connection.autocommit
+            assert data["monitor"]["isolation"] == "read committed"
+            assert data["monitor"]["timeout"] == "5s"
+        elif prompt_retry:
             data["barriers"] = [_prompt_barrier(writer, monitor) for _ in range(2)]
         else:
             data["barriers"] = [barrier(), barrier()]
@@ -363,7 +421,7 @@ def test_ltap_engine_mix(
         writer.execute("""DO $$ BEGIN FOR i IN 1..1025 LOOP
             INSERT INTO warmup VALUES(i); COMMIT;
             END LOOP; END $$""")
-        catch_up(writer, monitor)
+        synchronize("warmup")
         assert query_scalar(monitor, "SELECT count(*) FROM warmup") == 1025
 
         def observe(stage: str) -> None:
@@ -406,7 +464,7 @@ def test_ltap_engine_mix(
         # The bulk pgbench initialization can lap the entire page ring.
         # Build the first image after seeding and before measured writes.
         def prepare() -> None:
-            catch_up(writer, monitor)
+            synchronize("image")
             report("first")
             observe("after_first")
             report("repeat")
@@ -414,8 +472,11 @@ def test_ltap_engine_mix(
             pending.execute("INSERT INTO warmup VALUES (-1)")
             xid = query_scalar(pending, "SELECT pg_current_xact_id()::text")
             writer.execute("INSERT INTO warmup VALUES (-2)")
-            catch_up(writer, monitor)
-            assert query_scalar(monitor, "SELECT array_agg(i) FROM warmup WHERE i<0") == [-2]
+            synchronize("pending")
+            rows = query_scalar(monitor, "SELECT array_agg(i) FROM warmup WHERE i<0")
+            assert rows == [-2]
+            if qualify:
+                data["catchups"][-1]["rows"] = rows
             data["xid"] = xid
             if release_writer:
                 data["writer_pid"] = pending.connection.get_backend_pid()
@@ -428,8 +489,14 @@ def test_ltap_engine_mix(
 
             def repeat() -> None:
                 due = time.monotonic() + 0.1
+                sent = 0
                 while not stop.wait(max(0, due - time.monotonic())):
                     report(phase)
+                    sent += 1
+                    # Finishing the WAL ingest check can outlast pgbench.
+                    # No extra reports are due after the final 59.6 s slot.
+                    if qualify and phase == "steady" and sent == 120:
+                        return
                     due += 0.5
 
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -453,10 +520,13 @@ def test_ltap_engine_mix(
             pending.execute("COMMIT")
             commit_end = time.time_ns() // 1000
             assert pending.statusmessage == "COMMIT"
-            marker = _visible_marker(writer, monitor)
+            marker = _visible_marker(writer, monitor, prompt("release") if qualify else None)
             released = _writer_state(pending, writer)
             assert held["pid"] == released["pid"] == data["writer_pid"]
             assert released["assigned_xid"] is None and released["backend_xid"] is None
+            if qualify:
+                assert released["backend_xmin"] is None
+                assert int(data["xid"]) < int(released["snapshot_xmin"]) <= 0xFFFFFFFF
             data["release"] = dict(
                 held=held,
                 commit_start_us=commit_start,
@@ -478,7 +548,9 @@ def test_ltap_engine_mix(
                 data["steady_xid"] = query_scalar(pending, "SELECT pg_current_xact_id()::text")
                 assert data["steady_xid"] == data["xid"]
         if release_writer:
-            data["resolved_marker"] = _visible_marker(writer, monitor)
+            data["resolved_marker"] = _visible_marker(
+                writer, monitor, prompt("final") if qualify else None
+            )
             data["resolved_lsn"] = data["resolved_marker"]["target"]
         else:
             pending.execute("COMMIT")

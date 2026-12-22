@@ -10,7 +10,7 @@ on a missing, skipped or failed named case. Preserve old controls.
 | V1 | All DuckDB modes, stream rows and join cardinalities, same-snapshot ordered PG reference, negative and extreme keys, duplicates, NULL and generic/custom predicate, empty input, ACL/RLS, delayed cursor, cancellation/error recovery, bounded resources | PASS for tested modes |
 | V2 | Actual batches and two-group refresh, zero fact accesses on hits, all phases, fail replay on false engine, stale rows, missing samples or counter mismatch. ECS rotations below | PASS on ECS |
 | V3 | Busy read with unrelated writes and dirty groups, repeated pending reads, low XID commit only, subabort, rollback, growth, old portal, mode switch, overflow and refresh errors. Native reference at the same snapshot. Assert reused and refreshed groups | PASS |
-| V4 | Compare primary provisioning, first and repeat replay, throughput, WAL per commit, ingest and P50/95/99, actual concurrent reports. Retain historical failures. Four rotations of same fixed 10000-transaction four-client workload before long and scale profiles | FAIL for repeat check and held-writer TP |
+| V4 | Compare primary provisioning, first and repeat replay, throughput, WAL per commit, ingest and P50/95/99, actual concurrent reports. Retain historical failures. Four rotations of same fixed 10000-transaction four-client workload before long and scale profiles | Historical repeat and held-writer failures. See [requalification](#p0-mixed-workload-requalification) |
 | V5 | Preserve B4/B8–10 and P in incremental publication matrix, independent reader and per-commit 30 s including idle, replay and failures | PARTIAL |
 | V6a | [Independent sessions](PLAN.md#s1-admission-qualification), strict native fallback, lock release, delayed portals, selective refresh per PID | PASS |
 | V6 | Compare new shapes to same-snapshot native results, type and resource boundaries, cost choices, pressure and role changes | PENDING |
@@ -854,3 +854,406 @@ transactions independently of the replica engine. Avoid changing
 transaction lifetimes on behalf of applications. Broader routing,
 cache sharing, aggregate resource limits and production approval
 remain outside these results.
+
+## P0 mixed workload requalification
+
+These checks were fixed before the first new measurement.
+Use the [combined policy](../../rfcs/2026-12-22-ltap-mixed-qualification.md).
+Run on one isolated Linux x86-64 ECS with fresh tenants, shared PG17.5
+release and standalone provider, testing services b3df668 and 0ffd47b,
+prior driver tree 0713f7e0. Keep the original ABMNH, BMNHA, MNHAB and
+NHABM rotations, 65536 facts, 1024 weights, 32 MiB shared buffers,
+256 MiB LFC on replicas, four pgbench clients, seed 42, 10000 measured
+transactions and, for steady trials, 60 seconds of writes. Retain
+the 100 ms initial offset, 500 ms cadence, actual overlap, raw logs,
+JUnit, deployment hashes and per-cell evidence. No concurrent tests.
+
+| ID | Required and rejected evidence | State |
+| --- | --- | --- |
+| Q1 | Old runner refuses the combined profile. New runner and offline replay accept authentic v5 and retain v1–4. Require cold first and repeat plus all auxiliary traces. Reject missing, misordered or regressing LSNs, bad targets, wrong costs, retry boundary, deadline, SQL errors and version mixing | PASS |
+| Q2 | Preserve pending visibility over the short stream. Require release at the same PID, idle writer, no remaining XID or xmin, advanced horizon, actual two rows, bracketed update counts, no pure TP contamination, correct hits and complete overlaps. Reject corruption of each property. Dedicated CI smoke, replay and negative controls | PASS |
+| Q3 | Fresh four-block pre-change held stress and bounded polling core control. Keep the pure A/B gates and separately report H versus M/N under the same held load. Retain any prior failures | Held FAIL, prompt core PASS |
+| Q4 | Four-block combined steady comparison, both original barriers and all stream metrics, v5 replay and costs. No substitution of a diagnostic for a failed comparison | PASS for the bounded fixture |
+| Q5 | Final tree including new paths, static checks, workflow selection, historical replay, independent code and raw evidence review | Local and independent checks complete, hosted CI outstanding |
+
+For Q3 run the original held workload from the previous tree before
+the new steady qualification. Run the prompt core control separately
+on the new source. Keep all comparisons serial. Use the original V4
+direction and per-metric 20% maximum degradation against each applicable
+baseline. For both streams gate TPS and WAL ingest rate (higher),
+WAL per commit and P50/P95/P99 (lower) for M/N/H against A and B.
+Gate primary startup against A and B. Compare H replica startup, first
+and repeat barrier times and every report phase to M and N. Require
+faster H reports in each phase. Report four-cell medians, ranges and
+directional changes. Keep setup and monitoring costs separate. Preserve
+an interrupted trial and repeat all four blocks if collection fails.
+Investigate any limit breach. No retries to select favorable samples.
+
+### Execution and interpretation
+
+The runs on 2026-12-22 used one 16-vCPU AMD EPYC 9T24 ECS with
+Linux x86-64. Each cell used its own tenant and timeline, local
+loopback and tmpfs for the data. Builds used the PG17 gitlink
+1e01fcea, Rust 1.88 release services with testing enabled and a
+single replica provider installation across all arms. Git tree
+41396fa6258275af9a2b098c9e9d425523f21f98 contains the deployed
+qualification code. The original runner used tree 0713f7e0.
+The [performance guide](../../../test_runner/performance/README.md)
+gives commands and evidence requirements.
+
+A and B run pure transactions on the project and stage builds.
+M and N add a native replica on those respective builds. H uses the
+stage build and Arrow with DuckDB on the replica. Tables give medians
+and ranges across four cells. A positive percentage means degradation.
+The steady prefix marks primary metrics for the 60-second interval.
+Report times use each cell's median across overlapping reads for
+the concurrent phases. Short and sustained streams have separate
+gates. A successful pytest cell records an observation. Performance
+acceptance requires the campaign comparison.
+
+### Original writer held through the entire workload
+
+The pre-change v2 run completed all 20 cells. **FAIL** on 30 of 96
+comparisons. In each of M, N and H, both pure controls were faster
+on sustained TPS, WAL ingestion, P95 and P99 and generated less WAL
+per commit. Each difference exceeded 20%. The H replica sustained
+480 pending hits with zero refreshes. H primary TPS exceeded M and N
+by 0.35% and 0.41%, P99 was 0.51% and 0.28% lower and bytes per
+commit were 0.04% and 0.06% higher. The three-way similarity points
+to a common effect. These comparisons leave the A and B failures
+in force. The repeat barrier passed this time, with one M observation
+at 0.08 ms and the others near 5.5 ms. Earlier failures stand.
+
+| Metric | A | B | M | N | H |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ingest_bytes_per_second` | 4,702,984.32 (4,542,742.18–4,724,840.18) | 4,606,414.57 (4,555,402.48–4,646,256.57) | 5,044,193.73 (4,989,196.40–5,050,379.88) | 5,003,100.87 (4,987,178.54–5,036,337.95) | 5,105,201.53 (5,026,409.26–5,185,089.94) |
+| `p50_us` | 309.50 (306.00–317.00) | 313.50 (312.00–315.00) | 335.00 (335.00–338.00) | 334.50 (334.00–338.00) | 330.50 (326.00–337.00) |
+| `p95_us` | 366.00 (363.00–371.00) | 367.00 (364.00–370.00) | 386.50 (385.00–388.00) | 389.00 (386.00–390.00) | 381.50 (377.00–382.00) |
+| `p99_us` | 394.50 (392.00–399.00) | 393.00 (387.00–395.00) | 419.00 (419.00–421.00) | 420.00 (419.00–427.00) | 411.50 (410.00–416.00) |
+| `tps` | 12,511.55 (12,062.39–12,557.39) | 12,242.87 (12,102.19–12,346.52) | 11,512.60 (11,404.00–11,526.38) | 11,433.54 (11,376.37–11,494.28) | 11,663.86 (11,472.67–11,837.54) |
+| `wal_bytes_per_commit` | 382.87 (382.49–383.07) | 382.96 (382.75–383.04) | 445.34 (444.63–445.44) | 445.19 (444.58–445.50) | 445.37 (445.09–445.50) |
+| `primary_ms` | 118.00 (117.76–118.16) | 118.15 (117.99–118.62) | 118.08 (118.04–118.11) | 118.21 (118.02–118.45) | 118.12 (118.10–118.18) |
+| `steady.ingest_bytes_per_second` | 4,760,040.65 (4,753,992.73–4,797,747.74) | 4,747,621.99 (4,737,530.65–4,755,046.02) | 1,878,294.40 (1,875,861.96–1,879,469.06) | 1,876,659.66 (1,874,722.43–1,879,486.07) | 1,885,638.10 (1,885,071.67–1,895,140.49) |
+| `steady.p50_us` | 311.00 (309.00–312.00) | 312.00 (312.00–313.00) | 360.00 (360.00–361.00) | 360.50 (360.00–362.00) | 356.50 (353.00–357.00) |
+| `steady.p95_us` | 364.00 (363.00–366.00) | 364.00 (363.00–365.00) | 3,631.50 (3,612.00–3,639.00) | 3,647.50 (3,633.00–3,654.00) | 3,626.50 (3,622.00–3,633.00) |
+| `steady.p99_us` | 390.00 (390.00–394.00) | 390.00 (389.00–391.00) | 6,589.00 (6,554.00–6,610.00) | 6,574.00 (6,565.00–6,601.00) | 6,555.50 (6,538.00–6,577.00) |
+| `steady.tps` | 12,562.60 (12,543.90–12,664.55) | 12,528.63 (12,501.30–12,548.80) | 4,061.28 (4,057.19–4,063.96) | 4,059.10 (4,054.21–4,063.96) | 4,075.62 (4,074.51–4,094.20) |
+| `steady.wal_bytes_per_commit` | 379.00 (378.92–379.08) | 379.04 (379.01–379.06) | 462.57 (462.47–462.64) | 462.49 (462.43–462.59) | 462.78 (462.75–462.99) |
+
+| Metric | M/A | M/B | N/A | N/B | H/A | H/B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ingest_bytes_per_second` | -7.26 | -9.50 | -6.38 | -8.61 | -8.55 | -10.83 |
+| `p50_us` | +8.24 | +6.86 | +8.08 | +6.70 | +6.79 | +5.42 |
+| `p95_us` | +5.60 | +5.31 | +6.28 | +5.99 | +4.23 | +3.95 |
+| `p99_us` | +6.21 | +6.62 | +6.46 | +6.87 | +4.31 | +4.71 |
+| `tps` | +7.98 | +5.96 | +8.62 | +6.61 | +6.78 | +4.73 |
+| `wal_bytes_per_commit` | +16.32 | +16.29 | +16.28 | +16.25 | +16.32 | +16.30 |
+| `primary_ms` | +0.07 | -0.06 | +0.18 | +0.05 | +0.10 | -0.02 |
+| `steady.ingest_bytes_per_second` | +60.54 | +60.44 | +60.57 | +60.47 | +60.39 | +60.28 |
+| `steady.p50_us` | +15.76 | +15.38 | +15.92 | +15.54 | +14.63 | +14.26 |
+| `steady.p95_us` | +897.66 | +897.66 | +902.06 | +902.06 | +896.29 | +896.29 |
+| `steady.p99_us` | +1589.49 | +1589.49 | +1585.64 | +1585.64 | +1580.90 | +1580.90 |
+| `steady.tps` | +67.67 | +67.58 | +67.69 | +67.60 | +67.56 | +67.47 |
+| `steady.wal_bytes_per_commit` | +22.05 | +22.04 | +22.03 | +22.02 | +22.11 | +22.09 |
+
+| Metric | M | N | H |
+| --- | ---: | ---: | ---: |
+| `replica_ms` | 120.28 (120.26–120.31) | 120.06 (119.72–120.37) | 120.12 (119.98–120.23) |
+| `replay_ms` | 0.98 (0.95–0.99) | 0.99 (0.96–1.04) | 1.02 (0.97–1.03) |
+| `repeat_replay_ms` | 5.46 (0.08–5.50) | 5.46 (5.43–5.50) | 5.45 (5.43–5.51) |
+| `first_ms` | 259.27 (258.13–261.19) | 260.46 (258.18–263.44) | 85.39 (83.30–87.86) |
+| `repeat_ms` | 234.47 (233.17–237.12) | 235.28 (234.26–235.43) | 13.03 (12.88–13.05) |
+| `pending_ms` | 234.62 (232.12–235.81) | 236.23 (233.48–239.55) | 13.06 (13.04–13.07) |
+| `resolved_ms` | 235.70 (234.74–275.38) | 236.57 (234.04–256.37) | 16.18 (15.84–16.77) |
+| `mixed_ms` | 276.79 (275.11–278.81) | 280.57 (275.48–282.76) | 19.68 (18.81–21.25) |
+| `steady_ms` | 277.76 (276.34–278.69) | 278.94 (276.49–280.36) | 19.99 (19.53–20.11) |
+
+| Metric | H/M | H/N |
+| --- | ---: | ---: |
+| `replica_ms` | -0.13 | +0.05 |
+| `replay_ms` | +3.86 | +3.02 |
+| `repeat_replay_ms` | -0.18 | -0.14 |
+| `first_ms` | -67.07 | -67.22 |
+| `repeat_ms` | -94.44 | -94.46 |
+| `pending_ms` | -94.43 | -94.47 |
+| `resolved_ms` | -93.14 | -93.16 |
+| `mixed_ms` | -92.89 | -92.99 |
+| `steady_ms` | -92.80 | -92.83 |
+
+### Short workload with prompt retries
+
+The v3 four-block control passed all 58 directional comparisons and
+the report speed requirements. The largest degradation was 16.41%
+in H WAL bytes per commit versus A. H observed the repeat target in
+0.102 ms at the median, 3.76% and 14.79% slower than M and N.
+During one first wait in each of N and H the eight prompt queries
+were exhausted and the next query followed a 5 ms sleep. This
+accounts for the two first-wait maxima above 6 ms. These are client
+observations. A change in the polling interval can move the measured
+time without changing physical WAL replay.
+
+| Metric | A | B | M | N | H |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ingest_bytes_per_second` | 4,601,279.86 (4,568,734.82–4,688,078.10) | 4,604,618.02 (4,583,351.00–4,633,933.98) | 5,009,580.67 (4,993,568.33–5,049,834.66) | 4,980,143.36 (4,964,775.43–5,035,396.49) | 5,047,339.54 (4,973,144.01–5,071,913.55) |
+| `p50_us` | 314.00 (309.00–315.00) | 317.00 (312.00–319.00) | 337.00 (334.00–340.00) | 337.00 (336.00–339.00) | 333.50 (333.00–334.00) |
+| `p95_us` | 369.00 (360.00–373.00) | 364.50 (362.00–370.00) | 384.50 (384.00–386.00) | 388.50 (387.00–390.00) | 384.00 (382.00–387.00) |
+| `p99_us` | 394.50 (389.00–401.00) | 395.50 (388.00–399.00) | 418.00 (414.00–424.00) | 420.00 (419.00–422.00) | 413.50 (411.00–417.00) |
+| `tps` | 12,239.84 (12,147.64–12,457.12) | 12,234.86 (12,173.88–12,312.07) | 11,434.39 (11,395.58–11,531.88) | 11,375.66 (11,337.84–11,493.34) | 11,516.96 (11,352.52–11,576.35) |
+| `wal_bytes_per_commit` | 382.68 (382.31–383.03) | 383.02 (382.78–383.08) | 445.34 (445.14–445.44) | 445.16 (444.70–445.43) | 445.49 (445.24–445.54) |
+| `primary_ms` | 118.24 (118.21–118.34) | 118.08 (118.02–118.20) | 118.01 (117.93–118.08) | 118.16 (117.96–118.51) | 118.33 (118.00–118.41) |
+
+| Metric | M/A | M/B | N/A | N/B | H/A | H/B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ingest_bytes_per_second` | -8.87 | -8.79 | -8.23 | -8.16 | -9.69 | -9.61 |
+| `p50_us` | +7.32 | +6.31 | +7.32 | +6.31 | +6.21 | +5.21 |
+| `p95_us` | +4.20 | +5.49 | +5.28 | +6.58 | +4.07 | +5.35 |
+| `p99_us` | +5.96 | +5.69 | +6.46 | +6.19 | +4.82 | +4.55 |
+| `tps` | +6.58 | +6.54 | +7.06 | +7.02 | +5.91 | +5.87 |
+| `wal_bytes_per_commit` | +16.37 | +16.27 | +16.32 | +16.22 | +16.41 | +16.31 |
+| `primary_ms` | -0.20 | -0.06 | -0.07 | +0.07 | +0.07 | +0.21 |
+
+| Metric | M | N | H |
+| --- | ---: | ---: | ---: |
+| `replica_ms` | 120.50 (120.37–120.70) | 120.26 (120.20–120.57) | 120.25 (119.99–120.56) |
+| `replay_ms` | 1.03 (0.98–1.04) | 1.04 (0.97–6.46) | 1.01 (0.99–6.42) |
+| `repeat_replay_ms` | 0.10 (0.09–0.12) | 0.09 (0.08–0.11) | 0.10 (0.09–0.11) |
+| `first_ms` | 250.36 (249.22–256.62) | 250.70 (247.22–264.69) | 72.10 (72.00–72.70) |
+| `repeat_ms` | 234.56 (233.86–235.47) | 235.95 (234.17–237.77) | 12.95 (12.92–12.98) |
+| `pending_ms` | 235.76 (234.86–238.27) | 237.58 (235.23–243.74) | 13.02 (12.99–13.05) |
+| `resolved_ms` | 235.73 (233.78–237.84) | 236.28 (233.75–244.41) | 16.02 (15.98–16.09) |
+| `mixed_ms` | 274.44 (272.48–283.00) | 282.55 (275.59–292.40) | 19.92 (19.40–20.47) |
+
+| Metric | H/M | H/N |
+| --- | ---: | ---: |
+| `replica_ms` | -0.21 | -0.01 |
+| `replay_ms` | -1.36 | -2.68 |
+| `repeat_replay_ms` | +3.76 | +14.79 |
+| `first_ms` | -71.20 | -71.24 |
+| `repeat_ms` | -94.48 | -94.51 |
+| `pending_ms` | -94.48 | -94.52 |
+| `resolved_ms` | -93.20 | -93.22 |
+| `mixed_ms` | -92.74 | -92.95 |
+
+Extra queries are totals beyond the first query per wait across four
+cells. Times are medians (minimum–maximum) in microseconds. CPU is
+client thread CPU. SQL includes round trips. Gaps include requested
+sleeps and other client time between polls.
+
+| Phase | Arm | Extra queries | CPU µs | SQL µs | Gaps µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| first | M | 0 | 46.56 (44.11–63.45) | 998.50 (953.78–1009.72) | 0.00 (0.00–0.00) |
+| first | N | 8 | 50.27 (43.65–217.15) | 1013.05 (943.96–1334.05) | 0.00 (0.00–5104.58) |
+| first | H | 8 | 46.99 (44.62–255.47) | 984.79 (957.80–1267.46) | 0.00 (0.00–5119.89) |
+| repeat | M | 4 | 40.45 (35.91–50.81) | 83.31 (72.00–103.13) | 4.59 (4.14–6.88) |
+| repeat | N | 4 | 44.11 (32.29–57.20) | 72.48 (61.80–95.45) | 5.26 (0.00–8.85) |
+| repeat | H | 5 | 47.91 (44.14–51.40) | 85.70 (73.00–97.16) | 6.08 (5.48–7.70) |
+
+### Combined steady workload
+
+**PASS for the bounded fixture.** All 96 directional comparisons and
+all six report phases against both native builds passed. The largest
+degradation was 16.46% in short-stream WAL per commit for H relative
+to B while the low XID was still held. The same cost was present in
+M and N. With that writer released, H sustained 11,796 TPS, down
+5.86% and 6.14% from pure A and B. P99 rose from 391 to 407 µs.
+Steady reports took 20.00 ms on H versus 279.10 and 277.98 ms
+on M and N, or 13.95× and 13.90× faster. Relative to M and N under
+the same load, H sustained 0.16% more and 0.35% fewer transactions
+per second. Its P99 was 0.12% lower and 0.37% higher respectively.
+
+All twelve mixed cells preserved the original pending visibility and
+10,000-transaction phase. Each held XID 2791, then released it on the
+same connection. An observer saw an idle writer with no XID or xmin
+and snapshot xmin 12795. A separate replica monitor saw both committed
+rows before and after sustained writes. All 1,440 scheduled reports
+overlapped the measured workload. H returned 248 hits and 232 pending
+hits with no refreshed groups. A pending hit can occur with other
+concurrent transactions on replay. It does not identify the original
+writer. Every final H read was a resolved hit.
+
+The 84 monitored waits used 118 replay queries with at most four per
+wait. H first and repeat medians were 0.947 and 0.086 ms. None of
+these waits needed a sleep. The short control above exercised both
+sides of the retry limit. This comparison changes writer lifetime and
+wait policy together. The [earlier writer experiment](#releasing-the-writer-before-the-longer-stream)
+and the separate short study inform their individual effects.
+
+| Metric | A | B | M | N | H |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ingest_bytes_per_second` | 4,658,319.42 (4,585,464.15–4,662,797.93) | 4,665,423.39 (4,636,557.24–4,690,361.10) | 5,008,841.70 (5,000,982.84–5,035,142.10) | 5,008,795.24 (4,978,455.25–5,078,656.03) | 5,052,984.78 (5,009,650.88–5,091,805.40) |
+| `p50_us` | 310.00 (308.00–320.00) | 312.50 (310.00–314.00) | 336.50 (336.00–337.00) | 336.50 (333.00–337.00) | 334.00 (330.00–335.00) |
+| `p95_us` | 363.00 (361.00–366.00) | 365.00 (362.00–367.00) | 385.00 (383.00–387.00) | 386.00 (382.00–387.00) | 382.50 (380.00–385.00) |
+| `p99_us` | 392.00 (390.00–394.00) | 393.50 (388.00–397.00) | 420.00 (419.00–423.00) | 419.00 (414.00–422.00) | 414.00 (410.00–415.00) |
+| `tps` | 12,380.59 (12,182.52–12,395.26) | 12,411.97 (12,343.15–12,468.66) | 11,433.24 (11,415.28–11,490.29) | 11,437.88 (11,355.62–11,588.63) | 11,536.03 (11,430.79–11,624.50) |
+| `wal_bytes_per_commit` | 382.86 (382.76–383.07) | 382.50 (382.28–382.93) | 445.37 (445.24–445.46) | 445.36 (444.91–445.57) | 445.44 (445.26–445.48) |
+| `primary_ms` | 118.03 (117.97–118.31) | 118.18 (117.82–118.42) | 118.31 (117.91–118.63) | 118.26 (117.88–118.63) | 118.07 (117.93–118.39) |
+| `steady.ingest_bytes_per_second` | 4,748,427.62 (4,726,373.04–4,754,258.72) | 4,761,996.15 (4,755,018.40–4,775,169.82) | 4,444,702.75 (4,437,622.62–4,457,547.02) | 4,467,644.07 (4,441,153.75–4,526,716.18) | 4,447,444.53 (4,436,281.73–4,528,791.50) |
+| `steady.p50_us` | 312.50 (312.00–313.00) | 311.50 (310.00–312.00) | 331.50 (331.00–332.00) | 330.00 (326.00–332.00) | 331.50 (325.00–332.00) |
+| `steady.p95_us` | 365.00 (364.00–366.00) | 364.00 (362.00–365.00) | 381.00 (380.00–382.00) | 379.50 (375.00–382.00) | 380.00 (375.00–381.00) |
+| `steady.p99_us` | 391.00 (390.00–392.00) | 391.00 (388.00–391.00) | 407.50 (406.00–410.00) | 405.50 (402.00–408.00) | 407.00 (402.00–408.00) |
+| `steady.tps` | 12,529.78 (12,471.41–12,547.08) | 12,568.09 (12,548.67–12,600.98) | 11,777.06 (11,757.85–11,811.08) | 11,837.93 (11,767.54–11,992.13) | 11,796.01 (11,765.71–12,013.27) |
+| `steady.wal_bytes_per_commit` | 379.06 (379.01–379.08) | 379.01 (378.98–379.04) | 377.50 (377.47–377.52) | 377.50 (377.49–377.57) | 377.12 (377.07–377.14) |
+
+| Metric | M/A | M/B | N/A | N/B | H/A | H/B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ingest_bytes_per_second` | -7.52 | -7.36 | -7.52 | -7.36 | -8.47 | -8.31 |
+| `p50_us` | +8.55 | +7.68 | +8.55 | +7.68 | +7.74 | +6.88 |
+| `p95_us` | +6.06 | +5.48 | +6.34 | +5.75 | +5.37 | +4.79 |
+| `p99_us` | +7.14 | +6.73 | +6.89 | +6.48 | +5.61 | +5.21 |
+| `tps` | +7.65 | +7.89 | +7.61 | +7.85 | +6.82 | +7.06 |
+| `wal_bytes_per_commit` | +16.33 | +16.44 | +16.33 | +16.44 | +16.35 | +16.46 |
+| `primary_ms` | +0.23 | +0.10 | +0.20 | +0.07 | +0.03 | -0.09 |
+| `steady.ingest_bytes_per_second` | +6.40 | +6.66 | +5.91 | +6.18 | +6.34 | +6.61 |
+| `steady.p50_us` | +6.08 | +6.42 | +5.60 | +5.94 | +6.08 | +6.42 |
+| `steady.p95_us` | +4.38 | +4.67 | +3.97 | +4.26 | +4.11 | +4.40 |
+| `steady.p99_us` | +4.22 | +4.22 | +3.71 | +3.71 | +4.09 | +4.09 |
+| `steady.tps` | +6.01 | +6.29 | +5.52 | +5.81 | +5.86 | +6.14 |
+| `steady.wal_bytes_per_commit` | -0.41 | -0.40 | -0.41 | -0.40 | -0.51 | -0.50 |
+
+| Metric | M | N | H |
+| --- | ---: | ---: | ---: |
+| `replica_ms` | 120.05 (119.94–120.96) | 120.35 (119.98–120.70) | 120.36 (119.94–120.67) |
+| `replay_ms` | 0.97 (0.95–1.01) | 1.00 (0.97–1.06) | 0.95 (0.92–0.98) |
+| `repeat_replay_ms` | 0.09 (0.09–0.13) | 0.10 (0.06–0.12) | 0.09 (0.08–0.10) |
+| `first_ms` | 259.43 (258.57–260.28) | 259.25 (257.90–260.00) | 84.91 (81.80–85.79) |
+| `repeat_ms` | 236.78 (234.68–238.35) | 235.27 (233.93–236.36) | 13.02 (12.87–13.19) |
+| `pending_ms` | 235.68 (234.16–237.09) | 235.06 (234.37–236.86) | 12.95 (12.92–13.22) |
+| `resolved_ms` | 237.30 (234.62–237.61) | 235.48 (233.96–236.35) | 16.36 (15.90–16.50) |
+| `mixed_ms` | 277.98 (275.06–285.40) | 279.57 (275.07–285.72) | 20.01 (19.12–20.29) |
+| `steady_ms` | 279.10 (276.95–280.00) | 277.98 (276.44–278.80) | 20.00 (19.79–20.56) |
+
+| Metric | H/M | H/N |
+| --- | ---: | ---: |
+| `replica_ms` | +0.26 | +0.01 |
+| `replay_ms` | -2.11 | -4.85 |
+| `repeat_replay_ms` | -1.12 | -11.90 |
+| `first_ms` | -67.27 | -67.25 |
+| `repeat_ms` | -94.50 | -94.47 |
+| `pending_ms` | -94.51 | -94.49 |
+| `resolved_ms` | -93.10 | -93.05 |
+| `mixed_ms` | -92.80 | -92.84 |
+| `steady_ms` | -92.83 | -92.80 |
+
+Extra queries are totals beyond the first query per wait across four
+cells. Times are medians (minimum–maximum) in microseconds. CPU is
+client thread CPU. SQL includes round trips. Gaps include requested
+sleeps and other client time between polls.
+
+| Phase | Arm | Extra queries | CPU µs | SQL µs | Gaps µs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| first | M | 0 | 48.85 (41.85–56.60) | 941.77 (925.35–982.52) | 0.00 (0.00–0.00) |
+| first | N | 0 | 60.65 (45.39–69.02) | 965.52 (939.83–1032.37) | 0.00 (0.00–0.00) |
+| first | H | 0 | 50.11 (44.51–52.25) | 919.54 (889.76–942.96) | 0.00 (0.00–0.00) |
+| repeat | M | 4 | 42.23 (40.31–80.96) | 72.55 (69.00–102.72) | 4.37 (3.99–13.65) |
+| repeat | N | 3 | 48.51 (32.22–72.30) | 79.61 (49.58–91.82) | 6.09 (0.00–13.20) |
+| repeat | H | 3 | 44.98 (36.11–57.16) | 68.34 (59.68–80.78) | 4.28 (0.00–5.91) |
+| warmup | M | 0 | 34.46 (33.30–57.44) | 84.40 (79.18–98.32) | 0.00 (0.00–0.00) |
+| warmup | N | 0 | 37.51 (34.24–50.96) | 84.00 (71.84–85.44) | 0.00 (0.00–0.00) |
+| warmup | H | 1 | 36.73 (34.44–52.04) | 91.40 (83.10–121.77) | 0.00 (0.00–7.24) |
+| image | M | 0 | 42.25 (37.91–51.19) | 107.04 (101.10–122.54) | 0.00 (0.00–0.00) |
+| image | N | 0 | 45.48 (39.62–54.47) | 107.58 (95.88–134.06) | 0.00 (0.00–0.00) |
+| image | H | 0 | 55.93 (44.67–63.57) | 113.28 (106.01–120.44) | 0.00 (0.00–0.00) |
+| pending | M | 1 | 40.38 (36.11–53.64) | 90.06 (81.27–124.78) | 0.00 (0.00–5.77) |
+| pending | N | 0 | 42.86 (35.68–55.55) | 87.41 (83.03–93.18) | 0.00 (0.00–0.00) |
+| pending | H | 0 | 48.19 (32.17–60.42) | 92.66 (86.06–106.49) | 0.00 (0.00–0.00) |
+| release | M | 0 | 33.82 (27.60–47.10) | 106.36 (95.20–109.70) | 0.00 (0.00–0.00) |
+| release | N | 0 | 31.19 (28.23–48.45) | 107.79 (98.24–111.17) | 0.00 (0.00–0.00) |
+| release | H | 0 | 33.69 (29.31–42.00) | 101.18 (93.55–112.43) | 0.00 (0.00–0.00) |
+| final | M | 7 | 87.50 (81.41–101.09) | 160.06 (139.09–167.25) | 12.66 (8.15–14.78) |
+| final | N | 7 | 72.91 (47.01–94.46) | 132.78 (113.58–173.79) | 12.20 (5.30–17.66) |
+| final | H | 8 | 81.75 (48.86–89.64) | 128.76 (104.86–149.81) | 12.79 (6.09–18.36) |
+
+### Transaction progress and setup costs
+
+The first and last five seconds use the same raw transaction window
+[definition](#progress-within-the-long-streams) as the earlier study.
+A and B are pure controls in both series.
+
+| Arm | Held first TPS | Held last TPS | Released first TPS | Released last TPS |
+| --- | ---: | ---: | ---: | ---: |
+| A | 12,540.0 | 12,375.7 | 12,596.6 | 12,376.7 |
+| B | 12,472.2 | 12,323.4 | 12,513.2 | 12,424.1 |
+| M | 11,529.4 | 1,346.8 | 11,848.2 | 11,591.8 |
+| N | 11,508.1 | 1,339.5 | 11,878.1 | 11,614.9 |
+| H | 11,643.1 | 1,352.3 | 11,828.4 | 11,636.5 |
+
+The H arm lost most of its throughput by the last window when
+holding the writer. After release, the last window stayed within 2%
+of the first. Both native arms show the same pattern. This agrees
+with the [PG17 horizon analysis](#progress-within-the-long-streams).
+
+In the combined run the account update delta in every cell equaled
+the raw transaction count. Together the 20 cells completed 14,536,038
+steady transactions. The table gives total updates and the median
+and range of per-cell HOT and new-page update shares. The pre-change
+held run lacks matching account counters. The figures describe the
+released profile and cannot apportion costs within the held run.
+
+| Arm | Total account updates | HOT % | New page % |
+| --- | ---: | ---: | ---: |
+| A | 3,004,360 | 99.52 (99.48–99.54) | 0.48 (0.46–0.52) |
+| B | 3,016,825 | 99.54 (99.54–99.55) | 0.46 (0.45–0.46) |
+| M | 2,827,072 | 99.08 (99.06–99.10) | 0.92 (0.90–0.94) |
+| N | 2,845,825 | 99.06 (99.04–99.08) | 0.94 (0.92–0.96) |
+| H | 2,841,956 | 99.53 (99.52–99.60) | 0.47 (0.40–0.48) |
+
+Role setup is separate from provisioning and transaction timing.
+The rows show the held, prompt core and combined studies in execution
+order, with durations in ms.
+
+| Series | A | B | M | N | H | H/A % | H/B % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Held | 4.93 (4.76–4.99) | 4.84 (4.69–4.92) | 4.79 (4.72–4.90) | 4.90 (4.86–4.94) | 4.85 (4.77–4.88) | -1.63 | +0.16 |
+| Prompt core | 4.93 (4.88–4.97) | 4.82 (4.81–5.05) | 4.83 (4.77–4.95) | 4.86 (4.75–4.95) | 4.86 (4.73–5.10) | -1.50 | +0.81 |
+| Combined | 4.94 (4.89–5.04) | 4.80 (4.79–4.81) | 4.92 (4.82–5.01) | 4.86 (4.71–4.92) | 4.83 (4.75–4.86) | -2.38 | +0.54 |
+
+### Execution checks and scope
+
+The previous runner rejected the combination of both policies. The
+original H smoke passed. The v5 H smoke and ECS negative suite passed.
+The latter rejected 18 invalid replay traces, seven invalid steady
+timing or log mutations, 16 forbidden fields on each pure arm and
+154 invalid mixed runs. Local synthetic counterexamples first showed
+nine false acceptances in a development version of the validator.
+The final validator rejected all nine and accepted the unchanged
+controls. The two repairs bind pure controls to their exact fields
+and require monotonic waits and wall time to agree across the two
+streams.
+
+The three comparisons used 60 distinct tenants. Both smoke runs
+and all measured cells had exactly the required PG17 release JUnit
+case with no skips. Offline replay reproduced the summaries, including
+all 30 held-writer failures. The checks also reproduced twelve
+historical results and the historical incomplete N4 rejection.
+The first ECS setup attempt lacked PG17 Git metadata. The working
+build used a full PG17 checkout and matched the pinned revision.
+PG14–16 sources used for header generation were archives without
+Git metadata. No other PG version was used for the server tests.
+
+The clean candidate passed Ruff formatting and lint, mypy, six guard
+driver tests, workflow path and shell checks, negative collection
+and JUnit checks, link checks, patch round trips and whitespace checks.
+The dedicated x64 release workflow includes combined smoke and
+negative tests. Hosted CI was not run. The earlier PG core, other
+LTAP suites and publication measurements were not rerun for this
+test-driver change.
+
+Independent review checked deployment and binary hashes, test
+selection, timings, the actual service build in each cell, the
+567 downloaded evidence files and the report tables. A separate
+calculation from raw logs confirmed the 250 directional comparisons
+and report overlaps. Including the short streams, the three runs
+completed 9,153,849, 200,000 and 14,736,038 transactions respectively.
+
+The joint profile qualifies the tested reporting query and workload
+when the test's own transaction ends after the short stream. The
+original long transaction pressure remains outside that envelope
+and failed again. Applications retain control of their transactions.
+Avoid leaving a diagnostic write open after the visibility check.
+For persistent pressure, inspect transaction age, backend XIDs and
+snapshot horizons together with WAL per commit and tail latency.
+Neither test establishes a maximum safe application transaction age.
+Keep the provider opt-in. The polling deadline detects late completion
+but cannot preempt blocked network I/O. Long application transactions,
+other query shapes, publication availability and production rollout
+remain open.

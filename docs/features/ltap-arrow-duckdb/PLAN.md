@@ -20,13 +20,13 @@ Leave local drafts and ltap2 alone. No push or deployment.
 | E1 | DONE | Engine worker. Private C/C++ report and installer, Arrow scan, V1 |
 | E2 | DONE | Test worker. SQL regression, paired ablation, CI and instructions, V1–2 after E1 |
 | E3 | DONE | Cache worker. Concurrent replay under DuckDB, tests and instructions, V3 after E1–2 |
-| E4 | REOPENED | Mixed worker. Replica-only setup and 60-second trials. Held-writer TP failed across all three read arms, V4 |
+| E4 | PARTIAL | Mixed worker. Replica-only setup and 60-second trials. Passed with the bounded fixture, Q4. Held-writer TP failed across all three read arms, V4 and Q3 |
 | E5 | DONE | Engine worker. Backend instance reuse and ABHU rotations, V1–2 |
-| E6 | REOPENED | Engine and workload workers. Deferred loading addressed the first barrier. Repeat gate failed in both four-block studies, V4 |
+| E6 | DONE for prompt retries | Engine and workload workers. Deferred loading addressed the first barrier. Earlier repeat failures remain in V4. Both prompt-retry comparisons passed in Q3 and Q4 |
 | B | PARTIAL | Publication worker. Passed B4, B8, B9 and B10 on both platforms. Method selection among the [outstanding gates](../ltap-incremental-publish/PLAN.md) remains open, V5 |
 | S1 | DONE | SQL worker. Independent admission and per-reader refresh checks, V6a |
 | S | PLANNED | SQL and resource workers. Expand admitted shapes and cost routing, multitable cache, types, quotas and concurrency after P0, V6 |
-| I | BLOCKED | Lead and independent verifier. Local integration checks complete. V4 gates remain open, V7 |
+| I | BLOCKED | Lead and independent verifier. Local integration checks complete. Held-writer V4 and Q3 failures remain open, V7 |
 
 Design 1 covers E1–3 and measurement. Re-review changes to admission,
 resource ownership and publication separately before implementing them.
@@ -47,3 +47,20 @@ rows and show each reader refreshing only changed groups before hits.
 A failure reopens the design. Concurrent portals do not prove parallel
 engine execution or a total memory bound. Gate both cases in the existing
 PG17 deferred suite and record the outcome separately from throughput.
+
+## P0 mixed workload follow-up
+
+USER LOCKED. Resolve the long-transaction interference, improve replay
+waiting and repeat mixed workload acceptance on the designated ECS.
+Keep the temporary branch and prior changes. No push or merge.
+DERIVED VERIFIED. The pre-change tree is 0713f7e0e95046aa5fc2e1cf4a3c3d962420b4eb.
+PG17.5 is pinned at 1e01fce. The provider and the SQL workload are
+unchanged. ARCHITECTURE ACCEPTED. See the
+[mixed workload RFC](../../rfcs/2026-12-22-ltap-mixed-qualification.md)
+and [matrix](VERIFICATION.md#p0-mixed-workload-requalification).
+
+| Work | State | Owner, dependencies and gates |
+| --- | --- | --- |
+| Q1 | DONE | Mixed worker after review, combined profile, evidence, negative checks and CI, Q1–2 |
+| Q2 | DONE with held-writer failure | Lead after Q1, serial fresh ECS acceptance, Q3–4 |
+| Q3 | DONE | Lead and independent verifier, cumulative checks and disposition, Q5 |
