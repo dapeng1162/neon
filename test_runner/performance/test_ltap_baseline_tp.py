@@ -17,12 +17,21 @@ from fixtures.pageserver.utils import wait_for_last_record_lsn
 from fixtures.utils import USE_LFC, query_scalar
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from fixtures.benchmark_fixture import NeonBenchmarker
     from fixtures.neon_fixtures import Endpoint, NeonEnv, PgBin
 
 CLIENTS = 4
 WARMUP = 250
 TRANSACTIONS = 2500  # per client
+# Named experiments only. Ordinary baseline calls retain the original settings.
+PRIMARY_LAYOUTS = {
+    "original": ("32MB", 100),
+    "buffers": ("256MB", 100),
+    "hot": ("256MB", 10),
+    "ff30": ("256MB", 30),
+}
 INGEST_COUNTERS = [
     "pageserver_wal_ingest_bytes_received_total",
     "pageserver_wal_ingest_records_committed_total",
@@ -80,6 +89,9 @@ def measure_tp(
     zenbenchmark: NeonBenchmarker,
     test_output_dir: Path,
     concurrent_reads: AbstractContextManager[None] | None = None,
+    *,
+    after_warmup: Callable[[], None] | None = None,
+    held_layout: str | None = None,
 ) -> None:
     """Run exactly the same transaction stream with or without a replica reader."""
     env = primary.env
@@ -91,13 +103,36 @@ def measure_tp(
             "current_setting('fsync'), pg_size_bytes(current_setting('neon.file_cache_size_limit')), "
             "current_setting('neon.tenant_id'), current_setting('neon.timeline_id')"
         )
-        assert cur.fetchone() == ("32MB", "on", "off", 0, str(tenant), str(timeline))
+        shared_buffers, fillfactor = PRIMARY_LAYOUTS[held_layout or "original"]
+        assert cur.fetchone() == (shared_buffers, "on", "off", 0, str(tenant), str(timeline))
         dsn = primary.connstr()
-        pg_bin.run_capture(["pgbench", "-i", "-s1", "-I", "dtGvp", dsn])
+        init = ["pgbench", "-i", "-s1", "-I", "dtGvp"]
+        if fillfactor != 100:
+            init.append(f"-F{fillfactor}")
+        pg_bin.run_capture([*init, dsn])
+        if held_layout:
+            # Inspect metadata before warmup. Do not read or prewarm the heap.
+            layout = query_scalar(
+                cur,
+                """
+                SELECT row_to_json(s) FROM (
+                    SELECT oid, reloptions, pg_relation_size(oid) AS heap_bytes,
+                           pg_indexes_size(oid) AS index_bytes,
+                           pg_size_bytes(current_setting('shared_buffers')) AS shared_buffers_bytes,
+                           pg_size_bytes(current_setting('neon.file_cache_size_limit')) AS lfc_bytes,
+                           current_setting('synchronous_commit') AS synchronous_commit,
+                           current_setting('fsync') AS fsync
+                      FROM pg_class WHERE oid = 'public.pgbench_accounts'::regclass
+                ) s""",
+            )
+            assert layout["reloptions"] == [f"fillfactor={fillfactor}"]
         cmd = ["pgbench", "-N", "-n", f"-c{CLIENTS}", "-j1", "--random-seed=42"]
         _check_run(pg_bin.run_capture([*cmd, f"-t{WARMUP}", dsn]), WARMUP)
         history = "SELECT count(*) FROM pgbench_history"
         assert query_scalar(cur, history) == CLIENTS * WARMUP
+
+        if after_warmup is not None:
+            after_warmup()
 
         # Explicit flush positions avoid forcing a checkpoint at either boundary.
         flush = "SELECT pg_current_wal_flush_lsn()"
@@ -147,4 +182,6 @@ def measure_tp(
         "counters": [before, after],
         "metrics": {name: measurement[0] for name, measurement in metrics.items()},
     }
+    if held_layout:
+        result.update(held_layout=held_layout, primary_layout=layout)
     (test_output_dir / "tp.json").write_text(json.dumps(result, indent=2) + "\n")

@@ -88,6 +88,59 @@ separately with the private `POSTGRES_DISTRIB_DIR`. After testing,
 discard the two temporary directories. No changes to the default
 installation, existing tenants or Poetry environment are required.
 
+### LTAP phase three
+
+Use a new private prefix on the [baseline build](#ltap-baseline).
+Keep the standard PG distribution selected for incremental publication.
+The guarded extension and the [previous prototype](#ltap-prototypes) have
+different routing policies and require separate installations. Run in a
+disposable environment without cloud credentials.
+
+```bash
+work=$(mktemp -d)
+./scripts/ltap_pg_duckdb.sh "$work/guard" --guard
+poetry run python -m pip install --only-binary=:all: --no-deps \
+  --target "$work/python" -r scripts/ltap-requirements.txt
+PYTHONPATH="$work/python" ./scripts/ltap_phase3.py --guard-prefix "$work/guard"
+PYTHONPATH="$work/python" ./scripts/ltap_phase3.py --suite boundary
+PYTHONPATH="$work/python" ./scripts/ltap_publish_mix.py --smoke
+POSTGRES_DISTRIB_DIR="$work/guard" ./scripts/ltap_engine_mix.py --smoke
+./scripts/ltap_pg_duckdb.sh "$work/replica" --replica
+POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_phase3.py --suite deferred
+POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_phase3.py --suite shared --guard-prefix "$work/guard"
+POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_engine_mix.py --deferred --smoke
+POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_engine_mix.py --deferred --steady --smoke
+./scripts/ltap_wrap.sh "$work/wrap"
+PYTHONPATH="$work/python" POSTGRES_DISTRIB_DIR="$work/wrap" \
+  ./scripts/ltap_phase3.py --suite wrap
+./scripts/ltap_object_store.sh "$work/storage"
+PYTHONPATH="$work/python" LTAP_WEED="$work/storage/weed" \
+  ./scripts/ltap_phase3.py --suite restart
+```
+
+Use `--suite guard --guard-prefix "$work/guard"` for guarded SQL alone or
+`--suite incremental` with the wheel directory on `PYTHONPATH` for the
+[physical publisher](regress/ltap-incremental.md) and [external reader](regress/ltap-iceberg.md).
+Each invocation checks the collected names and final JUnit outcomes in a
+fresh output directory. The dedicated CI step uses both suites, including
+a mixed guarded report and a serial comparison of publication costs.
+Run the [boundary workload](regress/ltap-boundary.md),
+[epoch crossing](regress/ltap-wrap.md) and
+[service restarts](regress/ltap-restart.md) separately as shown above.
+The [shared cache tests](regress/ltap-shared.md) need both the deferred
+replica and the guard installation. Separate drivers cover
+[retained versions](performance/README.md#retained-versions-and-page-reuse),
+[cross-session timing](performance/ltap-shared.md) and
+[publication under load](performance/ltap-coexist.md).
+These suites require different installations. The dedicated job
+also runs one incremental batch during the TP workload and a small
+[scan and column cache experiment](performance/README.md#ltap-scan-ablation)
+and the [online report ablation](performance/README.md#ltap-online-report-ablation)
+with negative replay checks. See
+the [performance protocol](performance/README.md#ltap-phase-three) for
+campaigns outside the functional gate. Stop the isolated endpoints before
+removing the private prefix.
+
 ### Test Organization
 
 Regression tests are in the 'regress' directory. They can be run in

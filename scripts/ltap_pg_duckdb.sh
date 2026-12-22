@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Build the optional plugin in a new PG17 prefix. Run from the repository root.
 set -euo pipefail
+if [[ $# != 1 && ! ( $# == 2 && ( ${2:-} == --guard || ${2:-} == --replica ) ) ]]; then
+    echo "usage: $0 new-prefix [--guard|--replica]" >&2
+    exit 2
+fi
 prefix=$(realpath -m "${1:?pass a new destination for POSTGRES_DISTRIB_DIR}")
 source_pg=$(realpath "${POSTGRES_DISTRIB_DIR:-pg_install}/v17")
 patch_file=$(realpath scripts/ltap_pg17.patch)
@@ -21,6 +25,12 @@ pg="$prefix/v17/bin/pg_config"
 lib=$("$pg" --pkglibdir)
 share=$("$pg" --sharedir)
 [[ $lib == "$prefix"/v17/* && $share == "$prefix"/v17/* ]]
+[[ $(realpath "$lib") == "$prefix"/v17/* && $(realpath "$share/extension") == "$prefix"/v17/* ]]
+# Do not inherit the other provider when copying an experimental prefix.
+rm -f "$lib"/ltap_{replica,engine_v1}.so
+if [[ ${2:-} == --replica ]]; then
+    rm -f "$lib/pg_duckdb.so" "$share/extension/pg_duckdb.control" "$share"/extension/pg_duckdb--*.sql
+fi
 grep -Fx '#define PG_VERSION_NUM 170005' "$("$pg" --includedir-server)/pg_config.h"
 
 fetch() {
@@ -44,11 +54,33 @@ tar xzf pg_duckdb-1.2.3.tar.gz
 cd pg_duckdb-1.2.3
 tar xzf ../duckdb-2.0.1.tar.gz -C third_party/duckdb --strip-components=1
 patch --fuzz=0 -p1 < "$patch_file"
+if [[ $# == 2 ]]; then
+    cp "${patch_file%/*}"/ltap_{guard.c,guard.h,report.c,cache.c,cache.h,batch.cpp,engine.cpp,engine.h} src/
+fi
+if [[ ${2:-} == --guard ]]; then
+    patch --fuzz=0 -p1 < "${patch_file%/*}/ltap_guard.patch"
+elif [[ ${2:-} == --replica ]]; then
+    cp "${patch_file%/*}/ltap_replica.c" src/
+fi
 # Use the matching shared library instead of building DuckDB and its
 # optional extensions or initializing Git submodules in the tarball.
 out=third_party/duckdb/build/release/src
 mkdir -p "$out"
 tar xzf "../$artifact" -C "$out" libduckdb.so
+if [[ ${2:-} == --replica ]]; then
+    # Compile only the PG provider, Arrow descriptors and synchronous engine.
+    # The preload has no DuckDB or pg_duckdb library dependency.
+    preload=(src/ltap_{replica,guard,report,cache,batch}.o)
+    engine=(src/ltap_engine.o src/pg/interrupts.o src/utility/signal_guard.o)
+    make -s -j"${LTAP_JOBS:-4}" -o .git/modules/third_party/duckdb/HEAD \
+        -o "$out/libduckdb.so" PG_CONFIG="$pg" PG_DUCKDB_VERSION=v1.2.3 COPT= \
+        PG_CPPFLAGS=-DLTAP_DEFERRED "${preload[@]}" "${engine[@]}"
+    "${CC:-cc}" -shared -o ltap_replica.so "${preload[@]}" -ldl
+    "${CXX:-c++}" -shared -o ltap_engine_v1.so "${engine[@]}" -L"$out" -lduckdb -pthread
+    install -m 755 ltap_replica.so ltap_engine_v1.so "$out/libduckdb.so" "$lib/"
+    sha256sum "$lib"/{ltap_replica,ltap_engine_v1,libduckdb}.so
+    exit 0
+fi
 # Keep PGXS and upstream C++ flags. Clear the Neon CI warning policy
 # only for this third-party build, including its vendored PostgreSQL C.
 make -s -j"${LTAP_JOBS:-4}" -o .git/modules/third_party/duckdb/HEAD \

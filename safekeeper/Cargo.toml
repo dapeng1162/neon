@@ -1,5 +1,6 @@
 [package]
 name = "safekeeper"
+default-run = "safekeeper"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
@@ -89,3 +90,7 @@ tracing-subscriber = { workspace = true, features = ["json"] }
 name = "receive_wal"
 harness = false
 required-features = ["benchmarking"]
+
+[[bin]]
+name = "ltap_wal"
+required-features = ["testing"]

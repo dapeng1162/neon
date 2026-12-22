@@ -62,10 +62,189 @@ Compute. The results characterize this topology only.
   replay makes that distinction observable. The probe and its timing
   counterexamples are reusable when an external reader becomes available.
 
+## Phase three experiments
+
+The [guarded adapter](rfcs/2026-12-21-ltap-query-acceleration.md)
+retains the native PG plan for a single bounded integer report. Only a
+matching read replica can select accelerated scans. PG performs permission
+checks. Unsupported shapes keep native execution. An error once execution
+has started propagates to the client. The separate installation preserves
+the earlier prototype as a control.
+
+The [physical experiment](rfcs/2026-12-21-ltap-incremental-publish.md)
+registers the source once and tracks outstanding transactions in the
+Iceberg snapshot. A testing-only helper reads committed physical WAL.
+A Static Compute reads affected page groups at the selected cut. A
+separate DuckDB process resolves the table through the REST catalog.
+The [setup and tests](../test_runner/README.md#ltap-phase-three) include
+single-cut, two-cut, full-copy and logical-decoding controls.
+
+The [guarded comparison](features/ltap-query-acceleration/VERIFICATION.md#core-campaign)
+found faster bounded reports but failed the startup and first replay
+checks. The [publication comparison](features/ltap-incremental-publish/VERIFICATION.md#final-local-pg17-run)
+met the deadline on the tested stream and found write amplification on
+sparse updates. Both experiments remain opt-in. The [new comparison](features/ltap-arrow-duckdb/VERIFICATION.md#c2-results-and-candidate)
+selects a physical candidate for further testing with 32 pages per group
+and up to 1024 rows per Parquet row group. The eight-page reference
+remains available. Production qualification is open.
+
+The [scan ablation](features/ltap-scan-ablation/PLAN.md) compares the
+same replica with two LFC sizes, a preaggregated SQL control, and separate
+snapshot-local Arrow and DuckDB representations. These cached images
+are confined to the test driver and cannot serve application statements.
+
+The [replica report experiment](rfcs/2026-12-21-ltap-replica-cache.md)
+runs the original guarded SELECT directly in PG. Its optional executor
+reduces the join to one product per output group. A backend can reuse
+two Arrow fact columns and rebuild only the groups touched by replay.
+Weights are always read under the same PG snapshot. C reuse requires a
+clean transaction horizon. Uncertain snapshots use streaming aggregation,
+so sustained writes can eliminate cache hits. The
+[operating conditions](../test_runner/regress/ltap-guard.md#replica-report-modes)
+and [measurements](features/ltap-replica-cache/VERIFICATION.md)
+apply only to the private PG17.5 installation.
+
+The [Arrow and DuckDB provider](rfcs/2026-12-21-ltap-arrow-duckdb.md)
+submits either the original bounded join or the reduced expression to
+DuckDB over PG-owned Arrow streams. By default each connection owns its cache. A
+clean snapshot can publish a new baseline. During replay, a statement
+can borrow unchanged batches and replace the others privately until the
+next clean frontier. A lost interval requires bypass or full replacement.
+The [standalone provider](../test_runner/regress/ltap-guard.md#deferred-duckdb-loading)
+uses a separate replica installation. It needs no writer-side preload
+or SQL extension. It loads DuckDB on the first authorized execution and
+checks the original PG table and column permissions before each fetch.
+The [ablation and mixed results](features/ltap-arrow-duckdb/VERIFICATION.md)
+separate that cost from replay and subsequent scans. Backend-local
+engine reuse remains experimental. The default installation and report
+mode remain unchanged.
+
+The optional [shared Arrow cache](../test_runner/regress/ltap-shared.md)
+keeps one replica-wide image keyed by the effective user, authority,
+source and catalog identity. Set `ltap.shared_groups` at startup in
+the deferred provider. A value of zero preserves private caches.
+An eligible replacement can evict the previous image. The reader
+checks page history and the snapshot, then copies proven clean groups
+under a generation check. If the copy races with replacement,
+the reader scans with PG visibility. Sharing disables retention of
+private images and idle DuckDB instances. Budget separately for active
+copies, engine work memory, PG results and temporary files. See the
+[cross-session comparison](../test_runner/performance/ltap-shared.md).
+
+The [mixed workload requalification](features/ltap-arrow-duckdb/VERIFICATION.md#p0-mixed-workload-requalification)
+passed when the probe released its own writer after testing pending
+visibility. Holding it through sustained writes exceeded the primary
+performance limits on native and accelerated replicas alike. The
+probe never changes application transaction lifetimes.
+
+The [incremental publisher](../test_runner/regress/ltap-incremental.md)
+revalidates a branch against its registered physical timeline and stops
+if the stored parent has fallen behind the applied GC cutoff.
+A new source requires a fresh registration and a new table UUID.
+The [restart test](../test_runner/regress/ltap-restart.md) uses
+independent local services to exercise recovery after process loss.
+The [boundary test](../test_runner/regress/ltap-boundary.md) measures
+each commit through a fresh external query, including staged failure
+and retry. A 30-second limit applies to the measured workload.
+
+The [publication and joint workloads](../test_runner/performance/ltap-coexist.md)
+measure the cost of advancing the external table while the primary
+serves updates. The joint workload uses separate accounting, report
+and publication relations on one timeline. See the [joint results](features/ltap-arrow-duckdb/VERIFICATION.md#c4-results)
+for the eight-page publisher with a private report session. The PG and
+Iceberg snapshots give no cross-table consistency guarantee.
+
+## Sustained writes with a long transaction
+
+**Open capacity issue.** Sustained writes with a low XID exceeded
+the throughput limit in the 16-client test. See the
+[C1 reproduction and exit criteria](features/ltap-arrow-duckdb/PLAN.md#open-issue-c1-for-sustained-writes-with-a-low-xid)
+before sizing a deployment or setting a transaction age policy.
+
+The [open writer experiment](features/ltap-arrow-duckdb/VERIFICATION.md#open-writer-on-the-primary)
+keeps the original same-database transaction open through the full
+minute. The [driver](../test_runner/performance/README.md) can vary
+the primary's shared buffer budget and initial heap fillfactor while
+retaining the replica settings and the transaction stream. These are
+deployment choices for a fixed working set. LTAP never changes the
+primary's settings or cancels an application transaction.
+
+For the 100,000-account fixture, start with the explicit `ff30`
+experiment on a fresh tenant. Its primary uses 256 MiB shared buffers
+and pgbench initializes tables with fillfactor 30. The account heap
+starts at 43.41 MiB instead of 12.81 MiB. This combination met the
+mixed workload limits with four clients and 60 seconds of sustained
+writes. The original 32 MiB primary ran out of buffer space for the
+working set, and the larger `hot` layout missed the WAL byte rate
+requirement. Results depend on write rate, initial layout, row width
+and retention time. The fixture uses synchronous commit with fsync
+disabled. Recheck with the intended durability and concurrency settings
+before choosing an application configuration.
+
+The [retention diagnostic](../test_runner/performance/README.md#retained-versions-and-page-reuse)
+keeps the writer open for 30 minutes with 16 clients. It measures the
+heap and index footprint during writes and checks whether subsequent
+updates use space recovered by VACUUM. A successful cleanup can leave
+the file size unchanged. The [256 MiB trial](features/ltap-arrow-duckdb/VERIFICATION.md#c1-default-profile)
+completed cleanup but failed throughput. The [16 GiB diagnostics](features/ltap-arrow-duckdb/VERIFICATION.md#final-large-buffer-reproduction)
+also failed qualification. Do not infer a safe transaction lifetime
+from the 60-second profile.
+
+### Diagnosing retained versions
+
+On the primary, inspect the XID and snapshot horizons together. An
+idle transaction with an assigned XID can limit cleanup even when
+`backend_xmin` is null. In PG17, use a monitoring role with visibility
+into the relevant sessions. The following read-only observations are
+specific to one database and use the example account table.
+
+```sql
+SELECT pid, state, clock_timestamp() - xact_start AS transaction_age,
+       backend_xid, backend_xmin
+  FROM pg_stat_activity
+ WHERE datname = current_database() AND pid <> pg_backend_pid()
+   AND (backend_xid IS NOT NULL OR backend_xmin IS NOT NULL)
+ ORDER BY xact_start NULLS LAST;
+
+SELECT s.relid, s.n_tup_upd, s.n_tup_hot_upd, s.n_tup_newpage_upd,
+       s.n_dead_tup, pg_relation_size(s.relid) AS heap_bytes,
+       pg_indexes_size(s.relid) AS index_bytes,
+       i.heap_blks_read, i.heap_blks_hit, i.idx_blks_read, i.idx_blks_hit
+  FROM pg_stat_user_tables s JOIN pg_statio_user_tables i USING (relid)
+ WHERE s.relid = 'public.pgbench_accounts'::regclass;
+
+SELECT metric, value
+  FROM neon_perf_counters
+ WHERE metric IN ('getpage_sync_requests_total', 'getpage_prefetch_requests_total',
+                  'getpage_wait_seconds_count', 'getpage_wait_seconds_sum');
+```
+
+The last query requires the Neon extension. Repeat in fresh statements
+around a representative interval on the same endpoint and relation.
+Discard intervals with a counter reset, restart or relation replacement.
+Use update deltas for HOT and cross-page fractions. Compare heap misses
+and synchronous fetches per completed transaction as the heap and
+indexes grow. Block reads can hit another cache. Neon counters include
+other relations and workers, and the accumulated wait across backends
+can exceed wall time. Dead tuples are estimates. Check replication slots
+and prepared transactions separately when the session list appears clear.
+
+Reserve memory for concurrent work, indexes and history before increasing
+shared buffers. Size for retained versions at the intended write rate
+and maximum expected retention interval, then test tail latency near
+that boundary. A larger buffer pool requires a primary restart. Lower
+fillfactor reserves room on newly filled pages and can avoid index work
+for updates that qualify for HOT. It can also enlarge the initial
+relation and make scans more expensive. Changing the option on an existing
+table does not redistribute stored rows. Reverting an option does not
+compact them either. Rehearse layout changes on a copy. For the scratch
+experiment, discard the tenant and omit the layout flag to return to
+the previous profiles.
+
 ## Qualification boundary
 
 The [initial architecture](rfcs/2026-12-18-ltap-baseline.md) defines the
 online experiment. The prototypes do not implement a primary freshness
-contract, general SQL routing, incremental publication, object reclamation
+contract, general SQL routing, automatic failover, object reclamation
 or a production availability guarantee. See the [baseline evidence](features/ltap-baseline/VERIFICATION.md)
 for the original controls.

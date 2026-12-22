@@ -423,7 +423,7 @@ jobs:
           PAGESERVER_VIRTUAL_FILE_IO_ENGINE: tokio-epoll-uring
           TEST_OUTPUT: /tmp/test_output
         run: |
-          # The preceding regression action uses AWS. This step uses only Moto.
+          # The preceding action uses AWS. Keep all LTAP services on loopback.
           unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION
           poetry run python scripts/test_ltap_campaign.py
           work=$(mktemp -d)
@@ -433,6 +433,122 @@ jobs:
             --target "$work/python" -r scripts/ltap-requirements.txt
           PYTHONPATH="$work/python" POSTGRES_DISTRIB_DIR="$work/pg_install" \
             ./scripts/ltap_prototypes.py
+
+      - name: Test LTAP guarded SQL and incremental publication
+        if: |
+          inputs.arch == 'x64' && inputs.build-type == 'release' &&
+          matrix.pg_version == 'v17' && matrix.lfc_state == 'without-lfc' &&
+          inputs.sanitizers == 'disabled' && inputs.test-selection == ''
+        timeout-minutes: 30
+        env:
+          NEON_BIN: /tmp/neon/bin
+          POSTGRES_DISTRIB_DIR: /tmp/neon/pg_install
+          PAGESERVER_VIRTUAL_FILE_IO_ENGINE: tokio-epoll-uring
+          TEST_OUTPUT: /tmp/test_output
+        run: |
+          # The preceding action uses AWS. Keep all LTAP services on loopback.
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION
+          poetry run python scripts/test_ltap_guard_mix.py
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          ./scripts/ltap_pg_duckdb.sh "$work/guard" --guard
+          poetry run python -m pip install --only-binary=:all: --no-deps \
+            --target "$work/python" -r scripts/ltap-requirements.txt
+          PYTHONPATH="$work/python" \
+            ./scripts/ltap_phase3.py --guard-prefix "$work/guard"
+          PYTHONPATH="$work/python" ./scripts/ltap_phase3.py --suite boundary
+          PYTHONPATH="$work/python" ./scripts/ltap_publish_mix.py --smoke
+          # Keep the unmodified samples available to the negative checks.
+          scan=$(mktemp -d "$TEST_OUTPUT"/ltap-scan.XXXXXXXX)
+          PYTHONPATH="$work/python" POSTGRES_DISTRIB_DIR="$work/guard" TEST_OUTPUT="$scan" \
+            ./scripts/ltap_scan.py --smoke
+          poetry run python scripts/test_ltap_scan.py "$scan"/scan-*
+          cache=$(mktemp -d "$TEST_OUTPUT"/ltap-cache.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/guard" TEST_OUTPUT="$cache" \
+            ./scripts/ltap_cache.py --smoke
+          poetry run python scripts/test_ltap_cache_replay.py "$cache"/cache-*
+          reuse=$(mktemp -d "$TEST_OUTPUT"/ltap-reuse.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/guard" TEST_OUTPUT="$reuse" \
+            ./scripts/ltap_cache.py --reuse --smoke
+          poetry run python scripts/test_ltap_cache_replay.py --reuse "$reuse"/cache-*
+          mix=$(mktemp -d "$TEST_OUTPUT"/ltap-engine.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/guard" TEST_OUTPUT="$mix" \
+            ./scripts/ltap_engine_mix.py --smoke
+          poetry run python scripts/test_ltap_engine_mix.py "$mix"/engine-mix-*
+          ./scripts/ltap_pg_duckdb.sh "$work/replica" --replica
+          POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_phase3.py --suite deferred
+          POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_phase3.py --suite shared --guard-prefix "$work/guard"
+          deferred=$(mktemp -d "$TEST_OUTPUT"/ltap-deferred.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$deferred" \
+            ./scripts/ltap_engine_mix.py --deferred --smoke
+          poetry run python scripts/test_ltap_engine_mix.py --deferred "$deferred"/engine-mix-*
+          steady=$(mktemp -d "$TEST_OUTPUT"/ltap-steady.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$steady" \
+            ./scripts/ltap_engine_mix.py --deferred --steady --smoke
+          poetry run python scripts/test_ltap_engine_mix.py --deferred --steady "$steady"/engine-mix-*
+          prompt=$(mktemp -d "$TEST_OUTPUT"/ltap-prompt.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$prompt" \
+            ./scripts/ltap_engine_mix.py --deferred --prompt-retry --smoke
+          poetry run python scripts/test_ltap_engine_mix.py --deferred --prompt-retry "$prompt"/engine-mix-*
+          released=$(mktemp -d "$TEST_OUTPUT"/ltap-release.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$released" \
+            ./scripts/ltap_engine_mix.py --deferred --steady --release-writer --smoke
+          poetry run python scripts/test_ltap_engine_mix.py --deferred --steady --release-writer "$released"/engine-mix-*
+          qualified=$(mktemp -d "$TEST_OUTPUT"/ltap-qualified.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$qualified" \
+            ./scripts/ltap_engine_mix.py --deferred --steady --prompt-retry --release-writer --smoke
+          poetry run python scripts/test_ltap_engine_mix.py --deferred --steady --prompt-retry --release-writer "$qualified"/engine-mix-*
+          held=$(mktemp -d "$TEST_OUTPUT"/ltap-held.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$held" \
+            ./scripts/ltap_engine_mix.py --deferred --steady --prompt-retry --held-layout hot --smoke
+          poetry run python scripts/test_ltap_engine_mix.py --deferred --steady --prompt-retry --held-layout hot "$held"/engine-mix-*
+          ff30=$(mktemp -d "$TEST_OUTPUT"/ltap-ff30.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$ff30" \
+            ./scripts/ltap_engine_mix.py --deferred --steady --prompt-retry --held-layout ff30 --smoke
+          poetry run python scripts/test_ltap_engine_mix.py --deferred --steady --prompt-retry --held-layout ff30 "$ff30"/engine-mix-*
+          ./scripts/ltap_wrap.sh "$work/wrap"
+          PYTHONPATH="$work/python" POSTGRES_DISTRIB_DIR="$work/wrap" \
+            ./scripts/ltap_phase3.py --suite wrap
+          ./scripts/ltap_object_store.sh "$work/storage"
+          PYTHONPATH="$work/python" LTAP_WEED="$work/storage/weed" \
+            ./scripts/ltap_phase3.py --suite restart
+
+      - name: Test LTAP capacity, publication and shared Arrow under load
+        if: |
+          inputs.arch == 'x64' && inputs.build-type == 'release' &&
+          matrix.pg_version == 'v17' && matrix.lfc_state == 'without-lfc' &&
+          inputs.sanitizers == 'disabled' && inputs.test-selection == ''
+        timeout-minutes: 20
+        env:
+          NEON_BIN: /tmp/neon/bin
+          POSTGRES_DISTRIB_DIR: /tmp/neon/pg_install
+          PAGESERVER_VIRTUAL_FILE_IO_ENGINE: tokio-epoll-uring
+          TEST_OUTPUT: /tmp/test_output
+        run: |
+          set -euo pipefail
+          mkdir -p "$TEST_OUTPUT"
+          # Keep all test services on loopback and isolate this replica installation.
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          poetry run python -m pip install --only-binary=:all: --no-deps \
+            --target "$work/python" -r scripts/ltap-requirements.txt
+          ./scripts/ltap_pg_duckdb.sh "$work/replica" --replica
+          capacity=$(mktemp -d "$TEST_OUTPUT"/ltap-capacity.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$capacity" \
+            ./scripts/ltap_capacity.py --smoke
+          poetry run python scripts/test_ltap_capacity.py "$capacity"/capacity-*
+          coexist=$(mktemp -d "$TEST_OUTPUT"/ltap-coexist.XXXXXXXX)
+          PYTHONPATH="$work/python" TEST_OUTPUT="$coexist" poetry run python scripts/ltap_coexist.py --smoke
+          PYTHONPATH="$work/python" poetry run python scripts/test_ltap_coexist.py "$coexist"/coexist-*
+          shared=$(mktemp -d "$TEST_OUTPUT"/ltap-shared.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$shared" \
+            ./scripts/ltap_shared.py --smoke
+          poetry run python scripts/test_ltap_shared_replay.py "$shared"/shared-*
+          joint=$(mktemp -d "$TEST_OUTPUT"/ltap-joint.XXXXXXXX)
+          PYTHONPATH="$work/python" POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$joint" \
+            poetry run python scripts/ltap_coexist.py --joint --smoke
+          poetry run python scripts/test_ltap_coexist.py --joint "$joint"/coexist-*
 
       # Temporary disable this step until we figure out why it's so flaky
       # Ref https://github.com/neondatabase/neon/issues/4540

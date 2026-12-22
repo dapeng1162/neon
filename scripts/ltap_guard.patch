@@ -1,0 +1,134 @@
+--- a/src/pgduckdb_hooks.cpp
++++ b/src/pgduckdb_hooks.cpp
+@@ -11,0 +12 @@
++#include "ltap_guard.h"
+@@ -31,0 +33 @@
++#include "pgduckdb/pgduckdb_userdata_cache.hpp"
+@@ -274,13 +276,8 @@
+-	if (pgduckdb::IsExtensionRegistered()) {
+-		if (pgduckdb::NeedsDuckdbExecution(parse)) {
+-			pgduckdb::TriggerActivity();
+-			pgduckdb::IsAllowedStatement(parse, true);
+-
+-			return DuckdbPlanNode(parse, cursor_options, true);
+-		} else if (pgduckdb::ShouldTryToUseDuckdbExecution(parse)) {
+-			pgduckdb::TriggerActivity();
+-			PlannedStmt *duckdbPlan = DuckdbPlanNode(parse, cursor_options, false);
+-			if (duckdbPlan) {
+-				return duckdbPlan;
+-			}
+-			/* If we can't create a plan, we'll fall back to Postgres */
++	bool registered = pgduckdb::IsExtensionRegistered();
++	if (registered || ltap_replica_reports) {
++		if (registered && pgduckdb::NeedsDuckdbExecution(parse)) {
++			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++			                errmsg("DuckDB-only statements are disabled in the LTAP installation")));
++		}
++		if (Query *candidate = ltap_candidate(parse, cursor_options)) {
++			return ltap_wrap(prev_planner_hook(parse, query_string, cursor_options, bound_params), candidate);
+@@ -288 +285 @@
+-		if (parse->commandType != CMD_SELECT && !pgduckdb::pg::AllowWrites()) {
++		if (registered && parse->commandType != CMD_SELECT && !pgduckdb::pg::AllowWrites()) {
+@@ -421,0 +419,29 @@
++static bool
++LtapAllowed(bool registered, Oid &role) {
++	using namespace pgduckdb;
++	if (ltap_replica_reports) {
++		if (registered) {
++			return false;
++		}
++		role = ltap_replica_role(duckdb_postgres_role);
++		if (!OidIsValid(role)) {
++			return false;
++		}
++	} else if (!registered || !IsDuckdbExecutionAllowed() || IsMotherDuckEnabled()) {
++		return false;
++	}
++	return !duckdb_enable_external_access && !duckdb_autoinstall_known_extensions &&
++	       !duckdb_allow_unsigned_extensions && !duckdb_allow_community_extensions &&
++	       !*duckdb_allowed_directories && !duckdb_autoload_known_extensions &&
++	       duckdb_threads > 0 && duckdb_threads <= 4 && duckdb_maximum_memory > 0 &&
++	       duckdb_maximum_memory <= 512 && strcmp(duckdb_max_temp_directory_size, "64MB") == 0 &&
++	       duckdb_async_threads == 0 && duckdb_max_workers_per_postgres_scan == 0 &&
++	       duckdb_threads_for_postgres_scan <= 4;
++}
++
++extern "C" bool
++ltap_report_allowed(Oid role) {
++	Oid current = InvalidOid;
++	return LtapAllowed(pgduckdb::IsExtensionRegistered(), current) && current == role;
++}
++
+@@ -424,2 +450,7 @@
+-	pgduckdb::executor_nest_level++;
+-	if (!pgduckdb::IsExtensionRegistered()) {
++	using namespace pgduckdb;
++	bool registered = IsExtensionRegistered();
++	Oid role = InvalidOid;
++	bool allowed = ltap_wrapped(queryDesc) && executor_nest_level == 0 && LtapAllowed(registered, role);
++	ltap_choose(queryDesc, eflags, allowed, role, &duckdb_scan_scan_methods);
++	executor_nest_level++;
++	if (!registered) {
+@@ -458,0 +490 @@
++	ltap_release(queryDesc->plannedstmt, &duckdb_scan_scan_methods);
+@@ -600 +632,2 @@
+-	DuckdbInitUtilityHook();
++	/* Leave COPY and utility commands in PostgreSQL. */
++	ltap_init();
+--- a/src/pgduckdb_node.cpp
++++ b/src/pgduckdb_node.cpp
+@@ -8,0 +9 @@
++#include "pgduckdb/pgduckdb_metadata_cache.hpp"
+@@ -17,0 +19,2 @@
++#include "ltap_guard.h"
++#include "utils/guc.h"
+@@ -235 +238,12 @@
+-	InvokeCPPFunc(Duckdb_BeginCustomScan_Cpp, cscanstate, estate, eflags);
++	ltap_binding = true;
++	PG_TRY();
++	{
++		InvokeCPPFunc(Duckdb_BeginCustomScan_Cpp, cscanstate, estate, eflags);
++		if (strcmp(GetConfigOption("duckdb.log_pg_explain", false, false), "on") == 0)
++			elog(NOTICE, "LTAP bound report");
++	}
++	PG_FINALLY();
++	{
++		ltap_binding = false;
++	}
++	PG_END_TRY();
+@@ -471,0 +486,2 @@
++		} else if (ltap_fail_after_row) {
++			throw duckdb::InvalidInputException("LTAP injected error after one row");
+@@ -535,0 +552 @@
++	ltap_recheck(node, pgduckdb::IsExtensionRegistered() && pgduckdb::IsDuckdbExecutionAllowed());
+--- a/src/pgduckdb_metadata_cache.cpp
++++ b/src/pgduckdb_metadata_cache.cpp
+@@ -4,0 +5 @@
++#include "ltap_guard.h"
+@@ -528,0 +530,4 @@
++	if (!ltap_binding) {
++		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
++		                errmsg("direct DuckDB execution is disabled in the LTAP installation")));
++	}
+--- a/src/scan/postgres_table_reader.cpp
++++ b/src/scan/postgres_table_reader.cpp
+@@ -11,0 +12,3 @@
++#include "../ltap_guard.h"
++#include "utils/fmgrprotos.h"
++#include "miscadmin.h"
+@@ -116,0 +120,7 @@
++	}
++
++	if (ltap_pause_after_scan) {
++		DirectFunctionCall1(pg_advisory_xact_lock_int8, Int64GetDatum(331102));
++		/* DuckDB normally polls for a pending cancel outside the PG callback. */
++		for (int i = 0; i < 500 && !QueryCancelPending && !ProcDiePending; i++)
++			pg_usleep(10000);
+--- a/src/pgduckdb_guc.cpp
++++ b/src/pgduckdb_guc.cpp
+@@ -182 +182 @@
+-	                     &duckdb_threads_for_postgres_scan, 1, MAX_PARALLEL_WORKER_LIMIT);
++	                     &duckdb_threads_for_postgres_scan, 1, MAX_PARALLEL_WORKER_LIMIT, PGC_SUSET);
+@@ -185 +185 @@
+-	                     &duckdb_max_workers_per_postgres_scan, 0, MAX_PARALLEL_WORKER_LIMIT);
++	                     &duckdb_max_workers_per_postgres_scan, 0, MAX_PARALLEL_WORKER_LIMIT, PGC_SUSET);
