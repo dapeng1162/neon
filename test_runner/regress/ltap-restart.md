@@ -32,3 +32,16 @@ All services are local. The three Safekeepers and the writer use sync
 writes. This test covers process death and leaves power failure,
 disk loss and remote service failover unqualified. Discard the test
 directory and tool installation after the processes have stopped.
+
+The suite runs two independent profiles. The original eight-page
+group uses the default 128-row cap. A 32-page group starts with
+`Publisher(..., batch_rows=1024)`. Only the integers 128 and 1024
+are accepted. This option bounds temporary Arrow batches while
+encoding an already materialized page group. It leaves the streaming
+export limit and the source registration unchanged. The regression
+reads the actual Parquet footers, verifies a byte-for-byte handoff
+copy across both process restarts and resumes with the default
+128-row writer. Only the group containing the resolved update is
+re-encoded. The same snapshot can contain both row group sizes.
+Changing the number of heap pages per group still needs a new
+registration and destination.

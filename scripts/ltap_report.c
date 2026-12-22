@@ -317,6 +317,12 @@ run_engine(ReportState *state, Query *query, Snapshot snapshot, Accumulator *acc
     bool reuse = state->mode == DUCK_REUSE;
     bool partial = state->mode == DUCK_DELTA || reuse;
     LtapResult result = {0};
+#ifdef LTAP_DEFERRED
+    /* A startup-wide reservation must not accumulate idle per-session
+     * engines, even for a previously prepared duck_reuse portal. */
+    if (ltap_shared_enabled())
+        reuse = false;
+#endif
     if (reuse)
         register_cleanup();
     MemoryContext portal = CurrentMemoryContext;
@@ -327,7 +333,7 @@ run_engine(ReportState *state, Query *query, Snapshot snapshot, Accumulator *acc
     collect_heap(&weights, rel, snapshot, 0);
     table_close(rel, NoLock);
     rel = table_open(linitial_node(RangeTblEntry, query->rtable)->relid, NoLock);
-    if (!ltap_cached_scan(rel, snapshot, partial, partial,
+    if (!ltap_cached_scan(rel, snapshot, state->role, partial, partial,
                           collect_batch, &facts, stats))
         collect_heap(&facts, rel, snapshot, 1);
     table_close(rel, NoLock);
@@ -387,7 +393,7 @@ run_control(ReportState *state, Query *query, Snapshot snapshot,
 
     Relation fact = table_open(linitial_node(RangeTblEntry, query->rtable)->relid, NoLock);
     bool cached = state->mode == ARROW || state->mode == DELTA;
-    if (!cached || !ltap_cached_scan(fact, snapshot, state->mode == DELTA, false,
+    if (!cached || !ltap_cached_scan(fact, snapshot, state->role, state->mode == DELTA, false,
                                      consume_batch, acc, stats))
     {
         if (cached)
@@ -435,6 +441,11 @@ run_report(ReportState *state)
         run_control(state, query, estate->es_snapshot, &acc, &stats);
     if (ltap_pause_after_scan)
         DirectFunctionCall1(pg_advisory_xact_lock_int8, Int64GetDatum(331102));
+#ifdef LTAP_DEFERRED
+    if (trace && ltap_shared_enabled())
+        elog(NOTICE, "LTAP shared generation=" UINT64_FORMAT " saved=%d evicted=%d",
+             stats.generation, stats.saved, stats.evicted);
+#endif
     if (trace)
         elog(NOTICE, "LTAP report mode=%s action=%s groups=%d refreshed=%d batches=%d "
              "max_batch=%d events=%d facts=%d products=%d",

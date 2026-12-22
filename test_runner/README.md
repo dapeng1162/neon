@@ -107,6 +107,7 @@ PYTHONPATH="$work/python" ./scripts/ltap_publish_mix.py --smoke
 POSTGRES_DISTRIB_DIR="$work/guard" ./scripts/ltap_engine_mix.py --smoke
 ./scripts/ltap_pg_duckdb.sh "$work/replica" --replica
 POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_phase3.py --suite deferred
+POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_phase3.py --suite shared --guard-prefix "$work/guard"
 POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_engine_mix.py --deferred --smoke
 POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_engine_mix.py --deferred --steady --smoke
 ./scripts/ltap_wrap.sh "$work/wrap"
@@ -126,6 +127,11 @@ a mixed guarded report and a serial comparison of publication costs.
 Run the [boundary workload](regress/ltap-boundary.md),
 [epoch crossing](regress/ltap-wrap.md) and
 [service restarts](regress/ltap-restart.md) separately as shown above.
+The [shared cache tests](regress/ltap-shared.md) need both the deferred
+replica and the guard installation. Separate drivers cover
+[retained versions](performance/README.md#retained-versions-and-page-reuse),
+[cross-session timing](performance/ltap-shared.md) and
+[publication under load](performance/ltap-coexist.md).
 These suites require different installations. The dedicated job
 also runs one incremental batch during the TP workload and a small
 [scan and column cache experiment](performance/README.md#ltap-scan-ablation)

@@ -83,7 +83,10 @@ The [guarded comparison](features/ltap-query-acceleration/VERIFICATION.md#core-c
 found faster bounded reports but failed the startup and first replay
 checks. The [publication comparison](features/ltap-incremental-publish/VERIFICATION.md#final-local-pg17-run)
 met the deadline on the tested stream and found write amplification on
-sparse updates. Both experiments remain opt-in. The publication method remains open.
+sparse updates. Both experiments remain opt-in. The [new comparison](features/ltap-arrow-duckdb/VERIFICATION.md#c2-results-and-candidate)
+selects a physical candidate for further testing with 32 pages per group
+and up to 1024 rows per Parquet row group. The eight-page reference
+remains available. Production qualification is open.
 
 The [scan ablation](features/ltap-scan-ablation/PLAN.md) compares the
 same replica with two LFC sizes, a preaggregated SQL control, and separate
@@ -103,7 +106,7 @@ apply only to the private PG17.5 installation.
 
 The [Arrow and DuckDB provider](rfcs/2026-12-21-ltap-arrow-duckdb.md)
 submits either the original bounded join or the reduced expression to
-DuckDB over PG-owned Arrow streams. Each connection owns its cache. A
+DuckDB over PG-owned Arrow streams. By default each connection owns its cache. A
 clean snapshot can publish a new baseline. During replay, a statement
 can borrow unchanged batches and replace the others privately until the
 next clean frontier. A lost interval requires bypass or full replacement.
@@ -115,6 +118,18 @@ The [ablation and mixed results](features/ltap-arrow-duckdb/VERIFICATION.md)
 separate that cost from replay and subsequent scans. Backend-local
 engine reuse remains experimental. The default installation and report
 mode remain unchanged.
+
+The optional [shared Arrow cache](../test_runner/regress/ltap-shared.md)
+keeps one replica-wide image keyed by the effective user, authority,
+source and catalog identity. Set `ltap.shared_groups` at startup in
+the deferred provider. A value of zero preserves private caches.
+An eligible replacement can evict the previous image. The reader
+checks page history and the snapshot, then copies proven clean groups
+under a generation check. If the copy races with replacement,
+the reader scans with PG visibility. Sharing disables retention of
+private images and idle DuckDB instances. Budget separately for active
+copies, engine work memory, PG results and temporary files. See the
+[cross-session comparison](../test_runner/performance/ltap-shared.md).
 
 The [mixed workload requalification](features/ltap-arrow-duckdb/VERIFICATION.md#p0-mixed-workload-requalification)
 passed when the probe released its own writer after testing pending
@@ -131,6 +146,13 @@ independent local services to exercise recovery after process loss.
 The [boundary test](../test_runner/regress/ltap-boundary.md) measures
 each commit through a fresh external query, including staged failure
 and retry. A 30-second limit applies to the measured workload.
+
+The [publication and joint workloads](../test_runner/performance/ltap-coexist.md)
+measure the cost of advancing the external table while the primary
+serves updates. The joint workload uses separate accounting, report
+and publication relations on one timeline. See the [joint results](features/ltap-arrow-duckdb/VERIFICATION.md#c4-results)
+for the eight-page publisher with a private report session. The PG and
+Iceberg snapshots give no cross-table consistency guarantee.
 
 ## Sustained writes with a long transaction
 
@@ -153,6 +175,15 @@ requirement. Results depend on write rate, initial layout, row width
 and retention time. The fixture uses synchronous commit with fsync
 disabled. Recheck with the intended durability and concurrency settings
 before choosing an application configuration.
+
+The [retention diagnostic](../test_runner/performance/README.md#retained-versions-and-page-reuse)
+keeps the writer open for 30 minutes with 16 clients. It measures the
+heap and index footprint during writes and checks whether subsequent
+updates use space recovered by VACUUM. A successful cleanup can leave
+the file size unchanged. The [256 MiB trial](features/ltap-arrow-duckdb/VERIFICATION.md#c1-default-profile)
+completed cleanup but failed throughput. The [16 GiB diagnostics](features/ltap-arrow-duckdb/VERIFICATION.md#final-large-buffer-reproduction)
+also failed qualification. Do not infer a safe transaction lifetime
+from the 60-second profile.
 
 ### Diagnosing retained versions
 

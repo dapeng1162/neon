@@ -18,6 +18,9 @@ extern Oid ltap_replica_role(const char *name);
 
 extern void ltap_init(void);
 extern Query *ltap_candidate(Query *query, int options);
+#ifdef LTAP_DEFERRED
+extern void ltap_require_shape(CustomScan *scan);
+#endif
 extern PlannedStmt *ltap_wrap(PlannedStmt *native, Query *candidate);
 extern bool ltap_wrapped(QueryDesc *desc);
 extern void ltap_choose(QueryDesc *desc, int flags, bool allowed, Oid role,

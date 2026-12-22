@@ -78,6 +78,17 @@ ltap_init(void)
                              &ltap_fail_after_row, false, PGC_SUSET, 0, NULL, NULL, NULL);
     DefineCustomBoolVariable("ltap.pause_after_scan", "Test cancellation after scan startup", NULL,
                              &ltap_pause_after_scan, false, PGC_SUSET, 0, NULL, NULL, NULL);
+#ifndef LTAP_DEFERRED
+    /* Never silently accept a replica reservation as an inert PG placeholder.
+     * Leave all unrelated adapter settings alone. */
+    static int no_shared_groups;
+    const char *configured = GetConfigOption("ltap.shared_groups", true, false);
+    int value;
+    if (configured && (!parse_int(configured, &value, 0, NULL) || value != 0))
+        elog(ERROR, "ltap.shared_groups requires ltap_replica");
+    DefineCustomIntVariable("ltap.shared_groups", "Shared Arrow is unavailable in this adapter",
+                            NULL, &no_shared_groups, 0, 0, 0, PGC_POSTMASTER, 0, NULL, NULL, NULL);
+#endif
 }
 
 /* The standalone route has no pg_duckdb SQL objects or user metadata.
@@ -273,6 +284,16 @@ valid_report(Query *q)
         report_table(linitial_node(RangeTblEntry, q->rtable), true) &&
         report_table(lsecond_node(RangeTblEntry, q->rtable), false);
 }
+
+#ifdef LTAP_DEFERRED
+void
+ltap_require_shape(CustomScan *scan)
+{
+    if (!valid_report(linitial_node(Query, scan->custom_private)))
+        ereport(ERROR, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                        errmsg("invalid LTAP report shape")));
+}
+#endif
 
 Query *
 ltap_candidate(Query *query, int options)

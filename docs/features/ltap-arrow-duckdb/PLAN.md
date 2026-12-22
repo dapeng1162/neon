@@ -114,3 +114,141 @@ on retained versions. Before expanding the deployment scope, measure
 the working set through the intended maximum retention interval,
 including repeated writes at the intended concurrency, recovery of
 space after commit and actual durability settings.
+
+## P0 capacity and coexistence
+
+USER LOCKED. Stop integration into ltap2. Continue the four P0 items
+on the temporary branch. DERIVED VERIFIED. Start from f6d92b93 on
+ef4200a with the same PG17.5 gitlink and service controls.
+[Measurement design](../../rfcs/2026-12-22-ltap-capacity-and-publication.md)
+and [matrix](VERIFICATION.md#p0-capacity-and-coexistence).
+
+| Item | State | Responsibility and dependencies |
+| --- | --- | --- |
+| C1 | DONE, CAPACITY FAILED | [Default diagnostic](VERIFICATION.md#c1-default-profile) complete, three ineligible large-buffer attempts including the [last reproduction](VERIFICATION.md#final-large-buffer-reproduction) |
+| C2 | DONE | Four rotations, both restart profiles and [physical candidate](VERIFICATION.md#c2-results-and-candidate) reviewed |
+| C3 | DONE | Shared suite, BPS negative checks and ABPS timing independently accepted after [memory and visibility review](../../rfcs/2026-12-22-ltap-shared-arrow.md) |
+| C4 | DONE | All [joint cells](VERIFICATION.md#c4-results) reviewed with the private reader and eight-page recovery reference |
+
+C2a ACCEPTED after independent review before measuring C2. A file for each physical group
+incurs both fixed footer costs and repeated Parquet row group costs.
+The current [writer](../../../test_runner/fixtures/ltap_publish.py)
+splits fully materialized lists every 128 rows, reusing the size of a
+streaming cursor. Estimate the cost independently with the same
+PyArrow schema and defaults, using a 6500-row sorted synthetic list,
+240-byte repeated strings, changing every 64th key from key one.
+At 23 rows per heap page, a 128-row cap gave 98705 bytes for one
+file and 142700, 105448 and 99732 bytes for 8, 32 and 128 pages
+per file. A 1024-row cap gave 43769, 98962, 50731 and 44883 bytes.
+These estimates do not include real tuple placement, catalog commits,
+storage or retries.
+
+Compare a bounded 1024-row cap with the original batch size at 32
+pages. Eight pages still carry high file overhead. A 128-page group
+risks recopying most of a small table even for a local update. Changing
+the page width of an existing source in place violates registration.
+Changing the writer batch size is local to the new file. It leaves
+the schema, state, recovery and CAS unchanged. The candidate consumes
+at most 1024 input rows per temporary Arrow batch, in addition to
+the already materialized group. No new compression or sorting. Retain
+the 128-row default and the streaming export contract. Reopen on an
+incompatible reader or a measured regression.
+
+C1 REOPENED. In the initial unprepared run, 127 timed reports used
+the pending cache and the next one took 2223 ms with bypass. This
+prevented the next scheduled execution. The reader waited 2068 ms
+on a getpage for pg_statistic_relid_att_inh_index (2696), while a
+primary read waited 1054 ms. A 30-second smoke had completed. Keep
+the failed attempt. ACCEPTED after independent review. Isolate repeated planning by preparing
+the same no-argument SELECT once and executing it at each original
+time. This uses the supported generic plan without weakening the PG
+snapshot, permission or result checks. Requalify from the start.
+
+C1b ACCEPTED after independent review. The prepared test has reached 300 seconds. At that
+observation 600 scheduled pending hits had completed. The accounts
+heap grew from 45514752 to 294404096 bytes. Heap reads reached 115601.
+Getpage wait time across the primary grew by 3822.708 seconds. The
+measured heap alone now exceeds 256 MiB. Try one isolated 16 GiB
+primary with the same layout and load. At the opening rate about
+45 million retained 164-byte updates would consume about 7 GiB
+before history, index, catalog and buffer overhead. Size the trial
+above that estimate on the dedicated 61 GiB machine. This is a
+diagnostic upper bound. A larger pool cannot remove visibility checks
+or reclaim a retained version. Do not recommend this size by default.
+
+C2 REOPENED before formal measurement. An explicit zero-LFC
+configuration was rejected under the fixture's global no-LFC mode.
+Enable fixture configuration and validate that the actual primary
+still uses zero. The next smoke registered the correct snapshot ID
+but returned the wrong full row set. Starting an endpoint for every
+cut plus a retry took longer than the 2 s interarrival period. The
+third target was selected more than six seconds into the stream.
+A later items change could already be visible. Keep the failure.
+ACCEPTED after independent review. Capture each complete cut immediately after the corresponding
+acknowledgement in the source worker, before issuing the next change.
+Run publication separately against this exact target on every retry.
+Use a harness-only target from the existing verified cut path and keep
+parent, history, GC, durable boundary and lease revalidation. Retain
+the default advance API for other callers. Never use a guessed WAL
+offset. Compare the exact independent external rows as before.
+
+C2 D REOPENED. With verified targets, the double-read smoke reached
+36617.038 ms, beyond 30 s. The publisher created fifteen static
+endpoints for the initial cut, six pairs of reads and one retry.
+The last pair alone took over 12 s to start, read and tear down.
+ACCEPTED after independent review. Retain the last accepted static endpoint as the next parent
+and reread it at the stored cut on every attempt. Open a new
+candidate endpoint, read both tables in full and stop the old
+endpoint only on acceptance. Discard a staged candidate. Never use
+previously returned rows as the old input. Keep the design limited
+to the two-cut control, with at most two active historical endpoints.
+This avoids starting a second PG service for a cut that is already
+open. Parallel startup still duplicates that work and would affect
+CPU and traffic. Releasing both endpoints is the rollback.
+
+C4 REOPENED during smoke. The publisher selected a later event's
+contents on update five. The Pageserver spent 158, 5229, 9792,
+15933 and 26029 ms on the first five static base backups, with
+zero wait for the requested LSN. Most of this elapsed before
+the SLRU blocks were collected. Each commit adds CLOG work. In the
+default in-memory layer these reads can involve many scattered
+records. Enabling on-demand SLRU download alone can still require
+the same CLOG segment during startup.
+
+ACCEPTED after independent review. Use the same verified source cuts for I and J as in C2.
+Reduce checkpoint_distance to 8 MiB on every joint tenant to flush
+the Pageserver's in-memory layer earlier, sorting the delta by key.
+Check the effective configuration. Measure base backup and start
+cost as well as the elapsed WAL decode. If the new startup or
+compaction work breaches the gates, retain that result and reopen.
+No server default, tenant outside this test, source workload, client
+count, report schedule, overlap requirement or deadline changes.
+
+C4 startup smoke passed after the two changes above. Keep the
+8 MiB distance confined to the five joint arms. Record TP costs
+with all three services running before selecting a configuration.
+C2 uses the unmodified tenant checkpoint setting. Both retain their
+original deadline and each matrix has its own two pure TP controls.
+
+C1b REOPENED. After freeing 11.47 GB of disk space, the second run
+completed the 5 and 15 minute observations but missed a scheduled
+report near minute 20. The first bypass preceded the miss by more
+than 15 minutes. Preserve the failure. Independent review accepted
+one unchanged reproduction to check for recurrence and obtain the
+post-commit and reclamation evidence if possible. Capacity remains
+unqualified across the series. No pooling of partial intervals,
+selection of a best run or extension of the 200 ms launch allowance.
+
+C1b CLOSED with failures. The last reproduction obtained a complete
+diagnostic trace including post-commit overflow and page reuse.
+Disk pressure invalidated the invocation. The elapsed throughput
+and report-action gates also failed. No further identical trials
+are planned. Provision a larger test volume before requalifying.
+Keep one specific diagnostic for the initial fallback and analyze
+retained versions on the primary independently of reader cache hits.
+No change to application transactions, defaults or retention policy.
+
+P0 implementation and the four experimental evaluations are complete.
+C1 prevents overall performance acceptance. Leave integration into
+ltap2 on hold. Neither this matrix nor a successful offline replay
+constitutes production approval.

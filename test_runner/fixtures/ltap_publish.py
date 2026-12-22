@@ -132,6 +132,12 @@ class Publisher:
     table_uuid: UUID
     source: str
     epoch: str = field(repr=False)
+    # Local to newly encoded groups. Handoffs copy the existing file verbatim.
+    batch_rows: int = field(default=BATCH_SIZE, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if type(self.batch_rows) is not int or self.batch_rows not in (128, 1024):
+            raise ValueError("invalid Parquet batch size")
 
     def _load(self) -> tuple[Table, State | None, dict[str, DataFile]]:
         table = self.catalog.load_table(NAME)
@@ -268,8 +274,8 @@ class Publisher:
                     table.io.new_output(path).create() as stream,
                     pq.ParquetWriter(stream, schema) as writer,
                 ):
-                    for start in range(0, len(rows), BATCH_SIZE):
-                        ids, values = zip(*rows[start : start + BATCH_SIZE], strict=True)
+                    for start in range(0, len(rows), self.batch_rows):
+                        ids, values = zip(*rows[start : start + self.batch_rows], strict=True)
                         writer.write_batch(
                             pa.RecordBatch.from_pydict({"id": ids, "value": values}, schema=schema)
                         )

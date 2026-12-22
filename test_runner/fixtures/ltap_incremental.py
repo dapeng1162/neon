@@ -7,7 +7,7 @@ import os
 import subprocess
 import time
 import tomllib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -167,6 +167,12 @@ def _normalized(cut: int) -> int:
 def _cut(
     env: NeonEnv, reg: Registration, minimum: int, branch: str = "main", base: State | None = None
 ) -> int:
+    return _complete_cut(env, reg, minimum, branch, base)[1]
+
+
+def _complete_cut(
+    env: NeonEnv, reg: Registration, minimum: int, branch: str, base: State | None
+) -> tuple[str, int, int, int]:
     deadline = time.monotonic() + 10
     while True:
         timeline = _timeline(env, branch)
@@ -180,7 +186,7 @@ def _cut(
         if base and _normalized(base.lsn) < cutoff:
             raise ValueError("expired source history")
         if minimum <= last <= durable:
-            return last
+            return history, last, durable, cutoff
         if time.monotonic() >= deadline:
             raise TimeoutError("no committed complete cut")
         time.sleep(0.05)
@@ -193,6 +199,104 @@ def _lease(env: NeonEnv, cut: int, timeline: TimelineId) -> datetime:
         env.initial_tenant, timeline, Lsn(cut), timeout=5
     )
     return datetime.fromisoformat(grant["valid_until"])
+
+
+@dataclass(frozen=True)
+class _CutCheck:
+    parent: int
+    cut: int
+    history: str
+    last: int
+    durable: int
+    cutoff: int
+    parent_until_us: int
+    cut_until_us: int
+    checked_us: int
+    checked_ns: int
+
+
+def _event_check(
+    env: NeonEnv,
+    reg: Registration,
+    parent: int,
+    cut: int,
+    observed: tuple[str, int, int, int],
+) -> _CutCheck:
+    history, last, durable, cutoff = observed
+    if reg.history != history:
+        raise ValueError("source generation or history changed")
+    if not 0 < parent < cut <= min(last, durable) or _normalized(parent) < cutoff:
+        raise ValueError("missing or expired event history")
+    timeline = TimelineId(reg.identity[-1])
+    parent_until = _lease(env, parent, timeline)
+    cut_until = _lease(env, cut, timeline)
+    now = datetime.now(UTC)
+    if min(parent_until, cut_until) <= now:
+        raise ValueError("lost event lease")
+    return _CutCheck(
+        parent,
+        cut,
+        history,
+        last,
+        durable,
+        cutoff,
+        int(parent_until.timestamp() * 1e6),
+        int(cut_until.timestamp() * 1e6),
+        int(now.timestamp() * 1e6),
+        time.monotonic_ns(),
+    )
+
+
+@dataclass(frozen=True)
+class _EventCut:
+    """C2 and C4 only. Select one complete record boundary in the source worker."""
+
+    reg: Registration
+    flush: int
+    captured: _CutCheck
+
+    @classmethod
+    def capture(cls, env: NeonEnv, reg: Registration, parent: int, flush: int) -> _EventCut:
+        if flush <= parent:
+            raise ValueError("nonadvancing event")
+        observed = _complete_cut(env, reg, flush, "main", None)
+        return cls(reg, flush, _event_check(env, reg, parent, observed[1], observed))
+
+
+@dataclass
+class _EventAttempt:
+    """Bind both full-copy controls and the physical decoder to the same proof."""
+
+    target: _EventCut
+    previous: State
+    checks: list[_CutCheck] = field(default_factory=list)
+
+    def check(self, env: NeonEnv, reg: Registration, base: State | None) -> int:
+        captured = self.target.captured
+        timeline = _timeline(env, "main")
+        if (
+            self.target.reg != reg
+            or reg.identity[-2:] != (str(env.initial_tenant), str(timeline))
+            or captured.history != reg.history
+            or not captured.parent
+            < self.target.flush
+            <= captured.cut
+            == captured.last
+            <= captured.durable
+            or _normalized(captured.parent) < captured.cutoff
+            or base is None
+            or base != self.previous
+            or base.lsn != captured.parent
+        ):
+            raise ValueError("wrong event registration, target or parent")
+        # Later WAL can advance the source bounds but can never move this event.
+        current = _source(env, reg.identity[0], timeline)
+        check = _event_check(env, reg, captured.parent, captured.cut, current)
+        for prior in (captured, *self.checks):
+            if min(prior.parent_until_us, prior.cut_until_us) <= check.checked_us:
+                raise ValueError("lost event lease")
+        self.checks.append(check)
+        return captured.cut
 
 
 def _decode(
@@ -312,16 +416,34 @@ def advance(
     verify: bool = False,
     before_commit: Callable[[], None] | None = None,
 ) -> Publication | None:
+    return _advance(env, reg, publisher, branch=branch, verify=verify, before_commit=before_commit)
+
+
+def _advance(
+    env: NeonEnv,
+    reg: Registration,
+    publisher: Publisher,
+    *,
+    branch: str = "main",
+    verify: bool = False,
+    before_commit: Callable[[], None] | None = None,
+    event: _EventAttempt | None = None,
+) -> Publication | None:
     if reg.source != publisher.source:
         raise ValueError("wrong registration")
     base = publisher.load()
-    cut = _cut(env, reg, base.lsn if base else reg.marker[0], branch, base)
-    if base and base.lsn == cut:
-        return None
     timeline = TimelineId(reg.identity[-1])
-    expiry = _lease(env, cut, timeline)
-    if expiry <= datetime.now(UTC):
-        raise ValueError("expired cut lease")
+    if event is None:
+        cut = _cut(env, reg, base.lsn if base else reg.marker[0], branch, base)
+        if base and base.lsn == cut:
+            return None
+        expiry = _lease(env, cut, timeline)
+        if expiry <= datetime.now(UTC):
+            raise ValueError("expired cut lease")
+    else:
+        if branch != "main":
+            raise ValueError("event requires the registered main branch")
+        cut = event.check(env, reg, base)
     ep = env.endpoints.create_start(
         branch, lsn=Lsn(cut), config_lines=["max_prepared_transactions=16"]
     )
@@ -345,8 +467,12 @@ def advance(
         ep.stop_and_destroy()
 
     def revalidate() -> None:
+        if event is not None:
+            event.check(env, reg, publisher.load())
         if before_commit:
             before_commit()
+        if event is not None:
+            return
         renewed = _lease(env, cut, timeline)
         _cut(env, reg, cut, branch, base)
         if min(expiry, renewed) <= datetime.now(UTC):

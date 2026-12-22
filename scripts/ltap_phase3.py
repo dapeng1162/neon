@@ -46,6 +46,17 @@ GUARD = {
     ),
 }
 BOUNDARY = {"test_runner/regress/test_ltap_boundary.py": ("test_ltap_boundary",)}
+SHARED = {
+    "test_runner/regress/test_ltap_shared.py": (
+        "test_ltap_shared_sessions",
+        "test_ltap_shared_pending",
+        "test_ltap_shared_race",
+        "test_ltap_shared_resize",
+        "test_ltap_shared_overflow",
+        "test_ltap_shared_oversize",
+        "test_ltap_shared_settings",
+    ),
+}
 DEFERRED = {
     "test_runner/regress/test_ltap_deferred.py": (
         "test_ltap_deferred_report",
@@ -56,7 +67,12 @@ DEFERRED = {
     ),
 }
 WRAP = {"test_runner/regress/test_ltap_wrap.py": ("test_ltap_wrap",)}
-RESTART = {"test_runner/regress/test_ltap_restart.py": ("test_ltap_restart",)}
+RESTART = {
+    "test_runner/regress/test_ltap_restart.py": (
+        "test_ltap_restart",
+        "test_ltap_restart_large_batches",
+    ),
+}
 INCREMENTAL = {
     "test_runner/regress/test_ltap_history.py": (
         "test_ltap_expired_history",
@@ -81,7 +97,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--suite",
-        choices=("guard", "incremental", "all", "wrap", "restart", "deferred", "boundary"),
+        choices=(
+            "guard",
+            "incremental",
+            "all",
+            "wrap",
+            "restart",
+            "deferred",
+            "boundary",
+            "shared",
+        ),
         default="all",
     )
     parser.add_argument(
@@ -92,10 +117,19 @@ def main() -> None:
         os.environ.update(LTAP_BOUNDARY="1", LTAP_INCREMENTAL="1")
         run_cases(BOUNDARY)
         return
-    if args.suite == "deferred":
+    if args.suite in ("deferred", "shared"):
         prefix = os.environ.get("POSTGRES_DISTRIB_DIR")
         if not prefix or not (Path(prefix) / "v17/lib/postgresql/ltap_replica.so").is_file():
             parser.error("use POSTGRES_DISTRIB_DIR pointing to a separate --replica prefix")
+        if args.suite == "shared":
+            if (
+                not args.guard_prefix
+                or not (args.guard_prefix / "v17/lib/postgresql/pg_duckdb.so").is_file()
+            ):
+                parser.error("pass --guard-prefix for the incompatible startup test")
+            os.environ.update(LTAP_SHARED="1", LTAP_SHARED_GUARD=str(args.guard_prefix.resolve()))
+            run_cases(SHARED, lfc=True)
+            return
         os.environ.update(LTAP_DEFERRED="1")
         run_cases(DEFERRED, lfc=True)
         return

@@ -224,6 +224,9 @@ the alternative methods.
 
 ### Concurrent incremental publication
 
+For the 42-second stream with six fixed event cuts, a staged failure
+and both TP references, see the [coexistence matrices](ltap-coexist.md).
+
 Use the same release binaries and test host as the guarded experiment.
 Select the standard PG installation. Supply the optional wheel directory
 from the [functional setup](../README.md#ltap-phase-three).
@@ -311,6 +314,9 @@ identifier or replay LSN alone cannot authorize reuse at a new statement.
 The runner creates no shared cache or new persistent database format.
 
 ## LTAP online report ablation
+
+For cross-session reuse after the original reader exits, see the
+[shared Arrow cache comparison](ltap-shared.md).
 
 Use the [guarded PG17 installation](../regress/ltap-guard.md#build-and-test)
 and an idle host. This experiment issues the original SELECT on a Neon
@@ -686,3 +692,85 @@ The larger buffer pool requires memory headroom and a restart. Lower
 fillfactor increases initial heap space. Changing it on an existing table
 does not move old rows. The minute-long trial gives no bound for longer
 transactions. Roll back by selecting a previous profile on a fresh tenant.
+
+### Retained versions and page reuse
+
+Run the [capacity diagnostic](../../docs/rfcs/2026-12-22-ltap-capacity-and-publication.md)
+with the PG17 deferred replica installation, `pageinspect` and the stage
+release testing binaries. Use an isolated host, a new tenant and room
+for the database, WAL and eight raw pgbench logs. The collector checks
+for 2 GiB of remaining space and an 8 GiB timed log limit every five
+seconds during the write stream. Keep additional headroom for cleanup.
+
+```bash
+smoke=$(mktemp -d)
+TEST_OUTPUT="$smoke" ./scripts/ltap_capacity.py --smoke
+poetry run python scripts/test_ltap_capacity.py "$smoke"/capacity-*
+study=$(mktemp -d)
+TEST_OUTPUT="$study" ./scripts/ltap_capacity.py
+./scripts/ltap_capacity.py --replay "$study"/capacity-*
+```
+
+The default primary uses 256 MiB of shared buffers. For a manual
+upper-bound experiment, change only the primary to 16 GiB with
+`--large`. Use the same PG and release testing installation on a
+dedicated host with room for both PostgreSQL and Neon. Budget for
+retained heap versions, history, indexes and WAL in addition to the
+logs. Allow the full 6000-second test timeout for setup, load,
+verification and cleanup. Run each profile serially on a fresh tenant.
+
+```bash
+large_smoke=$(mktemp -d)
+TEST_OUTPUT="$large_smoke" ./scripts/ltap_capacity.py --large --smoke
+poetry run python scripts/test_ltap_capacity.py --large "$large_smoke"/capacity-*
+large=$(mktemp -d)
+TEST_OUTPUT="$large" ./scripts/ltap_capacity.py --large
+./scripts/ltap_capacity.py --large --replay "$large"/capacity-*
+```
+
+Version 2 records `primary_buffer_bytes` in the manifest and summary.
+Replay checks it against the CLI profile, the primary setting and
+`writer_buffers` observed by the held transaction, including PID, XID
+and port. The original prepared version 1 collector remains replayable
+only at 256 MiB with its original summary. Before comparing profiles,
+check that the PG and service hashes in both manifests match. Compare
+each interval and closing TPS against that run's opening rate. Compare
+heap growth, HOT fractions, cumulative getpage waits and page reuse
+across profiles. Waits across multiple sessions can exceed elapsed
+time. A single run per profile does not qualify a new production size.
+
+One assigned XID stays open across 1800 seconds of simple updates from
+16 clients on four workers. Both profiles retain ff30 and the 32 MiB
+replica buffer pool. Inspect the start and the 300,
+900 and 1800 second observations in `capacity.json`. The 30-second
+smoke uses 5, 15 and 30 seconds. Each half-second slot requires a
+report on the original backend starting inside a logged transaction.
+The analyst prepares one parameterless report and checks its plan with
+`EXPLAIN EXECUTE`. Each `EXECUTE` takes its own READ COMMITTED snapshot.
+The last `pg_prepared_statements` observation must match the backend,
+name and complete statement text. It must show zero custom plans and
+64 generic plan selections in smoke or 3604 in the full run, including
+the plan selected for EXPLAIN. PostgreSQL may still replan on invalidation.
+Replay verifies the provider, actual DuckDB inputs and result rows,
+low XID, horizon, committed markers and per-account history.
+It checks the tenant, timeline, recovery state and port observed on
+each endpoint against the fixture. All pgbench commands must match the
+recorded primary DSN and original output paths. Transactions from the
+same client may share a microsecond boundary but cannot overlap.
+
+After the stream the collector samples 2048 deterministic account keys
+before committing its writer. It samples them again after ordinary
+`VACUUM (TRUNCATE FALSE)` and after 10000 more simple updates. On a
+previously full block require fewer old tuples, more space between the
+page header boundaries, then a new tuple for the sampled key consuming
+space on that block. File identity must remain stable. No shrinkage is
+required. Missing proof invalidates the observation.
+
+Keep the whole output directory for replay, including the manifest,
+JUnit and collection output, pgbench stdout and stderr, `stream.*` and
+`reuse.*`. Successful replay means that the observation was complete.
+Check `summary.json` for `failures` separately. Throughput loss above
+20 percent in any interval or the closing five seconds relative to the
+first five seconds fails capacity. Unexpected cache actions, including
+a DuckDB bypass or overflow, also fail capacity. This diagnostic keeps
+the independent version 6 comparisons unchanged.

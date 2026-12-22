@@ -1711,3 +1711,655 @@ tables, an application transaction timeout, a safe retention bound and
 a production configuration are outside this qualification. The
 original small-buffer and L4 failures remain. No kernel, WAL, engine,
 wait policy, default setting or application transaction was changed.
+
+## P0 capacity and coexistence
+
+Pin the existing Linux release testing builds b3df668 and 0ffd47b,
+the reviewed harness tree f6d92b93 and PG17.5 1e01fce. Preserve the
+v6 FF30 controls and every failure. Use a single ECS with serial
+workloads. Run CI fixtures and rejection tests before manual trials.
+
+* C1 is a new retention diagnostic with no service change. Require
+  16 clients in a single continuous 1800 s pgbench stream, real
+  300/900/1800 s observations and 3600 scheduled reports. Verify the
+  low XID, visibility and unchanged expected rows across these intervals.
+  Record actual cache actions, heap and index growth, HOT, heap reads
+  and getpage waits, first and final five seconds, TPS and P99 by
+  interval. Flag degradation above 20% against opening throughput as a
+  capacity failure, separate from completing the measurement. Verify
+  transaction history, actual VACUUM, increased usable page space and
+  measured page reuse on another 10000 updates. Reject truncated runs,
+  changed identities, early release, missing reports and fictitious
+  reclamation. Preserve ordinary v6 gates unchanged.
+* C2 and C4 require four serial rotations, all measured raw values,
+  median and range, at most 20% degradation per comparable TP metric
+  against each control and at most 30 seconds to each verified
+  external observation. Lock the specific scenario and arms before
+  each trial. C3 requires a separate memory and snapshot protocol.
+
+Independent review accepted C1 as a capacity diagnostic. Use the
+first transaction start and last completion for the first and last
+5 s. Compare each interval [0,300), [300,900), [900,end] and the last
+5 s against the first 5 s, by completion count per second. Over 20%
+loss on any comparison fails capacity. This does not stop measurement
+or affect the v6 verdict. Validate four raw logs from four workers,
+16 client sequences, each report start within an actual transaction,
+provider and rows, PID, marker, replay, history and balances. Save
+pageinspect evidence before release. Check reuse of previously full
+pages, same file and positive space recovery. Kill incomplete children
+and retain failure evidence. No 5 or 15 minute release is simulated.
+
+### C2 publication matrix
+
+Use A/B (pure TP, project and stage), F (full), P/Q/R (8/32/128 pages),
+D (two cuts), L (logical) and [X and Y](#c2a-row-group-ablation).
+All methods run on the stage services. Rotate ABFPQRDLXY left once per
+block for four blocks. Separate the accounts and business tables by database
+on one tenant, primary and timeline in every arm so decoding never
+silently skips unrelated transactions. Hold wal_level logical,
+synchronous commit on, primary LFC off, 256 MiB shared buffers,
+FF30 pgbench scale one and no long writer constant. Use four clients,
+one thread, -N, seed 42, 1000 warmup transactions and the
+[42 s stream](#c2-event-cut-correction). The source begins with 6400 keys and 240-byte values. In all
+arms inject two cycles of 100 appends, 100 sparse updates and 100
+clustered updates with fresh values. Schedule at 0.5, 2.5, 4.5, 6.5,
+8.5 and 10.5 seconds. Include one staged pre-commit failure, verify
+the head stays unchanged and restart from it for every method.
+Verify snapshot identity and the full row set on each fresh DuckDB
+read and a pinned read across publication. Time retries toward the
+same 30 s deadline. Verify actual overlap against raw completions.
+
+Report per-event source reads, WAL or logical input, actual Parquet
+bytes, live and retained objects, isolated loopback traffic and
+visibility distributions. Keep logical slot feedback after publication
+and check release. Include the extra work of old-cut reads in D.
+Each method must pass the established TP gates for TPS, latency
+P50/P95/P99, WAL bytes per commit and ingestion bytes per second
+versus both pure references. Preserve every breach. Compare read and
+write costs with full copy for each distribution. A method needs
+independent recovery evidence for production selection. Staged retry
+alone cannot demonstrate restart from an arbitrary point. Where no
+method qualifies across all cases, name the failure and choose only
+a recoverable reference for C4. Smoke must exercise all four methods,
+with negative evidence checks and a manual full runner.
+
+### C4 joint matrix
+
+Rotate ABHIJ left once per block, across four blocks. A/B are the
+pure project and stage controls. H adds the deferred Arrow and DuckDB
+report, I adds physical publication, J adds both. Keep the C2 input
+operations with the physical source and pgbench now in the same
+database, on a single timeline. Use the proven eight-page recovery
+reference, 60 s stream and six scheduled changes spaced eight seconds
+apart from the first half second. Use the same configuration in all
+arms. Require 120 actual half-second reports for H and J. Compare J
+report latency to H and J publication visibility to I, in addition
+to all 36 pure-reference comparisons. For each publication require
+at least one report in J to overlap the publication while processing
+transactions. Enforce the 30 s limit separately per committed update.
+Count only verified DuckDB reports and Iceberg snapshots. Keep
+startup and bootstrapping separate. No voluntary retries of measured
+cells or threshold changes.
+
+### C3 replica cache
+
+Require default-off compatibility and real cross-backend hits after
+the builder disconnects. Compare every exercised shape with native
+results at the statement snapshot. Capture role replacement, revoked
+access, identity/schema changes, a delayed portal, concurrent replacement,
+pending dirty pages and commit without another page write, rollback,
+ring loss, oversized input, injected failure, cancellation or disconnect,
+restart and reservation size. Reject unknown settings, unsupported
+profiles and missing proof. Verify no idle private Arrow cache or
+DuckDB instance in shared mode. Keep original cache and mixed tests.
+
+For performance, rotate four serial blocks with the same fixed and
+stage native builds, private stage control and shared candidate on
+the stage build. Use fresh tenants and the same 65536 facts and 1024
+weights. Measure first statement, first independent reader after builder
+exit, warm repeats and reads after committed change. Compare complete
+SQL statement medians and ranges against the two native references
+and the private implementation, including copying and execution. Check
+the 20% limit for each and prove physical reuse by the reader.
+
+### C2 and C4 execution controls
+
+The same-database clause in the joint design applies to C4. For C2
+check distinct database OIDs, one tenant and timeline, the slot's
+database and all pgbench connections including initialization. Use
+an exported snapshot for L. Verify exact logical transaction boundaries
+and all changed keys and values. For C2 fail the second event after
+upload, check the previous head and unconsumed batch, recreate the
+publisher and retry from the committed state. Include the first attempt
+in the same deadline, work and retained object totals. Acknowledge
+only the observed batch after Iceberg commit. Check exhaustion and drop
+the slot. C4 has no injected failure or held writer.
+
+Keep the absolute schedule. Validate every event and prohibit
+coalescing. Identify each actual publication interval through catalog
+commit, independently from the fresh external read. Check a nonempty
+intersection of that work, a report execution and one raw transaction
+for each J event. For every TP arm use the aggregate transaction rate,
+flush LSN bytes per transaction, flush bytes per elapsed second through
+catchup and nearest-rank P50/P95/P99. C2 has 96 and C4 has 36 such
+comparisons. C4 also compares the within-cell median of the 120 timed
+reports and the within-cell median of the six commit-to-read times
+against H and I respectively. Use four-block medians of cell metrics
+for comparison and publish the ranges, per-commit maxima and breaches.
+
+### C3 execution controls
+
+Independent review accepted one fixed slot, off by default, with
+generation-checked copy and publication. Cap the retained payload at
+eight groups in the timing test and two concurrent reports. Private
+fallback input, weights, PG output, DuckDB memory and temporary space
+remain separate from the reservation. No second complete fact input
+after partial delivery. Disable private retention and idle engine
+reuse in shared mode. Keep old snapshots from publishing backward.
+A controlled interleaving must prove that a losing backend cannot mix
+generations or replace a newer one.
+
+Use A (fixed native), B (stage native), P (stage private) and S
+(stage shared) with four left rotations of ABPS. One builder exits,
+a new backend of the same user issues one independent read, three
+repeats and one read after a visible committed change. Hold data,
+SQL, two execution slots and the replica settings fixed. Measure
+one complete statement for each phase, taking the median of the three
+repeats for the warm phase. Disable reference execution in timed
+statements. Verify exact ordered results and executed paths. S versus
+A, B and P yields 12 latency comparisons with a 20% upper limit.
+Keep this distinct from the non-timed native snapshot checks.
+
+Use the default replica mode with one deferred `duck_delta` reader
+in both H and J. A single reporting connection has no cross-session
+sharing requirement. Keep C3 as the separate cache comparison. This
+isolates publisher interference from a change in retention policy.
+Use a private network namespace and the loopback transmit counter
+for the entire event. This includes concurrent TP activity.
+
+Independent C1 review found that a repeated seed, a different valid
+timeline or overlapping transactions on the same client could escape
+replay checks. Capture primary and replica identity, validate the
+entire command including the output location and reject overlap in
+each client stream before the timed trial.
+
+### C2a row group ablation
+
+Before the first timed C2 block, add X (full with a 1024-row cap)
+and Y (32 pages with the same cap) to the end of each rotation's
+base order. Rotate ABFPQRDLXY for four blocks. Keep every original
+scenario and reference, and use 96 pure TP gates instead of 72.
+Apply the existing deadlines, staged failure, pinned reader and
+fresh reader checks to X and Y. Exercise both in smoke. Record
+actual row group lengths and metadata on new files, and reject a
+claimed profile that merely changed the requested cap. Verify file
+boundaries independently in the storage restart regression with
+32-page groups, including a restart with the original writer option,
+pending commitment, fence and fresh DuckDB read. Preserve the
+original eight-page regression unmodified in coverage.
+
+For Y require over 20% fewer sparse Parquet bytes than both F and Q
+and at most 20% more than X. Compare each change distribution using
+medians over the eight events, including failed uploads. Report
+append and clustered byte ratios separately. Compare each of the
+six TP metrics for Y against Q as well, and the median publication
+latency of Y against Q. Count these seven checks separately. Keep
+the original definition of production eligibility. File size reduction
+does not remove the cost of scanning all changed physical groups.
+
+### C1 prepared report
+
+Keep the original C1 physical layout, all report deadlines and all
+failure definitions. Prepare the original SELECT once in the authorized
+session. Require EXPLAIN EXECUTE and ordered results from EXECUTE,
+provider path and action evidence on each invocation, and the prepared
+statement name, text, generic execution count and zero custom plan
+selections after the final report. Exercise smoke, altered proof
+rejection and a fresh full run. Keep all unprepared failures.
+
+Independent review confirmed the first 127 pending hits, the 2223.305
+ms bypass in the same PID as the slow getpage and the subsequent
+1724 ms missed deadline. The final five-second bucket was incomplete.
+A planning stall is plausible. The primary also waited and a prepared
+plan can still be invalidated. PG17 uses one generic plan selection
+for EXPLAIN EXECUTE as well as one for each real execution. Require
+64 selections in smoke and 3604 in the full campaign.
+
+Independent review reproduced the size estimates. Sum attempted
+uploads including the orphan and the successful retry in the same
+event. Do not split the denominator. Check actual Parquet footers
+off the critical path. Keep a copied handoff file distinct from
+files actually encoded by the new writer. Reject any cap outside
+the two exact integer choices. Preserve both restart profiles.
+
+### C1b buffer sensitivity
+
+Compare the prepared 256 MiB long run with one 16 GiB variant,
+changing only the primary buffer setting. Preserve the fixture, the
+continuous 1800 seconds, overlap, 200 ms launch margin, raw records,
+3600 statements, recovery, and failure rules. Require exact profile
+and observed bytes, rejecting swapped evidence. Exercise altered
+evidence in the default CI smoke. Run both a fresh 30-second large
+smoke and full diagnostic manually. Retain compatibility with the
+prepared default manifest. Use that same PG and service installation.
+Report the interval and closing TPS losses against each run's own
+opening 5 s and the absolute heap, HOT, wait and cleanup differences.
+A single capacity curve for each setting cannot qualify a comparative
+performance change. This test changes no production service defaults
+or v6 gates.
+
+Use exact observed bytes and require agreement between the CLI
+profile, the manifest and SQL. Allow the earlier prepared default
+evidence only at 256 MiB. Reject contradictory metadata. Compare
+the PG and service hashes across profiles. Wait counters accumulate
+across sessions and can exceed elapsed time.
+
+## P0 execution on Linux x86-64
+
+One disposable ECS host, AMD EPYC 9T24, 16 vCPUs and 61 GiB memory.
+Isolate each run on loopback. Use PG17.5 1e01fce, Rust 1.88 release
+testing builds of b3df668 and 0ffd47b. Use the v6 replica provider
+for the capacity diagnostic in both profiles. New provider tests use
+a separately installed replica. Tests use synchronous commit with
+fsync off unless explicitly noted. All performance comparisons
+are serial. The initial PG17 core run passed 222 of 222. The original
+60-second FF30 smoke passed. No changes to the registered v6 verdicts.
+
+### C1 default profile
+
+The unprepared 30-second smoke completed. The full attempt failed
+early as recorded [above](#c1-prepared-report). Preserve its raw logs.
+Preparing the report passed the new smoke and altered-evidence checks.
+A fresh 1800-second run completed with one held XID, 2901713 successful
+transactions and 3600 scheduled pending hits. No report was missed.
+Report P99 was 23.755 ms. The writer committed after the last observation.
+The reader saw both committed markers, followed by a clean hit.
+The diagnostic completed and **capacity failed**.
+
+| Window | TPS | Loss from opening | TP P99 ms |
+| --- | ---: | ---: | ---: |
+| Opening 5 s | 25460.4 | 0% | 0.913 |
+| 0–300 s | 6677.2 | 73.77% | 71.017 |
+| 300–900 s | 724.2 | 97.16% | 169.200 |
+| 900 s to end | 515.6 | 97.97% | 150.454 |
+| Closing 5 s | 346.4 | 98.64% | 160.006 |
+
+| Time in seconds | Heap MiB | Index MiB | HOT in preceding interval | Heap blocks read, cumulative | Cumulative getpage wait in seconds |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 43.41 | 2.16 | | 0 | 0.1 |
+| 300 | 280.77 | 8.58 | 72.86% | 115601 | 3822.9 |
+| 900 | 336.27 | 8.58 | 70.77% | 763100 | 13779.7 |
+| 1800 | 395.84 | 8.58 | 70.64% | 2104683 | 28953.4 |
+
+Use transaction logs for rates. PG cumulative statistics can lag
+in-flight work. The heap exceeded the primary's buffer budget by the
+first checkpoint. The last interval alone incurred 1341583 heap reads.
+Page waits include activity on all primary connections. The facts
+continued to hit the replica cache through this decline.
+
+All account balances matched history before and after cleanup and
+after reuse. Ordinary VACUUM took 22.054 s. Among the 2048 anchors,
+572 distinct previously full blocks recovered 3809128 bytes.
+The 10000 subsequent updates took 4.371 s, reused 49 of those blocks
+and did not increase heap size. This measurement covers reusable space
+inside the same relation. It establishes no physical file truncation.
+
+### C2 event cut correction
+
+Keep the first two failures. Capture a verified complete physical
+target immediately per committed event in F, P, Q, R, D, X and Y.
+Record cut time after acknowledgement and before the next source
+transaction. Require the same cut on attempt, retry and committed
+state. Require the cut to be no earlier than the recorded flush LSN
+and strictly advance. Reject a wrong generation, a nonadvancing cut,
+a lost parent, a cut outside retained history, a different retry cut
+or a late capture. Revalidate the registration and applied GC cutoff,
+durability and lease before and after work. No change to format,
+decoder, default publication flow or feedback rules. L consumes
+one complete transaction in order. Keep the joint profile separate.
+
+A two-cut method may need fourteen historical endpoints including
+retry. A 16 s stream cannot cover the entire 30 s visibility budget
+after the last scheduled change at 10.5 s. Run every C2 control
+and method with 42 seconds of TP so all six changes have at least
+their full deadline under load, keeping offsets, acknowledgement
+clock, overlap assertions, timing and all performance gates. Keep
+full cadence and exact transaction evidence in smoke as well.
+Recheck all cells from fresh tenants. Include negative evidence
+for targets and retries and rerun default publication regressions.
+
+Independent review requires capture to finish before both the next
+scheduled change and its actual SQL start. For C2 require the last raw
+TP completion to be at least 30 seconds after each acknowledgement
+across all arms. Preserve both leases and history checks for D and
+never reselect latest inside physical advance for a pinned event.
+
+
+### C3 results
+
+The original timing smoke stopped when the analyst tried to read a
+restricted preload setting. The monitor now reads the server setting.
+All per-role settings are still observed in the analyst session. No
+new grant was made. The final shared suite passed 7/7 with both
+installations. The new BPS smoke and 36 rejection cases passed.
+Each of the 16 measured cells used a new tenant. All 12 latency
+comparisons passed. Values in ms are medians with the full range.
+Percentages are the shared latency increase over the named control.
+
+| Phase | A | B | P | S | S/A | S/B | S/P |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| First | 328.82 (314.27–332.07) | 326.77 (277.69–381.43) | 151.15 (98.63–156.88) | 150.66 (148.50–166.40) | -54.18% | -53.90% | -0.33% |
+| Independent | 247.08 (245.27–252.15) | 244.44 (242.08–248.78) | 54.67 (54.48–55.75) | 51.64 (51.39–52.38) | -79.10% | -78.87% | -5.54% |
+| Warm | 243.24 (239.34–246.04) | 239.90 (239.16–244.97) | 12.85 (12.81–12.96) | 12.86 (12.79–12.96) | -94.71% | -94.64% | +0.10% |
+| Changed | 242.17 (237.81–245.46) | 240.19 (238.91–244.02) | 14.03 (13.94–14.14) | 14.20 (14.04–14.39) | -94.14% | -94.09% | +1.20% |
+
+All four independent shared reads touched zero fact heap blocks after
+the first backend exited. The private path touched 393 blocks in the
+new backend. Both then touched zero on warm reads and 128 on the
+changed read. The shared reservation measured 2384816 bytes, including
+944 bytes of fixed state. This excludes the query-owned buffers,
+weights and DuckDB execution. The new backend still loads the engine.
+The shared policy saves the independent heap scan. It does not remove
+startup or the per-statement execution costs.
+
+### D parent reuse
+
+The first pinned smoke breached the 30 s gate. Preserve it. For D
+keep one parent endpoint until a published candidate takes its place.
+Use independent repeatable-read, read-only transactions for the two
+complete scans. Verify the actual static LSN and tenant, timeline,
+endpoint identity, normalized checkpoint, read times, row counts and
+full ordered hashes against previous and current expected contents.
+Require a chain from bootstrap to the final accepted snapshot. Reuse
+the same parent across the staged failure but open a new candidate
+for retry. Preserve parent and target leases, fences, inventory, TP
+overlap, deadline and all existing comparisons. Test cleanup on
+both success and failure. Reject a mismatched parent, reused staged
+candidate or missing scan. Repeat the complete smoke and negative
+replay before the first measured rotation.
+
+Require 15 independent full reads on eight static endpoints, including
+the bootstrap and the aborted candidate. Only advance the parent
+after catalog acceptance and the verified external read. All scans
+check the registered identity and normalized checkpoint.
+
+### First large-buffer run
+
+The 16 GiB smoke and its negative controls passed. The full run
+completed the stream and all report slots but failed the JUnit
+teardown check. Disk usage crossed the Pageserver's 80% threshold.
+Three evictions ran during minutes 27 through 29. Keep the failure,
+reject the archive for qualification, and retain the raw data for
+diagnosis. The PG and Neon binary hashes match the default run.
+The raw log shows 33754713 transactions, 25596.4 opening TPS and
+14422.8 closing TPS. This would also miss the throughput threshold.
+A rerun must preserve the same volume, profiles, warning checks and
+thresholds while freeing disposable build space beforehand.
+
+### C4 static startup
+
+Preserve the failed original smoke with its rows mismatch. Test the
+joint change on fresh tenants. Observe exactly 8388608 bytes for
+checkpoint_distance in all five arms. In I and J require a complete
+leased target within two seconds of each scheduled change and before
+the next change. Retain the eight-second spacing, six updates, 60 s
+duration, 120 reports where enabled, both baselines, J overlap
+witnesses and all 38 gates. Reject a missing or late target, changes
+to the parent, registration or leases and an unexpected checkpoint
+setting. Keep C2 at its original tenant settings. Compare the static
+startup breakdown with the failed smoke as a diagnostic only.
+
+Read the effective tenant setting before and after each joint
+stream. Match the actual endpoint, port, recovery target, startup
+metrics, WAL decoding interval and cut. The deadline is measured
+from the acknowledgement, including any publication queue.
+
+For D, independent review found that a startup failure before the
+endpoint sets its running flag can make normal teardown a no-op.
+On a surviving fixture directory, explicitly stop and destroy that
+owned endpoint. Require the directory to disappear before recording
+closure. Preserve cleanup errors. Test failed startup, failed stop,
+and a silent no-op in addition to success.
+
+### Integration checks before the four rotations
+
+The default publisher passed all ten incremental tests. The separate
+10 MiB boundary test and both process restart profiles passed. The
+guard suite passed all 21 cases and its mixed-load check. With
+sharing off the updated replica provider passed the five deferred
+cases, the FF30 smoke and the default prepared capacity smoke with
+altered-input checks. PG and service builds were unchanged.
+
+The first six-arm smoke with parent reuse reached 18.981 seconds at
+worst in D. All 457 altered publication samples were rejected. The
+cleanup fix also passed seven simulated lifecycle cases including
+a silent no-op, a surviving directory and an error during error
+handling. The initial J failure returned value i at key 1 where
+the fifth expected value was t. Update six writes i at that key.
+The revised J smoke at 8 MiB passed with 120 reports and six
+three-way overlaps. Its six static base backups took 216, 924, 335,
+775, 330 and 512 ms on the Pageserver. The external read durations
+from acknowledgement ranged from 1060 to 2753 ms. The maximum
+report time was 23.02 ms. Replay rejected 74 corrupt joint samples.
+Source selection and checkpoint distance changed together. The
+before and after observations isolate time in base backup, without
+establishing a causal effect for the setting on its own.
+
+### C2 results and candidate
+
+The final D cleanup passed a fresh FPDLXY smoke and the 457 rejection
+checks. All 40 measured cells completed in the registered order. The
+192 verified reads include 32 retries of the second change. No retry
+reset the clock. All 96 comparisons to A and B passed. The largest
+degradation was P99 in P, Q and D relative to B, up 3.30%. All seven Y/Q
+comparisons passed. Below, TPS and visibility are medians of four
+cells with their ranges. The maximum covers all individual changes
+in the arm. Byte counts are medians per change over eight events
+per distribution, including the staged upload. Fractional bytes
+represent the midpoint of the two central observations.
+
+| Arm | TPS | P99 µs | Visibility ms | Max ms | Append bytes | Sparse bytes | Hot bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 12424 (12415–12486) | 395.5 | — | — | — | — | — |
+| B | 12446 (12394–12589) | 393.5 | — | — | — | — | — |
+| F | 12177 (12126–12301) | 403.5 | 7236 (6779–7537) | 17924 | 99050 | 148929 | 99573.5 |
+| P | 12144 (12115–12162) | 406.5 | 8402 (7866–8537) | 19536 | 6066 | 212213 | 7332 |
+| Q | 12163 (12145–12209) | 406.5 | 7298 (7064–7523) | 17499 | 11935.5 | 159003 | 24406.5 |
+| R | 12182 (12151–12231) | 405 | 7084 (6928–7492) | 18145 | 11663 | 151221 | 57076.5 |
+| D | 12099 (12062–12114) | 406.5 | 8312 (8137–8610) | 19554 | 7052 | 158378.5 | 8227 |
+| L | 12395 (12311–12578) | 397.5 | 441 (431–446) | 1208 | 7052 | 158378.5 | 8227 |
+| X | 12152 (12144–12184) | 403 | 6951 (6764–7114) | 16808 | 43993 | 65961.5 | 44076 |
+| Y | 12130 (12102–12174) | 404.5 | 7440 (7252–7843) | 17599 | 6432.5 | 76522.5 | 12052 |
+
+The three sparse-byte targets passed. Y reduced bytes 48.62% from F
+and 51.87% from Q. Compared with X, Y wrote 16.01% more for sparse,
+85.38% less for append and 72.66% less for hot. The Y/Q change
+reduced the median sparse row group count from 80 to 13.5 and
+metadata from 59153 to 15930 bytes. Both still wrote 13.5 files
+and scanned 9777 rows, close to the 9800 scanned for full copy.
+Y consumed 13524088 physical WAL bytes. The gain comes from encoding.
+It leaves sparse read amplification and the full-timeline WAL cost
+unresolved. Compared with Q, Y lost 0.28% TPS and 0.28% ingest rate.
+P50 increased 0.31%, P95 decreased 0.66% and P99 decreased 0.49%.
+WAL bytes per commit changed by less than 0.01%. Visibility rose
+1.95%. The archive includes all 103 per-metric comparisons, ranges
+and per-block inputs, as well as traffic, live and retained bytes.
+
+Select Y as the physical candidate for the next qualification on
+a freshly registered table. It has [restart and handoff evidence](../../../test_runner/regress/ltap-restart.md),
+preserves the pending-page mechanism and meets the three distribution
+objectives. Keep the original 128-row default, the eight-page C4
+reference and the full-copy oracle. Changing a registration's page
+width requires a new destination. D reread 19600 rows per sparse
+event. L led on latency with 89676 decoded message bytes, but
+neither control demonstrates recovery of its in-memory state.
+There is no production selection for general inputs. The local
+single-shard restart and synthetic load do not qualify remote
+failover, arbitrary SQL, long retention or large tables.
+
+### C4 results
+
+All 20 joint cells completed. The 36 pure-control comparisons
+and both interference comparisons passed. Each cell had a new
+tenant and timeline. The effective checkpoint distance was 8 MiB
+in every arm before and after the timed stream. Use only A and B
+from this matrix as TP references. In particular, the C2 controls
+use separate databases, another update cadence, default checkpoint
+distance and a shorter stream.
+
+| Arm | TPS, median (range) | P50 µs | P95 µs | P99 µs (range) | WAL B/txn | Ingest B/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 12273 (12224–12323) | 319 | 373 | 401.5 (400–402) | 378.274 | 4641317 |
+| B | 12353 (12327–12384) | 316.5 | 370.5 | 399.5 (398–403) | 378.266 | 4671533 |
+| H | 11611 (11591–11613) | 336 | 387.5 | 418.5 (416–421) | 378.266 | 4390936 |
+| I | 12145 (12130–12189) | 322 | 377.5 | 408.5 (407–409) | 378.192 | 4591837 |
+| J | 11512 (11444–11545) | 338.5 | 393.5 | 428 (428–430) | 378.217 | 4349145 |
+
+J lost 6.20% and 6.81% TPS against A and B respectively. P50 rose
+6.11% and 6.95%, P95 rose 5.50% and 6.21%, P99 rose 6.60% and
+7.13%. Ingestion fell 6.30% and 6.90% while WAL bytes per transaction
+decreased 0.015% and 0.013%. H alone incurred most of the throughput
+difference. The archive contains all comparisons with their ranges.
+
+| Arm | Report ms, median (range) | Max report ms | Visibility ms, median (range) | Max visibility ms |
+| --- | ---: | ---: | ---: | ---: |
+| H | 19.93 (19.59–20.07) | 23.21 | — | — |
+| I | — | — | 1786.63 (1708.05–1840.15) | 3077.39 |
+| J | 20.12 (19.98–20.86) | 25.40 | 1680.19 (1566.03–1751.88) | 2959.97 |
+
+All 960 scheduled reports and 48 external reads were verified.
+All 24 publications in J had a three-way overlap through catalog
+commit. Report latency rose 0.99% against H. Visibility fell 5.96%
+against I. This comparison has four rotations and does not establish
+that adding a report speeds up publication. Static startup took a
+median 691 ms for I and 590 ms for J over individual updates.
+WAL decoding took 115 and 113 ms respectively. The Pageserver's
+longest static base backup was 1095 ms, with zero LSN wait across
+all 56 static startups including bootstrap.
+
+These measurements cover one private deferred report backend with
+the eight-page physical publisher on the same timeline. No held
+writer, shared Arrow pool, 32-page candidate, remote object service
+or multi-table snapshot contract was exercised in this matrix.
+The shared pool, retained writer and larger Parquet batches have
+separate evidence. The 8 MiB setting can increase layer creation
+and later compaction. Keep it confined to this trial until a longer
+run evaluates that cost.
+
+### Independent publication and joint review
+
+The review checked the 67 deployed code and test hashes and the
+1898 C2 and 182 C4 raw files. It independently counted 20560716
+transactions in the publication matrix and 14371797 in the joint
+matrix. Reopening the 1536 C2 Parquet files and rebuilding every
+committed snapshot reproduced all 192 result sets. All 224 attempts
+overlapped actual transactions. The longest capture took less than
+111 ms from acknowledgement. At least 31.50 seconds of transactions
+remained after each C2 acknowledgement. Every comparison, sparse
+target and per-change deadline matched the independently recomputed
+results.
+
+Joint reports had 505 hits and 455 pending hits. For each of the 24 joint
+publications the reviewer trimmed 50 µs from each end of every
+overlap between a report and the work before catalog commit. At
+least 392 complete transactions per publication remained across the
+trimmed intervals. This check searched for additional transactions
+independently of the original witness.
+All static startups matched the Pageserver log and target. The
+reviewer also verified the selected 47 integration cases and the
+222 PG core results. This is independent archive and code review.
+It does not constitute a second system test or hosted CI execution.
+
+### Second large-buffer run
+
+Keep all failures visible. Free the test volume of previous builds
+and tenant data only after copying the evidence. Leave the remaining
+tools in a private temporary memory filesystem mounted at the original
+path inside the test namespace. Check every copied file and preserve
+the PG and Neon hashes and the original filesystem for data. Free
+space on the volume increased from 65.94 GB to 77.40 GB.
+The 16 GiB smoke and rejection cases passed again. This full run
+failed both the scheduled assertion and JUnit teardown, without
+triggering the earlier disk pressure condition.
+
+The first 437 timed reports were pending hits. Report 438 started
+500006 µs after the preceding start. It took 193.697 ms and bypassed
+the cache. The remaining completed reports were also bypasses. All
+2361 timed results agreed with the expected rows. Report 2361 took
+818.422 ms. The next slot was 318.9 ms late, beyond the 200 ms
+allowance. The Pageserver then exceeded the ten-second shutdown
+timeout. No post-commit sample exists in this archive.
+
+The original provider can invalidate the image on metadata changes,
+reject a snapshot or lose part of the replay ring. With an open XID,
+loss of the interval prevents a safe rebuild. A scan under PG
+visibility can therefore recur on every subsequent statement. The
+trace records the bypass but cannot identify its first cause. Neither
+zero matched fact events nor the later restartpoint proves ring loss.
+
+Make one additional unchanged run including smoke and rejection
+checks. Record all completed reports and compare the final action
+after commit with the actions under the open transaction. Report
+cleanup only from a run that actually reached it. Keep each verdict
+separate and the two rejected archives ineligible. Additionally show
+per-minute TP and nearest-rank P99 from the four client logs. Use the
+original first transaction start and include the tail in minute 30.
+These are diagnostic breakdowns with no change to the original gates.
+
+Independent review of the second archive counted 437 timed pending
+hits with median and P99 of 23.680 and 25.052 ms, then 1924 bypasses
+with median and P99 of 29.520 and 32.211 ms. Reader identity remained
+constant. The heap reached 2416.59 MiB by 900 seconds without a
+recorded account heap read. No complete 1800-second stream, release
+or reuse observation is available for this attempt. The original
+disk-pressure attempt did record a post-commit hit, 575 recovered
+pages and 45 reused pages but remains excluded by JUnit.
+
+### Final large-buffer reproduction
+
+**Excluded from qualification.** The unchanged 16 GiB smoke and
+rejection checks passed. The third long trial completed 1800 s,
+but the Pageserver recorded disk eviction in minute 30 of its
+periodic checks, about 29 minutes into the transaction stream.
+Available space fell to 16398647296 bytes on an 84151820288-byte
+volume. JUnit reported a teardown error. The official reader rejected
+the run before any counters were extracted. The following values
+describe this rejected attempt only. No combination of the three
+archives qualifies the large-buffer profile.
+
+| Window | Observed TPS | Loss from opening | TP P99 ms |
+| --- | ---: | ---: | ---: |
+| Opening 5 s | 25998.8 | 0% | 0.889 |
+| 0–300 s | 23639.8 | 9.07% | 1.079 |
+| 300–900 s | 19658.4 | 24.39% | 1.301 |
+| 900 s to end | 16893.5 | 35.02% | 1.585 |
+| Closing 5 s | 16186.6 | 37.74% | 1.639 |
+
+The raw logs contained 34090978 transactions. The account heap
+grew from 43.41 to 932.36, 2443.42 and 4390.23 MiB. The index
+reached 68.76 MiB. HOT fractions were 71.28%, 70.65% and 70.66%.
+No account heap block reads were recorded. Primary getpage waits
+totalled about 0.6 s at the end. The second interval already missed
+the throughput gate before the disk warning. Keeping these pages
+in memory did not prevent a slowdown. These counters do not separate
+version traversal, index work, maintenance and other CPU costs.
+
+There were 1293 timed pending hits and 2307 bypasses. Timed report
+1294 took 170.129 ms, with the same reader as the preceding report.
+All scheduled rows agreed. Report P99 was 31.072 ms. Outside the
+3600 slots were the initial build, one pending check and the final
+resolved report. The resolved action was overflow. This proves
+the event history was lost by release. It does not identify the
+first cause of bypass. The next diagnostic should record the
+specific bypass reason, the ring head and consumer position on
+that first transition. Preserve the correctness fallback.
+
+The observed VACUUM took 1.200 s. It recovered 3807536 bytes on
+572 previously full sampled pages. A further 10000 updates took
+0.465 s and reused 37 pages with zero heap growth. This evidence
+cannot supersede the failed invocation. The only eligible complete
+30-minute diagnostic was the default profile, which failed capacity.
+With 256 MiB the supplemental first and second minute rates were
+24559 and 6572 TPS. A successful one-minute trial is insufficient
+to choose a transaction age limit. No safe 16-client retention
+bound has been established.

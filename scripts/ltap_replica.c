@@ -1,6 +1,7 @@
 /* Private read-only PG17 provider. Only an authorized executing backend
  * can enter the dynamic loader. Recovery and monitoring need only PG. */
 #include "ltap_guard.h"
+#include "ltap_cache.h"
 #include "ltap_engine.h"
 
 #include <dlfcn.h>
@@ -165,6 +166,8 @@ replica_run(QueryDesc *desc, ScanDirection direction, uint64 count, bool once)
             if (!ExecCheckPermissions(stmt->rtable, stmt->permInfos, true))
                 ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
                                 errmsg("LTAP report permission denied")));
+            if (ltap_shared_enabled())
+                ltap_require_shape((CustomScan *) root);
         }
         previous_run(desc, direction, count, once);
     }
@@ -257,13 +260,16 @@ check_startup_settings(void)
     static const char *const booleans[] = {
         "ltap.replica_reports", "ltap.track_pages", "ltap.verify",
         "ltap.pause_before_choice", "ltap.pause_after_scan", "ltap.pause_after_submit",
-        "ltap.fail_after_row", "ltap.fail_refresh", "duckdb.log_pg_explain",
+        "ltap.pause_before_copy", "ltap.pause_before_publish",
+        "ltap.fail_after_row", "ltap.fail_refresh",
+        "duckdb.log_pg_explain",
         "duckdb.enable_external_access", "duckdb.allow_community_extensions",
         "duckdb.allow_unsigned_extensions", "duckdb.autoinstall_known_extensions",
         "duckdb.autoload_known_extensions"
     };
     check_limit("ltap.slots", 1, 4, 0);
     check_limit("ltap.page_slots", 16, 65536, 0);
+    check_limit("ltap.shared_groups", 0, LTAP_MAX_SHARED_GROUPS, 0);
     for (size_t i = 0; i < lengthof(booleans); i++)
     {
         const char *configured = GetConfigOption(booleans[i], true, false);
@@ -330,6 +336,8 @@ _PG_init(void)
     check_preload();
     check_startup_settings();
     ltap_init();
+    if (ltap_shared_enabled() && !ltap_replica_reports)
+        elog(ERROR, "ltap.shared_groups requires ltap.replica_reports");
     replica_settings();
     previous_planner = planner_hook ? planner_hook : standard_planner;
     previous_start = ExecutorStart_hook ? ExecutorStart_hook : standard_ExecutorStart;

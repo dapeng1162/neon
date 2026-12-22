@@ -16,16 +16,26 @@ typedef struct LtapStats
     int batches;
     int max_batch;
     int events;
+#ifdef LTAP_DEFERRED
+    uint64 generation;
+    bool saved;
+    bool evicted;
+#endif
 } LtapStats;
 
 extern void ltap_cache_init(void);
+#ifdef LTAP_DEFERRED
+#define LTAP_MAX_SHARED_GROUPS 256
+extern bool ltap_shared_enabled(void);
+#endif
 
 /* False guarantees no callback has run. Only the selective DuckDB reader
  * may request private rescans while replay has pending transactions.
  * Keep the input context alive and do not start another cache operation
  * until synchronous execution and DuckDB teardown release all borrows.
  * No pointer may survive a FETCH. */
-extern bool ltap_cached_scan(Relation fact, Snapshot snapshot, bool partial, bool allow_pending,
+extern bool ltap_cached_scan(Relation fact, Snapshot snapshot, Oid authority,
+                             bool partial, bool allow_pending,
                              LtapConsume consume, void *arg, LtapStats *stats);
 
 /* The pinned Arrow C Data header is C++ only. Keep mutable buffers private

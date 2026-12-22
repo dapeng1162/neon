@@ -6,8 +6,9 @@ import os
 import signal
 import subprocess
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
 from multiprocessing import get_context
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import boto3
 import pytest
@@ -23,8 +24,10 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fixtures.ltap_open_catalog import Catalog
+    from fixtures.ltap_publish import Groups, State
     from fixtures.neon_fixtures import NeonEnvBuilder
     from fixtures.port_distributor import PortDistributor
+    from pyiceberg.table import Table
 
 pytestmark = pytest.mark.skipif(
     os.getenv("LTAP_RESTART") != "1", reason="requires disposable persistent object storage"
@@ -125,6 +128,53 @@ def test_ltap_restart(
     test_output_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _restart(
+        neon_env_builder, port_distributor, test_output_dir, monkeypatch, pages=8, batch_rows=128
+    )
+
+
+def test_ltap_restart_large_batches(
+    neon_env_builder: NeonEnvBuilder,
+    port_distributor: PortDistributor,
+    test_output_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _restart(
+        neon_env_builder, port_distributor, test_output_dir, monkeypatch, pages=32, batch_rows=1024
+    )
+
+
+def _contents(table: Table, state: State, group: int) -> bytes:
+    with table.io.new_input(state.files[group]).open() as source:
+        raw = source.read()
+    assert isinstance(raw, bytes) and len(raw) == state.sizes[group]
+    return raw
+
+
+def _encoded(table: Table, state: State, groups: Groups, cap: int) -> None:
+    """Inspect only freshly encoded files. A copied handoff keeps its original boundaries."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    assert groups and len(groups[0]) > 128
+    for group, rows in groups.items():
+        raw = _contents(table, state, group)
+        footer = pq.read_metadata(pa.BufferReader(raw))
+        assert footer.num_columns == 2 and footer.num_rows == len(rows)
+        assert footer.serialized_size == int.from_bytes(raw[-8:-4], "little")
+        lengths = [footer.row_group(i).num_rows for i in range(footer.num_row_groups)]
+        assert lengths == [min(cap, len(rows) - i) for i in range(0, len(rows), cap)]
+
+
+def _restart(
+    neon_env_builder: NeonEnvBuilder,
+    port_distributor: PortDistributor,
+    test_output_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pages: int,
+    batch_rows: int,
+) -> None:
     import tomllib
 
     import pyarrow as pa
@@ -159,7 +209,7 @@ def test_ltap_restart(
         "s3.secret-access-key": "test",
         "s3.session-token": "",
     }
-    reg = register(env, primary)
+    reg = register(env, primary, pages)
     rows = [(i, "x" * 150) for i in range(1, 1501)]
     with primary.cursor(autocommit=False) as slow:
         slow.execute(
@@ -173,8 +223,29 @@ def test_ltap_restart(
             with _catalog(test_output_dir, storage, False) as (catalog, pid):
                 uuid = catalog.client.load_table(NAME).metadata.table_uuid
                 writer = Publisher(catalog.client, uuid, reg.source, "first")
+                assert writer.batch_rows == 128
+                invalid: tuple[Any, ...] = (
+                    True,
+                    0,
+                    127,
+                    129,
+                    1023,
+                    1025,
+                    128.0,
+                    1024.0,
+                    "1024",
+                    None,
+                )
+                for value in invalid:
+                    with pytest.raises(ValueError, match="invalid Parquet batch size"):
+                        replace(writer, batch_rows=value)
+                if batch_rows != 128:
+                    writer = replace(writer, batch_rows=batch_rows)
                 start = advance(env, reg, writer, verify=True)
                 assert start and start.oracle == rows and start.state.pending == {xid: [0]}
+                initial_table = catalog.client.load_table(NAME)
+                _encoded(initial_table, start.state, start.groups, batch_rows)
+                original_file = _contents(initial_table, start.state, 0)
                 handoff = writer.rotate(start.state, "second")
                 assert handoff.pending == start.state.pending and handoff.lsn == start.state.lsn
                 # Even a handoff-only snapshot replaces the first file for CAS.
@@ -184,11 +255,13 @@ def test_ltap_restart(
                     0
                 ]
                 assert handoff.snapshot_id != start.state.snapshot_id
-                del writer
+                assert _contents(catalog.client.load_table(NAME), handoff, 0) == original_file
+                del initial_table, writer
             assert original.poll() is None
             with _catalog(test_output_dir, storage, True) as (reopened, new_pid):
                 assert new_pid != pid
                 assert Publisher(reopened.client, uuid, reg.source, "second").load() == handoff
+                assert _contents(reopened.client.load_table(NAME), handoff, 0) == original_file
                 with native_reader(reopened) as read:
                     assert read("fresh") == (handoff.snapshot_id, rows)
 
@@ -201,6 +274,8 @@ def test_ltap_restart(
                     url = reopened.table_url.split("/v1/", 1)[0]
                     with closing(RestCatalog("test", uri=url, **storage)) as client:
                         restored = Publisher(client, uuid, reg.source, "second")
+                        assert restored.batch_rows == 128
+                        assert _contents(client.load_table(NAME), handoff, 0) == original_file
                         assert restored.load() == handoff
                         with native_reader(reopened) as read:
                             assert read("fresh") == (handoff.snapshot_id, rows)
@@ -224,6 +299,11 @@ def test_ltap_restart(
                             "candidates"
                         ] == [0]
                         assert restored.load() == result.state
+                        assert set(result.groups) == {0}
+                        assert {
+                            g for g, path in result.state.files.items() if path != handoff.files[g]
+                        } == {0}
+                        _encoded(client.load_table(NAME), result.state, result.groups, 128)
                     del restored
                     primary.stop()
                     with native_reader(reopened) as read:
