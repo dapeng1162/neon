@@ -83,7 +83,7 @@ The [guarded comparison](features/ltap-query-acceleration/VERIFICATION.md#core-c
 found faster bounded reports but failed the startup and first replay
 checks. The [publication comparison](features/ltap-incremental-publish/VERIFICATION.md#final-local-pg17-run)
 met the deadline on the tested stream and found write amplification on
-sparse updates. Both experiments remain opt-in. Engine selection is open.
+sparse updates. Both experiments remain opt-in. The publication method remains open.
 
 The [scan ablation](features/ltap-scan-ablation/PLAN.md) compares the
 same replica with two LFC sizes, a preaggregated SQL control, and separate
@@ -94,12 +94,37 @@ The [replica report experiment](rfcs/2026-12-21-ltap-replica-cache.md)
 runs the original guarded SELECT directly in PG. Its optional executor
 reduces the join to one product per output group. A backend can reuse
 two Arrow fact columns and rebuild only the groups touched by replay.
-Weights are always read under the same PG snapshot. Reuse requires a
+Weights are always read under the same PG snapshot. C reuse requires a
 clean transaction horizon. Uncertain snapshots use streaming aggregation,
 so sustained writes can eliminate cache hits. The
 [operating conditions](../test_runner/regress/ltap-guard.md#replica-report-modes)
 and [measurements](features/ltap-replica-cache/VERIFICATION.md)
 apply only to the private PG17.5 installation.
+
+The [Arrow and DuckDB provider](rfcs/2026-12-21-ltap-arrow-duckdb.md)
+submits either the original bounded join or the reduced expression to
+DuckDB over PG-owned Arrow streams. Each connection owns its cache. A
+clean snapshot can publish a new baseline. During replay, a statement
+can borrow unchanged batches and replace the others privately until the
+next clean frontier. A lost interval requires bypass or full replacement.
+The [standalone provider](../test_runner/regress/ltap-guard.md#deferred-duckdb-loading)
+uses a separate replica installation. It needs no writer-side preload
+or SQL extension. It loads DuckDB on the first authorized execution and
+checks the original PG table and column permissions before each fetch.
+The [ablation and mixed results](features/ltap-arrow-duckdb/VERIFICATION.md)
+separate that cost from replay and subsequent scans. Backend-local
+engine reuse remains experimental. The default installation and report
+mode remain unchanged.
+
+The [incremental publisher](../test_runner/regress/ltap-incremental.md)
+revalidates a branch against its registered physical timeline and stops
+if the stored parent has fallen behind the applied GC cutoff.
+A new source requires a fresh registration and a new table UUID.
+The [restart test](../test_runner/regress/ltap-restart.md) uses
+independent local services to exercise recovery after process loss.
+The [boundary test](../test_runner/regress/ltap-boundary.md) measures
+each commit through a fresh external query, including staged failure
+and retry. A 30-second limit applies to the measured workload.
 
 ## Qualification boundary
 

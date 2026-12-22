@@ -22,13 +22,25 @@ from ltap_scan import LARGE, SMALL, _duration, _expected
 PATH = "test_runner/performance/test_ltap_cache.py"
 CASE = "test_ltap_cache_costs"
 MODES = dict(A="guard", B="guard", O="guard", J="join", P="preagg", R="arrow", D="delta")
+MODES.update(F="duck_join", G="duck_preagg", H="duck_delta")
 ORDER = "".join(MODES)
+MODES["U"] = "duck_reuse"
+REUSE = "ABHU"
+SMOKE = ["DFGH"]
 BLOCKS = [ORDER[i:] + ORDER[:i] for i in range(4)]
 PHASES = ["first", "repeat1", "repeat2", "repeat3", "changed"]
 SOURCES = (PATH, "test_runner/fixtures/ltap_cache.py", "scripts/ltap_cache.py")
 
 
-def values(data: dict[str, Any], key: str, block: int, limit: int) -> dict[str, float]:
+def campaign(smoke: bool, reuse: bool) -> tuple[list[str], int]:
+    if reuse:
+        return (["HU"], SMALL) if smoke else ([REUSE[i:] + REUSE[:i] for i in range(4)], LARGE)
+    return (SMOKE, SMALL) if smoke else (BLOCKS, LARGE)
+
+
+def values(
+    data: dict[str, Any], key: str, block: int, limit: int, reuse: bool = False
+) -> dict[str, float]:
     mode = MODES[key]
     guard = mode == "guard"
     samples = data["samples"]
@@ -71,9 +83,9 @@ def values(data: dict[str, Any], key: str, block: int, limit: int) -> dict[str, 
         ):
             raise ValueError("Wrong guard execution")
         expected = "guard" if guard else "stream"
-        if key in "RD":
+        if key in "RDFGHU":
             expected = (
-                "build" if i == 0 else "hit" if i < 4 else "refresh" if key == "D" else "rebuild"
+                "build" if i == 0 else "hit" if i < 4 else "refresh" if key in "DHU" else "rebuild"
             )
         if sample["action"] != expected:
             raise ValueError(f"Expected {expected} for {phase}, saw {sample['action']}")
@@ -83,14 +95,40 @@ def values(data: dict[str, Any], key: str, block: int, limit: int) -> dict[str, 
         if not guard and (
             any(type(v) is not int or v < 0 for v in stats.values())
             or stats["facts"] != limit
-            or stats["products"] != (limit * 32 if key == "J" else 32)
+            or stats["products"] != (limit * 32 if key in "JF" else 32)
         ):
             raise ValueError("Wrong fact or product count")
+        engine = sample["engine"]
+        if key in "FGHU":
+            if any(type(v) is not int for v in engine.values()) or engine != {
+                "fact_rows": limit,
+                "fact_batches": groups,
+                "weight_rows": 1024,
+                "weight_batches": 1,
+                "join_rows": stats["products"],
+            }:
+                raise ValueError("Incorrect DuckDB input, batch or join count")
+        elif engine:
+            raise ValueError("Unexpected DuckDB Arrow consumer")
+        if reuse and key in "HU":
+            instance = sample["instance"]
+            if (
+                any(type(v) is not int or v < 0 for v in instance.values())
+                or instance["kept"] != int(key == "U")
+                or instance["reused"] != int(key == "U" and i > 0)
+                or (instance["init_ns"] == 0) != bool(instance["reused"])
+                or instance["idle_bytes"] > (8 * 1024 * 1024 if key == "U" else 0)
+                or instance["rss_kib"] <= 0
+                or not 1 <= instance["threads"] <= (2 if key == "U" else 1)
+            ):
+                raise ValueError("Incorrect instance lifetime or process measurements")
+            for field in ("kept", "reused", "init_ns", "idle_bytes", "rss_kib", "threads"):
+                counters[phase + "_" + field] = instance[field]
         if key in "JP" and any(
             stats[field] for field in ("groups", "refreshed", "batches", "max_batch", "events")
         ):
             raise ValueError("Streaming control used a cached image")
-        if key in "RD":
+        if key in "RDFGHU":
             refreshed = 0 if expected == "hit" else 2 if expected == "refresh" else groups
             if (
                 stats["groups"] != groups
@@ -137,9 +175,9 @@ def read_cell(root: Path, key: str, block: int, suffix: str) -> dict[str, Any]:
     return data
 
 
-def summarize(root: Path, smoke: bool) -> dict[str, Any]:
+def summarize(root: Path, smoke: bool, reuse: bool = False) -> dict[str, Any]:
     meta = json.loads((root / "manifest.json").read_text())
-    order, limit = (["D"], SMALL) if smoke else (BLOCKS, LARGE)
+    order, limit = campaign(smoke, reuse)
     if meta["blocks"] != order or meta["limit"] != limit:
         raise ValueError("Incomplete campaign")
     if not smoke:
@@ -165,7 +203,7 @@ def summarize(root: Path, smoke: bool) -> dict[str, Any]:
             if data["tenant"] in tenants:
                 raise ValueError("Tenant reused")
             tenants.add(data["tenant"])
-            for metric, value in values(data, key, block, limit).items():
+            for metric, value in values(data, key, block, limit, reuse).items():
                 runs.setdefault(metric, {}).setdefault(key, []).append(value)
     failures = []
     metrics = {}
@@ -177,17 +215,26 @@ def summarize(root: Path, smoke: bool) -> dict[str, Any]:
         }
         changes = {}
         if not smoke and metric in ("first_ms", "repeat_ms", "changed_ms"):
-            for k in "OJPRD":
+            for k in "HU" if reuse else "OJPRDFGH":
                 for base in "AB":
                     delta = (medians[k] / medians[base] - 1) * 100
                     changes[k + "/" + base] = delta
                     if delta > 20:
                         failures.append(f"{metric} {k}/{base} degraded {delta:.3f}%")
-            for k, base in {
-                "first_ms": [],
-                "repeat_ms": [("P", "J"), ("R", "P")],
-                "changed_ms": [("D", "R")],
-            }[metric]:
+            if reuse:
+                delta = (medians["U"] / medians["H"] - 1) * 100
+                changes["U/H"] = delta
+                if delta > 20 or (metric == "repeat_ms" and delta >= 0):
+                    failures.append(f"{metric} U/H change {delta:.3f}%")
+            for k, base in (
+                []
+                if reuse
+                else {
+                    "first_ms": [],
+                    "repeat_ms": [("P", "J"), ("R", "P"), ("G", "F")],
+                    "changed_ms": [("D", "R"), ("H", "G")],
+                }[metric]
+            ):
                 changes[k + "/" + base] = (medians[k] / medians[base] - 1) * 100
                 if medians[k] >= medians[base]:
                     failures.append(f"No improvement in {metric} {k}/{base}")
@@ -195,7 +242,7 @@ def summarize(root: Path, smoke: bool) -> dict[str, Any]:
     return dict(metrics=metrics, failures=failures)
 
 
-def run(smoke: bool, fixed: Path | None, previous: Path | None) -> Path:
+def run(smoke: bool, fixed: Path | None, previous: Path | None, reuse: bool = False) -> Path:
     stage = Path(os.environ["NEON_BIN"]).resolve()
     bins = {"B": stage}
     prefixes = {"new": Path(os.environ["POSTGRES_DISTRIB_DIR"]).resolve()}
@@ -214,7 +261,7 @@ def run(smoke: bool, fixed: Path | None, previous: Path | None) -> Path:
     parent.mkdir(exist_ok=True, parents=True)
     root = Path(tempfile.mkdtemp(prefix="cache-", dir=parent))
     print(f"Cache reports under {root}", flush=True)
-    order, limit = (["D"], SMALL) if smoke else (BLOCKS, LARGE)
+    order, limit = campaign(smoke, reuse)
     suffix = "-std-fs" if os.getenv("PAGESERVER_VIRTUAL_FILE_IO_ENGINE") == "std-fs" else ""
     meta = dict(
         blocks=order,
@@ -236,13 +283,14 @@ def run(smoke: bool, fixed: Path | None, previous: Path | None) -> Path:
                 POSTGRES_DISTRIB_DIR=str(prefixes[build]),
                 TEST_OUTPUT=str(root / f"{key}{block}"),
                 LTAP_CACHE="1",
+                LTAP_CACHE_REUSE=str(int(reuse)),
                 LTAP_CACHE_LIMIT=str(limit),
                 LTAP_CACHE_BLOCK=str(block),
                 LTAP_CACHE_ARM=key,
                 LTAP_CACHE_MODE=MODES[key],
             )
             run_cases({PATH: (CASE,)}, lfc=True)
-            values(read_cell(root, key, block, suffix), key, block, limit)
+            values(read_cell(root, key, block, suffix), key, block, limit, reuse)
     return root
 
 
@@ -251,10 +299,11 @@ def main() -> None:
     parser.add_argument("--fixed-bin", type=Path)
     parser.add_argument("--previous-prefix", type=Path)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--reuse", action="store_true")
     parser.add_argument("--replay", type=Path)
     args = parser.parse_args()
-    root = args.replay or run(args.smoke, args.fixed_bin, args.previous_prefix)
-    result = summarize(root, args.smoke)
+    root = args.replay or run(args.smoke, args.fixed_bin, args.previous_prefix, args.reuse)
+    result = summarize(root, args.smoke, args.reuse)
     path = root / "summary.json"
     if args.replay:
         if result != json.loads(path.read_text()):

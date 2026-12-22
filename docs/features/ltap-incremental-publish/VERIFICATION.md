@@ -18,13 +18,13 @@ remains a separate result.
 | B1 | Native REST configuration, actual snapshot, repeated reads and self-join across publication, refreshed cache, type/default and position/equality delete probes | PASS |
 | B2 | Unique marker under bounded SHARE NOWAIT, exact committed prefix, quorum, page/segment boundary and pending at bootstrap | PASS |
 | B3 | Long and overlapping transactions, commit only, abort, prepared and subtransactions, crash with pending pages | PASS |
-| B4 | Cross-page key update, HOT, XID wrap, freeze, MultiXact and TOAST | PARTIAL |
+| B4 | Cross-page key update, HOT, XID wrap, freeze, MultiXact and TOAST | PASS |
 | B5 | Truncate/regrow, rewrite and fast add column isolate before unsafe publication | PASS |
 | B6 | Sparse update across several groups, actual Tid Range Scan, unchanged object identities, byte counts and independent same-cut full scans | PASS |
 | B7 | Empty and unchanged rows still commit state, corrupt state and stale writer rejected, kill before/after upload and commit, lost response, reload ancestry and exact live files | PASS |
-| B8 | Lease loss, WAL hole and generation change stop progress, verified rebuild to new UUID | PARTIAL |
-| B9 | Online envelope, no source progress writes, sustained and single commit then 60 seconds idle, actual external version and complete rows within 30 seconds per acknowledgement | PASS for tested stream |
-| B10 | New reader after publisher and source stop, durability with three syncing Safekeepers and persistent services | BLOCKED |
+| B8 | Lease loss, WAL hole and generation change stop progress, verified rebuild to new UUID | PASS |
+| B9 | Online envelope, no source progress writes, sustained and single commit then 60 seconds idle, actual external version and complete rows within 30 seconds per acknowledgement | PASS for both measured streams |
+| B10 | New reader after publisher and source stop, durability with three syncing Safekeepers and persistent services | PASS for local process loss |
 | P | Physical single-update TP interference, four-method selection | PASS for one publication, selection open |
 | G | Dedicated PG17 selection and raw gate | PASS locally, hosted unverified |
 | I | Integration and independent review | BLOCKED |
@@ -41,7 +41,7 @@ incremental input or be timed as part of the production path. Compare
 actual storage, WAL and network bytes and query scan costs. Client-pinned
 or simulated results alone cannot qualify native readers or durability.
 
-## Execution record
+## Earlier execution record
 
 The [closed gate](../../../scripts/ltap_phase3.py) runs the three
 [destination cases](../../../test_runner/regress/test_ltap_iceberg.py),
@@ -66,8 +66,8 @@ specific to standard PG17.5, 8 KiB pages and 16 MiB WAL segments.
   TOAST, and a single cross-group key change on a full page. The
   same-page and cross-page fixtures use different fillfactors. Compare
   both modified blocks, unchanged file names and real Parquet sizes.
-  The epoch boundary case is a Rust unit test. A live cluster has not
-  been advanced through a full XID wrap.
+  The initial epoch boundary case was a Rust unit test. The
+  [later run](#design-3-follow-up) used a live PG17 cluster.
 * B8 covers a start inside a record, a simulated lost lease during
   upload, term change on primary restart and a fresh UUID after
   truncate and regrowth. The stream unit test also rejects an omitted
@@ -204,5 +204,89 @@ Independent review checked all 16 raw transaction logs and JUnit reports,
 the 28 comparisons, all 13 online observations and the 18 cost records.
 Each timed advance and external read overlapped 2,726 to 2,809 completed
 transactions. The measured stream and interference case passed. B4,
-B8 and B10 remain incomplete. The object store was not restarted.
+B8 and B10 were incomplete at that point. The first experiment
+kept the object store running.
 For remaining qualification work see the [plan](PLAN.md#disposition).
+
+### Design 3 additional gates
+
+B4 must observe a real pre-wrap and post-wrap xid8 and static anchor with
+pending and resolved rows. B8 requires an actual cutoff beyond the staged
+LSN, rejected old readpoint, actual new branch, unchanged old UUID/head
+and independent full comparison on rebuild. B10 requires distinct object
+and catalog service processes with independent restart, verified snapshot
+identity and rows after each and with the source off. Preserve failures.
+All three require closed PG17 collection and JUnit verification and CI
+selection. No new acceptance claim for the separate 30-second workload.
+
+
+### Design 3 follow-up
+
+The integrated Linux AArch64 PG17 run passed all ten incremental cases
+plus one wrap and one restart case. The [wrap test](../../../test_runner/regress/ltap-wrap.md)
+held XID 4294959108 open across 4294975489. The static anchors advanced
+from 4294960128 to 4294976512. The last interval contained a 48-byte
+COMMIT with no modified pages and candidate page 0. A separate run
+included an additional WAL record and reached the same state. The
+[history tests](../../../test_runner/regress/ltap-history.md) rejected
+both an applied GC cutoff beyond the stored parent and a switched branch.
+The earlier implementation accepted a switched branch, failing the
+expected error assertion. Fresh registration rebuilt to a different UUID.
+The [restart test](../../../test_runner/regress/ltap-restart.md) recovered
+the REST catalog and the local object service independently. A stale
+writer was rejected, pending pages resolved and an external DuckDB reader
+reproduced the complete snapshot with the source stopped. An independent
+reviewer reran all four cases. Power loss and HA remain untested.
+
+The integrated B9 rerun observed all 13 acknowledgements, with median
+662.24 ms, maximum 965.16 ms and zero 30-second breaches. This stream
+includes idle time. Broader workloads and selection among publication
+methods remain open.
+
+### B9 boundary protocol
+
+Use the same 12 serial commits spaced at least one second apart and
+one isolated commit followed by 60 seconds without writes. Verify the
+10 MiB and 10000-row peak against PostgreSQL and independent expected
+rows. Measure UTF-8 and int4 sizes, update old and new images and the
+100-row and 100 KiB maxima. Verify distinct complete versions, retry
+without gaps, a pinned long read, an intermediate published prefix,
+independent snapshot identity and full results at all observed cuts,
+plus a fresh read after source stop. Require 13 observed commits, no
+breach or pending sample, and retain timing and failure evidence.
+
+### Online boundary results
+
+The [boundary fixture](../../../test_runner/regress/ltap-boundary.md)
+and the original stream used the same PG17.5 and three syncing
+Safekeepers. Each row below represents one functional run. Bootstrap
+includes the initial external read and is separate from commit age.
+Nearest-rank P95 and P99 both select the maximum of thirteen samples.
+All four runs observed every acknowledgement. Pending, unavailable and
+over-limit counts were zero. Each isolated final commit was followed by
+at least 60 seconds of source inactivity.
+
+| Platform | Initial rows | Bootstrap ms | P50 ms | P95, P99 and maximum ms |
+| --- | ---: | ---: | ---: | ---: |
+| Linux AArch64 | 1500 | 1174.41 | 772.97 | 1373.95 |
+| Linux AArch64 | 10000 | 2980.52 | 906.83 | 1264.85 |
+| Linux x86-64 ECS | 1500 | 1083.75 | 801.69 | 1149.88 |
+| Linux x86-64 ECS | 10000 | 3571.54 | 970.38 | 1392.75 |
+
+The online check credits the first completed external query covering
+each version. The full table had to identify exactly one version. Each
+run detected the initial failure after staging, retried from the same
+parent, verified the pinned reader, checked WAL continuity and compared
+every cut with the independent static read. The full twelve-commit
+sequence and the last isolated transaction all counted. A separate
+repeat published the same source version twice. The second observation
+did not overwrite the first. An early AArch64 run during concurrent
+compilation took up to 24756 ms. The ECS boundary overlapped the
+separate wrap test. These are deadline checks on the stated fixtures.
+No throughput comparison across platforms is implied.
+
+ECS also passed the ten incremental cases, the wrap case and the
+persistent service restart case. XIDs 4294959108 and 4294975489 spanned
+the epoch boundary. The final 48 bytes of WAL contained one record,
+no modified pages and a retained candidate page 0. These cases leave
+the repeated multi-method comparison, power loss and HA open.

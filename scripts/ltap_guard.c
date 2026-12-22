@@ -9,15 +9,19 @@
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "catalog/pg_am_d.h"
+#include "catalog/pg_authid.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_namespace_d.h"
 #include "catalog/pg_operator_d.h"
 #include "catalog/pg_type_d.h"
+#include "commands/extension.h"
+#include "foreign/foreign.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "storage/lock.h"
 #include "storage/proc.h"
 #include "tcop/pquery.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
@@ -25,6 +29,7 @@
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 
 #if PG_VERSION_NUM != 170005
 #error Review cached plan and permission handling before changing PG
@@ -36,6 +41,7 @@ static int slots;
 static bool verify;
 static bool pause_before_choice;
 bool ltap_binding;
+bool ltap_replica_reports;
 bool ltap_fail_after_row;
 bool ltap_pause_after_scan;
 
@@ -54,6 +60,8 @@ ltap_init(void)
 {
     RegisterCustomScanMethods(&candidate_methods);
     ltap_report_init();
+    DefineCustomBoolVariable("ltap.replica_reports", "Enable replica-only Arrow reports", NULL,
+                             &ltap_replica_reports, false, PGC_POSTMASTER, 0, NULL, NULL, NULL);
     DefineCustomStringVariable("ltap.tenant_id", "Expected Neon tenant", NULL,
                                &tenant, "", PGC_POSTMASTER, 0, NULL, NULL, NULL);
     DefineCustomStringVariable("ltap.timeline_id", "Expected Neon timeline", NULL,
@@ -70,6 +78,26 @@ ltap_init(void)
                              &ltap_fail_after_row, false, PGC_SUSET, 0, NULL, NULL, NULL);
     DefineCustomBoolVariable("ltap.pause_after_scan", "Test cancellation after scan startup", NULL,
                              &ltap_pause_after_scan, false, PGC_SUSET, 0, NULL, NULL, NULL);
+}
+
+/* The standalone route has no pg_duckdb SQL objects or user metadata.
+ * Check the live catalogs even when a cached plan or cursor predates DDL.
+ * A missing group cannot confer privileges, even on a superuser. */
+Oid
+ltap_replica_role(const char *name)
+{
+    if (!ltap_replica_reports || !name || strcmp(name, "ltap_analytics") ||
+        OidIsValid(get_extension_oid("pg_duckdb", true)) ||
+        OidIsValid(get_foreign_data_wrapper_oid("duckdb", true)))
+        return InvalidOid;
+
+    HeapTuple tuple = SearchSysCache1(AUTHNAME, CStringGetDatum(name));
+    if (!HeapTupleIsValid(tuple))
+        return InvalidOid;
+    Form_pg_authid group = (Form_pg_authid) GETSTRUCT(tuple);
+    Oid role = group->rolcanlogin ? InvalidOid : group->oid;
+    ReleaseSysCache(tuple);
+    return OidIsValid(role) && has_privs_of_role(GetUserId(), role) ? role : InvalidOid;
 }
 
 static bool
@@ -283,15 +311,19 @@ ltap_wrap(PlannedStmt *native, Query *candidate)
  * check. BeginCustomScan verifies DuckDB's prepared result types.
  * The local report provider produces int8 directly. */
 static void
-use_scan(PlannedStmt *plan, Query *query, const CustomScanMethods *methods, int slot)
+use_scan(PlannedStmt *plan, Query *query, const CustomScanMethods *methods,
+         int slot, int mode, Oid role)
 {
-    bool local = ltap_report_enabled();
+    bool local = mode != 0;
     CustomScan *scan = makeNode(CustomScan);
     RangeTblEntry *rte = makeNode(RangeTblEntry);
     List *names = NIL;
     int varno = list_length(plan->rtable) + 1;
     scan->methods = local ? &ltap_report_methods : methods;
-    scan->custom_private = list_make3(query, makeInteger(slot), makeInteger((int) GetUserId()));
+    /* This is the private plan of this execution. A valid role identifies
+     * the standalone authority. InvalidOid denotes the registered adapter. */
+    scan->custom_private = list_make5(query, makeInteger(slot), makeInteger((int) GetUserId()),
+                                     makeInteger(mode), makeInteger((int) role));
     for (int i = 1; i <= 2; i++)
     {
         TargetEntry *output = copyObject(list_nth_node(TargetEntry, query->targetList, i - 1));
@@ -366,7 +398,7 @@ ltap_wrapped(QueryDesc *desc)
 }
 
 void
-ltap_choose(QueryDesc *desc, int flags, bool allowed, const CustomScanMethods *methods)
+ltap_choose(QueryDesc *desc, int flags, bool allowed, Oid role, const CustomScanMethods *methods)
 {
     if (!ltap_wrapped(desc))
         return;
@@ -384,7 +416,8 @@ ltap_choose(QueryDesc *desc, int flags, bool allowed, const CustomScanMethods *m
         DirectFunctionCall1(pg_advisory_xact_lock_int8, Int64GetDatum(331101));
 
     ParamListInfo params = desc->params;
-    if (!allowed || XactIsoLevel != XACT_READ_COMMITTED || IsSubTransaction() ||
+    int mode = ltap_requested_mode(ltap_replica_reports);
+    if (!allowed || mode < 0 || XactIsoLevel != XACT_READ_COMMITTED || IsSubTransaction() ||
         (flags & (EXEC_FLAG_BACKWARD | EXEC_FLAG_MARK)) ||
         (params && (params->paramFetch || params->numParams != 1 || params->params[0].ptype != INT4OID)) ||
         !valid_report(query) || StatementTimeout <= 0 || StatementTimeout > 60000)
@@ -400,7 +433,7 @@ ltap_choose(QueryDesc *desc, int flags, bool allowed, const CustomScanMethods *m
             continue;
         if (verify && !(flags & EXEC_FLAG_EXPLAIN_ONLY))
             reference(desc);
-        use_scan(plan, query, methods, i);
+        use_scan(plan, query, methods, i, mode, role);
         return;
     }
     elog(NOTICE, "LTAP native fallback: no available slot");

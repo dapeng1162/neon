@@ -11,52 +11,14 @@ import psycopg2
 import pytest
 from fixtures.ltap import RC, Rows, catch_up
 from fixtures.ltap_cache import TRACE, configure, replicas, trace
-from fixtures.ltap_guard import REPORT, compare_notices
-from fixtures.ltap_rc import table_scans
+from fixtures.ltap_guard import REPORT
+from fixtures.ltap_reports import EDGE, PARAM, _check, _native, _reference
 from fixtures.utils import query_scalar, wait_until
 
 if TYPE_CHECKING:
     from fixtures.neon_fixtures import NeonEnv
-    from psycopg2.extensions import cursor
 
 pytestmark = pytest.mark.skipif(os.getenv("LTAP_GUARD") != "1", reason="Private PG17 guard")
-
-EDGE = [(-2147483648, 0), (-2, 66), (0, 192), (2147483647, 32)]
-PARAM = REPORT.replace("GROUP BY", "WHERE fact.bucket >= $1 GROUP BY")
-
-
-def _reference(reader: cursor, mode: str = "delta") -> None:
-    configure(reader, mode)
-    reader.execute("SET ltap.verify=on")
-    reader.execute("SET ROLE analyst")
-
-
-def _check(
-    reader: cursor,
-    rows: Rows,
-    action: str,
-    sql: str = REPORT,
-    mode: str = "delta",
-) -> dict[str, int]:
-    reader.connection.notices.clear()
-    reader.execute(sql)
-    assert reader.description and [x.type_code for x in reader.description] == [23, 20]
-    assert reader.fetchall() == rows
-    assert not table_scans(reader)
-    compare_notices(reader.connection.notices, rows)
-    actual, stats = trace(reader, mode)
-    assert actual == action, (reader.connection.notices, action)
-    if mode != "join":
-        assert stats["products"] == len(rows)
-    return stats
-
-
-def _native(reader: cursor, rows: Rows, sql: str = REPORT) -> None:
-    reader.connection.notices.clear()
-    reader.execute(sql)
-    assert reader.fetchall() == rows
-    assert not any(TRACE.search(n) or "LTAP bound" in n for n in reader.connection.notices)
-    assert not table_scans(reader)
 
 
 def test_ltap_cache_report(neon_simple_env: NeonEnv) -> None:

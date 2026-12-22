@@ -9,63 +9,27 @@ from uuid import uuid4
 
 import psycopg2
 import pytest
-from fixtures.common_types import Lsn
-from fixtures.ltap_incremental import Publication, advance, reference_rows, register
+from fixtures import ltap_source
+from fixtures.ltap_incremental import Publication, advance, register
 from fixtures.ltap_open_reader import native_reader
-from fixtures.neon_fixtures import wait_for_last_flush_lsn
+from fixtures.ltap_source import _seed, _wait
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from pathlib import Path
 
     from fixtures.ltap_open_catalog import Catalog
     from fixtures.ltap_publish import Publisher
-    from fixtures.neon_fixtures import Endpoint, NeonEnv, NeonEnvBuilder
+    from fixtures.neon_fixtures import NeonEnvBuilder
     from fixtures.remote_storage import MockS3Server
     from mypy_boto3_s3 import S3Client
+    from psycopg2.extensions import cursor
 
 pytestmark = pytest.mark.skipif(
     os.getenv("LTAP_INCREMENTAL") != "1", reason="requires the LTAP incremental dependencies"
 )
 
 
-@pytest.fixture
-def target(
-    mock_s3_server: MockS3Server,
-    mock_s3_client: S3Client,
-    test_output_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[tuple[Catalog, Publisher]]:
-    monkeypatch.setenv("AWS_REQUEST_CHECKSUM_CALCULATION", "WHEN_REQUIRED")
-    monkeypatch.setenv("AWS_RESPONSE_CHECKSUM_VALIDATION", "WHEN_REQUIRED")
-    from fixtures.ltap_open import NAME
-    from fixtures.ltap_open_catalog import test_catalog
-    from fixtures.ltap_publish import Publisher
-
-    bucket = f"ltap-{uuid4().hex}"
-    mock_s3_client.create_bucket(Bucket=bucket)
-    with test_catalog(test_output_dir, mock_s3_server, bucket) as catalog:
-        table_uuid = catalog.client.load_table(NAME).metadata.table_uuid
-        yield catalog, Publisher(catalog.client, table_uuid, "unbound", uuid4().hex)
-
-
-def _seed(env: NeonEnv, *, fillfactor: int = 65) -> Endpoint:
-    primary = env.endpoints.create_start(
-        "main", config_lines=["fsync=on", "synchronous_commit=on", "max_prepared_transactions=16"]
-    )
-    primary.safe_psql(f"""CREATE TABLE public.items (id integer PRIMARY KEY, value text NOT NULL)
-        WITH (fillfactor={fillfactor},autovacuum_enabled=false);
-        INSERT INTO public.items SELECT g,repeat('x',150) FROM generate_series(1,1500) g""")
-    return primary
-
-
-def _wait(env: NeonEnv, primary: Endpoint) -> None:
-    # Only the deterministic differential tests synchronize here. Supplying
-    # the flush position explicitly avoids a test helper CHECKPOINT.
-    pos = Lsn(primary.safe_psql_scalar("SELECT pg_current_wal_flush_lsn()"))
-    wait_for_last_flush_lsn(
-        env, primary, env.initial_tenant, env.initial_timeline, last_flush_lsn=pos
-    )
+target = ltap_source.target
 
 
 def test_ltap_pending(neon_env_builder: NeonEnvBuilder, target: tuple[Catalog, Publisher]) -> None:
@@ -280,133 +244,17 @@ def test_ltap_fencing(
 def test_ltap_online(
     neon_env_builder: NeonEnvBuilder, target: tuple[Catalog, Publisher], test_output_dir: Path
 ) -> None:
-    import json
     import time
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event, Lock
 
-    from fixtures.ltap import VisibilityProbe
+    from fixtures.ltap_online import run_online
 
-    neon_env_builder.num_safekeepers = 3
-    neon_env_builder.safekeepers_enable_fsync = True
-    env = neon_env_builder.init_start(initial_tenant_conf={"lsn_lease_length": "5m"})
-    primary = _seed(env)
-    assert primary.safe_psql(
-        "SELECT current_setting('fsync'),current_setting('synchronous_commit')"
-    ) == [("on", "on")]
-    catalog, unbound = target
-    reg = register(env, primary, 32)
-    writer = replace(unbound, source=reg.source)
-    first = advance(env, reg, writer)
-    assert first
-    initial = [(i, "x" * 150) for i in range(1, 1501)]
-    probe = VisibilityProbe("items", initial)
-    lock = Lock()
-    started = Event()
-    count = 12
-    observations: list[dict[str, int]] = []
-    rows = dict(initial)
-
-    def change(version: int) -> None:
-        # Vary ordinary business data. No progress row, heartbeat or
-        # supplemental flush is available to the publisher.
+    def update(cur: cursor, rows: dict[int, str], version: int) -> tuple[int, dict[str, int | str]]:
         value = f"revision {version}"
-        with primary.cursor() as cur, lock:
-            cur.execute("UPDATE items SET value=%s WHERE id BETWEEN 1 AND 100", (value,))
-            ack = time.monotonic_ns()
-            assert cur.rowcount == 100
-            rows.update(dict.fromkeys(range(1, 101), value))
-            probe.commit(version, sorted(rows.items()), ack)
-            started.set()
+        cur.execute("UPDATE items SET value=%s WHERE id BETWEEN 1 AND 100", (value,))
+        ack = time.monotonic_ns()
+        assert cur.rowcount == 100
+        rows.update(dict.fromkeys(range(1, 101), value))
+        return ack, {"operation": "update", "rows": cur.rowcount}
 
-    def workload() -> None:
-        for version in range(1, count + 1):
-            if version > 1:
-                time.sleep(1)
-            change(version)
-
-    def fail() -> None:
-        raise TimeoutError("staged batch interrupted")
-
-    def report() -> None:
-        with lock:
-            data = probe.report(time.monotonic_ns())
-            data["publications"] = observations
-            (test_output_dir / "visibility.json").write_text(json.dumps(data, indent=2))
-
-    try:
-        with native_reader(catalog) as long, native_reader(catalog) as read:
-            assert long("open") == read("fresh") == (first.state.snapshot_id, initial)
-
-            previous = first.state
-
-            def drain(limit: int) -> None:
-                nonlocal previous
-                deadline = time.monotonic() + 30
-                while probe.visible < limit:
-                    if time.monotonic() > deadline:
-                        raise TimeoutError("external query deadline")
-                    begin = time.monotonic_ns()
-                    result = advance(env, reg, writer)
-                    if result is None:
-                        time.sleep(0.1)
-                        continue
-                    snapshot, actual = read("fresh")
-                    with lock:
-                        finished = time.monotonic_ns()
-                        assert snapshot == result.state.snapshot_id
-                        version = 0 if actual == initial else int(actual[0][1].split()[1])
-                        probe.observe(version, actual, finished)
-                        observations.append(
-                            {
-                                "lsn": result.state.lsn,
-                                "snapshot": snapshot,
-                                "version": version,
-                                "elapsed_ns": finished - begin,
-                                "groups": len(result.groups),
-                                "wal_bytes": result.changes["wal_bytes"],
-                                "parquet_bytes": sum(
-                                    result.state.sizes[g]
-                                    for g, path in result.state.files.items()
-                                    if previous.files.get(g) != path
-                                ),
-                            }
-                        )
-                    previous = result.state
-                    report()
-
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                job = pool.submit(workload)
-                assert started.wait(5)
-                # The first cut may still be the registration cut. Wait for
-                # the first real advance without adding any source writes.
-                with pytest.raises(TimeoutError, match="staged batch interrupted"):
-                    deadline = time.monotonic() + 10
-                    while time.monotonic() < deadline:
-                        if advance(env, reg, writer, before_commit=fail) is not None:
-                            pytest.fail("injected failure did not reach the commit")
-                        time.sleep(0.05)
-                assert writer.load() == first.state
-                assert read("fresh") == (first.state.snapshot_id, initial)
-                drain(count)
-                job.result()
-            assert any(0 < item["version"] < count for item in observations)
-            assert long("close") == (first.state.snapshot_id, initial)
-            time.sleep(1)
-            change(count + 1)
-            idle = time.monotonic() + 60
-            drain(count + 1)
-            probe.require_complete(time.monotonic_ns())
-            time.sleep(max(0, idle - time.monotonic()))
-            last = writer.load()
-            assert last and read("fresh") == (last.snapshot_id, sorted(rows.items()))
-        # Reopen every measured cut separately, outside the timed path.
-        assert reference_rows(env, first.state.lsn) == initial
-        for sample in observations:
-            assert reference_rows(env, sample["lsn"]) == probe.expected[sample["version"]]
-        env.stop()
-        with native_reader(catalog) as fresh:
-            assert fresh("fresh") == (last.snapshot_id, sorted(rows.items()))
-    finally:
-        report()
-    probe.require_complete(time.monotonic_ns())
+    initial = [(i, "x" * 150) for i in range(1, 1501)]
+    run_online(neon_env_builder, target, test_output_dir, _seed, initial, update)

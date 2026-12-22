@@ -4,7 +4,9 @@
 +#include "ltap_guard.h"
 @@ -31,0 +33 @@
 +#include "pgduckdb/pgduckdb_userdata_cache.hpp"
-@@ -276,11 +278,5 @@
+@@ -274,13 +276,8 @@
+-	if (pgduckdb::IsExtensionRegistered()) {
+-		if (pgduckdb::NeedsDuckdbExecution(parse)) {
 -			pgduckdb::TriggerActivity();
 -			pgduckdb::IsAllowedStatement(parse, true);
 -
@@ -16,38 +18,60 @@
 -				return duckdbPlan;
 -			}
 -			/* If we can't create a plan, we'll fall back to Postgres */
++	bool registered = pgduckdb::IsExtensionRegistered();
++	if (registered || ltap_replica_reports) {
++		if (registered && pgduckdb::NeedsDuckdbExecution(parse)) {
 +			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 +			                errmsg("DuckDB-only statements are disabled in the LTAP installation")));
 +		}
 +		if (Query *candidate = ltap_candidate(parse, cursor_options)) {
 +			return ltap_wrap(prev_planner_hook(parse, query_string, cursor_options, bound_params), candidate);
-@@ -421,0 +418,5 @@
-+extern "C" bool
-+ltap_report_allowed(void) {
-+	return pgduckdb::IsExtensionRegistered() && pgduckdb::IsDuckdbExecutionAllowed();
+@@ -288 +285 @@
+-		if (parse->commandType != CMD_SELECT && !pgduckdb::pg::AllowWrites()) {
++		if (registered && parse->commandType != CMD_SELECT && !pgduckdb::pg::AllowWrites()) {
+@@ -421,0 +419,29 @@
++static bool
++LtapAllowed(bool registered, Oid &role) {
++	using namespace pgduckdb;
++	if (ltap_replica_reports) {
++		if (registered) {
++			return false;
++		}
++		role = ltap_replica_role(duckdb_postgres_role);
++		if (!OidIsValid(role)) {
++			return false;
++		}
++	} else if (!registered || !IsDuckdbExecutionAllowed() || IsMotherDuckEnabled()) {
++		return false;
++	}
++	return !duckdb_enable_external_access && !duckdb_autoinstall_known_extensions &&
++	       !duckdb_allow_unsigned_extensions && !duckdb_allow_community_extensions &&
++	       !*duckdb_allowed_directories && !duckdb_autoload_known_extensions &&
++	       duckdb_threads > 0 && duckdb_threads <= 4 && duckdb_maximum_memory > 0 &&
++	       duckdb_maximum_memory <= 512 && strcmp(duckdb_max_temp_directory_size, "64MB") == 0 &&
++	       duckdb_async_threads == 0 && duckdb_max_workers_per_postgres_scan == 0 &&
++	       duckdb_threads_for_postgres_scan <= 4;
 +}
 +
-@@ -424,2 +425,15 @@
++extern "C" bool
++ltap_report_allowed(Oid role) {
++	Oid current = InvalidOid;
++	return LtapAllowed(pgduckdb::IsExtensionRegistered(), current) && current == role;
++}
++
+@@ -424,2 +450,7 @@
 -	pgduckdb::executor_nest_level++;
 -	if (!pgduckdb::IsExtensionRegistered()) {
 +	using namespace pgduckdb;
 +	bool registered = IsExtensionRegistered();
-+	bool allowed = registered && ltap_wrapped(queryDesc) && executor_nest_level == 0 &&
-+	               IsDuckdbExecutionAllowed() &&
-+	               !duckdb_enable_external_access && !duckdb_autoinstall_known_extensions &&
-+	               !duckdb_allow_unsigned_extensions && !duckdb_allow_community_extensions &&
-+	               !*duckdb_allowed_directories && !IsMotherDuckEnabled() &&
-+	               !duckdb_autoload_known_extensions && duckdb_threads > 0 && duckdb_threads <= 4 &&
-+	               duckdb_maximum_memory > 0 && duckdb_maximum_memory <= 512 &&
-+	               strcmp(duckdb_max_temp_directory_size, "64MB") == 0 &&
-+	               duckdb_async_threads == 0 && duckdb_max_workers_per_postgres_scan == 0 &&
-+	               duckdb_threads_for_postgres_scan <= 4;
-+	ltap_choose(queryDesc, eflags, allowed, &duckdb_scan_scan_methods);
++	Oid role = InvalidOid;
++	bool allowed = ltap_wrapped(queryDesc) && executor_nest_level == 0 && LtapAllowed(registered, role);
++	ltap_choose(queryDesc, eflags, allowed, role, &duckdb_scan_scan_methods);
 +	executor_nest_level++;
 +	if (!registered) {
-@@ -458,0 +473 @@
+@@ -458,0 +490 @@
 +	ltap_release(queryDesc->plannedstmt, &duckdb_scan_scan_methods);
-@@ -600 +615,2 @@
+@@ -600 +632,2 @@
 -	DuckdbInitUtilityHook();
 +	/* Leave COPY and utility commands in PostgreSQL. */
 +	ltap_init();

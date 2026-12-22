@@ -28,6 +28,34 @@ def trace(cur: cursor, mode: str) -> tuple[str, dict[str, int]]:
     return matches[0][2], dict(zip(FIELDS, map(int, matches[0].groups()[2:]), strict=True))
 
 
+DUCK_TRACE = re.compile(
+    r"LTAP DuckDB mode=(\w+) fact_rows=(\d+) fact_batches=(\d+) "
+    r"weight_rows=(\d+) weight_batches=(\d+) join_rows=(\d+)"
+)
+
+
+def engine_trace(cur: cursor, mode: str) -> dict[str, int]:
+    matches = [m for n in cur.connection.notices if (m := DUCK_TRACE.search(n))]
+    if not mode.startswith("duck_"):
+        assert not matches
+        return {}
+    assert len(matches) == 1 and matches[0][1] == mode, cur.connection.notices
+    fields = ("fact_rows", "fact_batches", "weight_rows", "weight_batches", "join_rows")
+    return dict(zip(fields, map(int, matches[0].groups()[1:]), strict=True))
+
+
+INSTANCE_TRACE = re.compile(
+    r"LTAP instance reused=([01]) kept=([01]) init_ns=(\d+) idle_bytes=(\d+)\s*$"
+)
+
+
+def instance_trace(cur: cursor) -> dict[str, int]:
+    matches = [m for n in cur.connection.notices if (m := INSTANCE_TRACE.search(n))]
+    assert len(matches) == 1, cur.connection.notices
+    fields = ("reused", "kept", "init_ns", "idle_bytes")
+    return dict(zip(fields, map(int, matches[0].groups()), strict=True))
+
+
 def configure(cur: cursor, mode: str) -> None:
     cur.execute("SET statement_timeout='60s'")
     cur.execute("SET duckdb.log_pg_explain=on")

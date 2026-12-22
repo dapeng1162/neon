@@ -102,7 +102,19 @@ work=$(mktemp -d)
 poetry run python -m pip install --only-binary=:all: --no-deps \
   --target "$work/python" -r scripts/ltap-requirements.txt
 PYTHONPATH="$work/python" ./scripts/ltap_phase3.py --guard-prefix "$work/guard"
+PYTHONPATH="$work/python" ./scripts/ltap_phase3.py --suite boundary
 PYTHONPATH="$work/python" ./scripts/ltap_publish_mix.py --smoke
+POSTGRES_DISTRIB_DIR="$work/guard" ./scripts/ltap_engine_mix.py --smoke
+./scripts/ltap_pg_duckdb.sh "$work/replica" --replica
+POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_phase3.py --suite deferred
+POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_engine_mix.py --deferred --smoke
+POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_engine_mix.py --deferred --steady --smoke
+./scripts/ltap_wrap.sh "$work/wrap"
+PYTHONPATH="$work/python" POSTGRES_DISTRIB_DIR="$work/wrap" \
+  ./scripts/ltap_phase3.py --suite wrap
+./scripts/ltap_object_store.sh "$work/storage"
+PYTHONPATH="$work/python" LTAP_WEED="$work/storage/weed" \
+  ./scripts/ltap_phase3.py --suite restart
 ```
 
 Use `--suite guard --guard-prefix "$work/guard"` for guarded SQL alone or
@@ -110,7 +122,11 @@ Use `--suite guard --guard-prefix "$work/guard"` for guarded SQL alone or
 [physical publisher](regress/ltap-incremental.md) and [external reader](regress/ltap-iceberg.md).
 Each invocation checks the collected names and final JUnit outcomes in a
 fresh output directory. The dedicated CI step uses both suites, including
-a mixed guarded report and a serial comparison of publication costs. It
+a mixed guarded report and a serial comparison of publication costs.
+Run the [boundary workload](regress/ltap-boundary.md),
+[epoch crossing](regress/ltap-wrap.md) and
+[service restarts](regress/ltap-restart.md) separately as shown above.
+These suites require different installations. The dedicated job
 also runs one incremental batch during the TP workload and a small
 [scan and column cache experiment](performance/README.md#ltap-scan-ablation)
 and the [online report ablation](performance/README.md#ltap-online-report-ablation)

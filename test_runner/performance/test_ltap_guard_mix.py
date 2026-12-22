@@ -100,6 +100,8 @@ def _steady(
     (output / "long.json").write_text(
         json.dumps(
             dict(
+                tenant=str(tenant),
+                timeline=str(timeline),
                 metrics=metrics,
                 transactions=count,
                 elapsed_ns=elapsed,

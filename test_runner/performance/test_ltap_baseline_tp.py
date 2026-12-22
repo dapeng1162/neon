@@ -17,6 +17,8 @@ from fixtures.pageserver.utils import wait_for_last_record_lsn
 from fixtures.utils import USE_LFC, query_scalar
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from fixtures.benchmark_fixture import NeonBenchmarker
     from fixtures.neon_fixtures import Endpoint, NeonEnv, PgBin
 
@@ -80,6 +82,8 @@ def measure_tp(
     zenbenchmark: NeonBenchmarker,
     test_output_dir: Path,
     concurrent_reads: AbstractContextManager[None] | None = None,
+    *,
+    after_warmup: Callable[[], None] | None = None,
 ) -> None:
     """Run exactly the same transaction stream with or without a replica reader."""
     env = primary.env
@@ -98,6 +102,9 @@ def measure_tp(
         _check_run(pg_bin.run_capture([*cmd, f"-t{WARMUP}", dsn]), WARMUP)
         history = "SELECT count(*) FROM pgbench_history"
         assert query_scalar(cur, history) == CLIENTS * WARMUP
+
+        if after_warmup is not None:
+            after_warmup()
 
         # Explicit flush positions avoid forcing a checkpoint at either boundary.
         flush = "SELECT pg_current_wal_flush_lsn()"

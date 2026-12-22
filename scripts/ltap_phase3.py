@@ -11,6 +11,25 @@ from ltap_baseline import run_cases
 from ltap_guard_mix import MIX, _run_values
 
 GUARD = {
+    "test_runner/regress/test_ltap_reuse.py": (
+        "test_ltap_reuse_report",
+        "test_ltap_reuse_lifetime",
+    ),
+    "test_runner/regress/test_ltap_replica_engine.py": (
+        "test_ltap_replica_engine",
+        "test_ltap_replica_opt_in",
+        "test_ltap_replica_policy",
+    ),
+    "test_runner/regress/test_ltap_busy.py": (
+        "test_ltap_busy_commit",
+        "test_ltap_busy_move",
+        "test_ltap_busy_cursor",
+        "test_ltap_busy_overflow",
+    ),
+    "test_runner/regress/test_ltap_engine.py": (
+        "test_ltap_engine_report",
+        "test_ltap_engine_lifetime",
+    ),
     "test_runner/regress/test_ltap_cache.py": (
         "test_ltap_cache_report",
         "test_ltap_cache_replay",
@@ -26,7 +45,23 @@ GUARD = {
         "test_ltap_guard_limits",
     ),
 }
+BOUNDARY = {"test_runner/regress/test_ltap_boundary.py": ("test_ltap_boundary",)}
+DEFERRED = {
+    "test_runner/regress/test_ltap_deferred.py": (
+        "test_ltap_deferred_report",
+        "test_ltap_deferred_policy",
+        "test_ltap_deferred_loader",
+        "test_ltap_deferred_slots",
+        "test_ltap_deferred_sessions",
+    ),
+}
+WRAP = {"test_runner/regress/test_ltap_wrap.py": ("test_ltap_wrap",)}
+RESTART = {"test_runner/regress/test_ltap_restart.py": ("test_ltap_restart",)}
 INCREMENTAL = {
+    "test_runner/regress/test_ltap_history.py": (
+        "test_ltap_expired_history",
+        "test_ltap_branch_rebind",
+    ),
     "test_runner/performance/test_ltap_publish.py": ("test_ltap_publish_costs",),
     "test_runner/regress/test_ltap_iceberg.py": (
         "test_ltap_iceberg_native",
@@ -44,11 +79,37 @@ INCREMENTAL = {
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("guard", "incremental", "all"), default="all")
+    parser.add_argument(
+        "--suite",
+        choices=("guard", "incremental", "all", "wrap", "restart", "deferred", "boundary"),
+        default="all",
+    )
     parser.add_argument(
         "--guard-prefix", type=Path, help="separate PG installation built with --guard"
     )
     args = parser.parse_args()
+    if args.suite == "boundary":
+        os.environ.update(LTAP_BOUNDARY="1", LTAP_INCREMENTAL="1")
+        run_cases(BOUNDARY)
+        return
+    if args.suite == "deferred":
+        prefix = os.environ.get("POSTGRES_DISTRIB_DIR")
+        if not prefix or not (Path(prefix) / "v17/lib/postgresql/ltap_replica.so").is_file():
+            parser.error("use POSTGRES_DISTRIB_DIR pointing to a separate --replica prefix")
+        os.environ.update(LTAP_DEFERRED="1")
+        run_cases(DEFERRED, lfc=True)
+        return
+    # The two process-level suites use extra tools in separate installations.
+    if args.suite == "wrap":
+        os.environ.update(LTAP_INCREMENTAL="1", LTAP_WRAP="1")
+        run_cases(WRAP)
+        return
+    if args.suite == "restart":
+        if not os.getenv("LTAP_WEED"):
+            parser.error("pass LTAP_WEED pointing at the pinned object server")
+        os.environ.update(LTAP_INCREMENTAL="1", LTAP_RESTART="1")
+        run_cases(RESTART)
+        return
     if args.suite != "incremental" and not args.guard_prefix:
         parser.error("pass --guard-prefix to run guarded SQL")
     parent = os.environ.get("TEST_OUTPUT", "test_output")

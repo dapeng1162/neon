@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import os
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from fixtures.benchmark_fixture import MetricReport
 from fixtures.ltap import catch_up
-from fixtures.ltap_cache import configure, replicas, trace
+from fixtures.ltap_cache import configure, engine_trace, instance_trace, replicas, trace
 from fixtures.ltap_guard import REPORT
 from fixtures.ltap_rc import table_scans
 from fixtures.utils import query_scalar
@@ -18,8 +19,6 @@ from fixtures.utils import query_scalar
 from performance.test_ltap_scan import _read_counts
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from fixtures.benchmark_fixture import NeonBenchmarker
     from fixtures.neon_fixtures import NeonEnv
 
@@ -33,7 +32,9 @@ def test_ltap_cache_costs(
     limit = int(os.environ["LTAP_CACHE_LIMIT"])
     mode = os.environ["LTAP_CACHE_MODE"]
     code = os.environ["LTAP_CACHE_ARM"]
-    primary, replica = replicas(env, limit=limit, tracking=None if code in "AB" else code in "RD")
+    primary, replica = replicas(
+        env, limit=limit, tracking=None if code in "AB" else code in "RDFGHU"
+    )
     amounts = [0] * 32
     for i in range(1, limit + 1):
         amounts[i % 32] += i % 97
@@ -83,6 +84,14 @@ def test_ltap_cache_costs(
                 action, stats = "guard", {}
             else:
                 action, stats = trace(reader, mode)
+            lifetime = {}
+            if os.getenv("LTAP_CACHE_REUSE") == "1" and code in "HU":
+                lifetime = instance_trace(reader)
+                pid = reader.connection.get_backend_pid()
+                status = Path(f"/proc/{pid}/status").read_text().splitlines()
+                for name, field in (("VmRSS:", "rss_kib"), ("Threads:", "threads")):
+                    (value,) = (line.split()[1] for line in status if line.startswith(name))
+                    lifetime[field] = int(value)
             after = _read_counts(monitor, reader)
             samples.append(
                 dict(
@@ -93,6 +102,8 @@ def test_ltap_cache_costs(
                     bound=bound,
                     action=action,
                     stats=stats,
+                    engine=engine_trace(reader, mode),
+                    instance=lifetime,
                     before=before,
                     after=after,
                 )

@@ -20,9 +20,12 @@ typedef struct LtapStats
 
 extern void ltap_cache_init(void);
 
-/* False guarantees no callback has run. Column pointers are borrowed
- * for the duration of one callback only. */
-extern bool ltap_cached_scan(Relation fact, Snapshot snapshot, bool partial,
+/* False guarantees no callback has run. Only the selective DuckDB reader
+ * may request private rescans while replay has pending transactions.
+ * Keep the input context alive and do not start another cache operation
+ * until synchronous execution and DuckDB teardown release all borrows.
+ * No pointer may survive a FETCH. */
+extern bool ltap_cached_scan(Relation fact, Snapshot snapshot, bool partial, bool allow_pending,
                              LtapConsume consume, void *arg, LtapStats *stats);
 
 /* The pinned Arrow C Data header is C++ only. Keep mutable buffers private

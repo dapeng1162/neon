@@ -124,11 +124,11 @@ ltap_cache_init(void)
  * through the prefix. Every later reference stays in the ring, even if
  * replay advances during a scan. A delayed FETCH cannot move the fence. */
 static bool
-clean_prefix(Snapshot snapshot, uint64 *head, FullTransactionId *next)
+capture_prefix(Snapshot snapshot, uint64 *head, FullTransactionId *next)
 {
     if (!ring || snapshot->snapshot_type != SNAPSHOT_MVCC || !snapshot->takenDuringRecovery ||
-        snapshot->suboverflowed || snapshot->xcnt || snapshot->subxcnt ||
-        snapshot->xmin != snapshot->xmax)
+        snapshot->suboverflowed || snapshot->xcnt ||
+        !TransactionIdIsNormal(snapshot->xmin) || !TransactionIdIsNormal(snapshot->xmax))
         return false;
 
     /* The other overflow policies can omit outstanding XIDs on startup. */
@@ -140,8 +140,16 @@ clean_prefix(Snapshot snapshot, uint64 *head, FullTransactionId *next)
     *head = ring->head;
     SpinLockRelease(&ring->lock);
     *next = ReadNextFullTransactionId();
-    return *head != 0 && *head != PG_UINT64_MAX &&
-        XidFromFullTransactionId(*next) == snapshot->xmax;
+    return *head != 0 && *head != PG_UINT64_MAX;
+}
+
+/* Only this condition permits publication. During recovery PG places
+ * outstanding XIDs below xmax in subxip, including top-level transactions. */
+static bool
+clean_prefix(Snapshot snapshot, FullTransactionId next)
+{
+    return !snapshot->subxcnt && snapshot->xmin == snapshot->xmax &&
+        snapshot->xmax == XidFromFullTransactionId(next);
 }
 
 /* The database is part of the locator. The guard fixes the endpoint and
@@ -156,7 +164,10 @@ static struct
     RelFileLocator locator;
     BlockNumber blocks;
     FullTransactionId next;
+    /* position may advance past next only with the complete set of
+     * groups touched since that clean baseline. */
     uint64 position;
+    bool pending[MAX_CACHE_GROUPS];
     LtapBatch *groups[MAX_CACHE_GROUPS];
 } image;
 
@@ -207,15 +218,12 @@ changed_groups(uint64 head, bool *dirty, int *events)
 }
 
 static void
-fill_group(Relation fact, Snapshot snapshot, int group, BlockNumber blocks)
+fill_group(Relation fact, Snapshot snapshot, int group, BlockNumber blocks, LtapBatch *batch)
 {
     BlockNumber first = group * GROUP_BLOCKS;
     int count = 0;
     int32 *buckets;
     int32 *amounts;
-    if (!image.groups[group])
-        image.groups[group] = ltap_batch_create(image.context, GROUP_CAPACITY);
-    LtapBatch *batch = image.groups[group];
     ltap_batch_write(batch, &buckets, &amounts);
 
     TableScanDesc scan = table_beginscan_strat(fact, snapshot, 0, NULL, true, false);
@@ -236,7 +244,7 @@ fill_group(Relation fact, Snapshot snapshot, int group, BlockNumber blocks)
 }
 
 bool
-ltap_cached_scan(Relation fact, Snapshot snapshot, bool partial,
+ltap_cached_scan(Relation fact, Snapshot snapshot, bool partial, bool allow_pending,
                  LtapConsume consume, void *arg, LtapStats *stats)
 {
     uint64 head;
@@ -245,7 +253,10 @@ ltap_cached_scan(Relation fact, Snapshot snapshot, bool partial,
     bool all = true;
 
     *stats = (LtapStats) {.action = "bypass"};
-    if (!clean_prefix(snapshot, &head, &next))
+    if (!capture_prefix(snapshot, &head, &next))
+        return false;
+    bool clean = clean_prefix(snapshot, next);
+    if (!clean && !(allow_pending && partial))
         return false;
 
     BlockNumber blocks = RelationGetNumberOfBlocks(fact);
@@ -254,19 +265,17 @@ ltap_cached_scan(Relation fact, Snapshot snapshot, bool partial,
         image.valid = false;
         return false;
     }
-    stats->groups = (blocks + GROUP_BLOCKS - 1) / GROUP_BLOCKS;
-    if (!image.context)
-    {
-        CacheRegisterRelcacheCallback(invalidate_image, (Datum) 0);
-        image.context = AllocSetContextCreate(TopMemoryContext, "LTAP Arrow columns",
-                                              ALLOCSET_DEFAULT_SIZES);
-    }
-
+    int groups = (blocks + GROUP_BLOCKS - 1) / GROUP_BLOCKS;
+    TransactionId first = XidFromFullTransactionId(image.next);
+    TransactionId last = XidFromFullTransactionId(next);
+    /* Reject an older portal, an ambiguous XID interval and a change of
+     * physical generation. Only a clean snapshot may replace the image. */
     if (!image.valid || image.invalidated || image.role != GetUserId() ||
         image.relation != RelationGetRelid(fact) ||
         !RelFileLocatorEquals(image.locator, fact->rd_locator) ||
         EpochFromFullTransactionId(next) != EpochFromFullTransactionId(image.next) ||
-        FullTransactionIdPrecedes(next, image.next))
+        first > snapshot->xmin || snapshot->xmin > snapshot->xmax ||
+        snapshot->xmax > last || last - first > PG_INT32_MAX)
         stats->action = "build";
     else if (blocks < image.blocks)
         stats->action = "rebuild";
@@ -275,46 +284,81 @@ ltap_cached_scan(Relation fact, Snapshot snapshot, bool partial,
     else
     {
         bool changed = stats->events > 0 || blocks > image.blocks;
-        all = changed && !partial;
-        stats->action = !changed ? "hit" : all ? "rebuild" : "refresh";
+        /* A transaction can commit with no further heap WAL. Every mode
+         * must reread pending groups even with an empty ring interval. */
+        for (int i = 0; i < groups; i++)
+        {
+            if (image.pending[i])
+                dirty[i] = changed = true;
+        }
         /* Include the previous tail when it grew within its page group. */
         if (blocks > image.blocks)
-            for (int i = image.blocks / GROUP_BLOCKS; i < stats->groups; i++)
+            for (int i = image.blocks / GROUP_BLOCKS; i < groups; i++)
                 dirty[i] = true;
+
+        all = changed && !partial;
+        if (clean)
+            stats->action = !changed ? "hit" : all ? "rebuild" : "refresh";
+        else
+            stats->action = changed ? "pending_refresh" : "pending_hit";
     }
 
-    /* A portal only retains its copied result. No other reader can borrow
-     * these columns across calls. Invalidate before mutation so ERROR or
-     * cancellation leaves a full reset for the next cacheable statement. */
+    if (!clean && all)
+    {
+        stats->action = "bypass";
+        return false;
+    }
+    stats->groups = groups;
+    if (!image.context)
+    {
+        CacheRegisterRelcacheCallback(invalidate_image, (Datum) 0);
+        image.context = AllocSetContextCreate(TopMemoryContext, "LTAP Arrow columns",
+                                              ALLOCSET_DEFAULT_SIZES);
+    }
+
+    /* Invalidate before mutation so an interrupt or callback failure
+     * cannot expose a partial update or advance the cursor alone. */
     image.valid = false;
     if (all)
     {
         MemoryContextReset(image.context);
         memset(image.groups, 0, sizeof(image.groups));
+        image.invalidated = false;
+        image.relation = RelationGetRelid(fact);
+        image.locator = fact->rd_locator;
+        image.role = GetUserId();
     }
-    image.invalidated = false;
-    image.relation = RelationGetRelid(fact);
-    image.locator = fact->rd_locator;
-    image.role = GetUserId();
-    for (int i = 0; i < stats->groups; i++)
+    for (int i = 0; i < groups; i++)
     {
         CHECK_FOR_INTERRUPTS();
+        LtapBatch *batch = image.groups[i];
         if (all || dirty[i])
         {
-            fill_group(fact, snapshot, i, blocks);
+            if (!clean)
+                batch = ltap_batch_create(CurrentMemoryContext, GROUP_CAPACITY);
+            else if (!batch)
+                image.groups[i] = batch = ltap_batch_create(image.context, GROUP_CAPACITY);
+            fill_group(fact, snapshot, i, blocks, batch);
             stats->refreshed++;
             if (fail_refresh)
                 elog(ERROR, "LTAP injected cache refresh failure");
         }
         const int32 *buckets;
         const int32 *amounts;
-        int count = ltap_batch_read(image.groups[i], &buckets, &amounts);
+        int count = ltap_batch_read(batch, &buckets, &amounts);
         consume(arg, buckets, amounts, count);
         stats->batches++;
         stats->max_batch = Max(stats->max_batch, count);
     }
-    image.blocks = blocks;
-    image.next = next;
+
+    if (clean)
+    {
+        image.blocks = blocks;
+        image.next = next;
+        memset(image.pending, 0, sizeof(image.pending));
+    }
+    else
+        memcpy(image.pending, dirty, sizeof(image.pending));
     image.position = head;
     image.valid = !image.invalidated;
     return true;

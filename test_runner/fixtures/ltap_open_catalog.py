@@ -100,6 +100,14 @@ def test_catalog(
         "s3.session-token": s3.session_token(),
         "s3.region": s3.region(),
     }
+    with catalog_service(directory, storage, bucket, reopen=reopen) as catalog:
+        yield catalog
+
+
+@contextmanager
+def catalog_service(
+    directory: Path, storage: dict[str, str], bucket: str, *, reopen: bool
+) -> Iterator[Catalog]:
     backend = SqlCatalog(
         "test", uri=f"sqlite:///{directory}/catalog.db", warehouse=f"s3://{bucket}", **storage
     )

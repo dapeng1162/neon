@@ -423,7 +423,7 @@ jobs:
           PAGESERVER_VIRTUAL_FILE_IO_ENGINE: tokio-epoll-uring
           TEST_OUTPUT: /tmp/test_output
         run: |
-          # The preceding regression action uses AWS. This step uses only Moto.
+          # The preceding action uses AWS. Keep all LTAP services on loopback.
           unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION
           poetry run python scripts/test_ltap_campaign.py
           work=$(mktemp -d)
@@ -446,7 +446,7 @@ jobs:
           PAGESERVER_VIRTUAL_FILE_IO_ENGINE: tokio-epoll-uring
           TEST_OUTPUT: /tmp/test_output
         run: |
-          # The preceding regression action uses AWS. This step uses only Moto.
+          # The preceding action uses AWS. Keep all LTAP services on loopback.
           unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION
           poetry run python scripts/test_ltap_guard_mix.py
           work=$(mktemp -d)
@@ -456,6 +456,7 @@ jobs:
             --target "$work/python" -r scripts/ltap-requirements.txt
           PYTHONPATH="$work/python" \
             ./scripts/ltap_phase3.py --guard-prefix "$work/guard"
+          PYTHONPATH="$work/python" ./scripts/ltap_phase3.py --suite boundary
           PYTHONPATH="$work/python" ./scripts/ltap_publish_mix.py --smoke
           # Keep the unmodified samples available to the negative checks.
           scan=$(mktemp -d "$TEST_OUTPUT"/ltap-scan.XXXXXXXX)
@@ -466,6 +467,38 @@ jobs:
           POSTGRES_DISTRIB_DIR="$work/guard" TEST_OUTPUT="$cache" \
             ./scripts/ltap_cache.py --smoke
           poetry run python scripts/test_ltap_cache_replay.py "$cache"/cache-*
+          reuse=$(mktemp -d "$TEST_OUTPUT"/ltap-reuse.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/guard" TEST_OUTPUT="$reuse" \
+            ./scripts/ltap_cache.py --reuse --smoke
+          poetry run python scripts/test_ltap_cache_replay.py --reuse "$reuse"/cache-*
+          mix=$(mktemp -d "$TEST_OUTPUT"/ltap-engine.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/guard" TEST_OUTPUT="$mix" \
+            ./scripts/ltap_engine_mix.py --smoke
+          poetry run python scripts/test_ltap_engine_mix.py "$mix"/engine-mix-*
+          ./scripts/ltap_pg_duckdb.sh "$work/replica" --replica
+          POSTGRES_DISTRIB_DIR="$work/replica" ./scripts/ltap_phase3.py --suite deferred
+          deferred=$(mktemp -d "$TEST_OUTPUT"/ltap-deferred.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$deferred" \
+            ./scripts/ltap_engine_mix.py --deferred --smoke
+          poetry run python scripts/test_ltap_engine_mix.py --deferred "$deferred"/engine-mix-*
+          steady=$(mktemp -d "$TEST_OUTPUT"/ltap-steady.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$steady" \
+            ./scripts/ltap_engine_mix.py --deferred --steady --smoke
+          poetry run python scripts/test_ltap_engine_mix.py --deferred --steady "$steady"/engine-mix-*
+          prompt=$(mktemp -d "$TEST_OUTPUT"/ltap-prompt.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$prompt" \
+            ./scripts/ltap_engine_mix.py --deferred --prompt-retry --smoke
+          poetry run python scripts/test_ltap_engine_mix.py --deferred --prompt-retry "$prompt"/engine-mix-*
+          released=$(mktemp -d "$TEST_OUTPUT"/ltap-release.XXXXXXXX)
+          POSTGRES_DISTRIB_DIR="$work/replica" TEST_OUTPUT="$released" \
+            ./scripts/ltap_engine_mix.py --deferred --steady --release-writer --smoke
+          poetry run python scripts/test_ltap_engine_mix.py --deferred --steady --release-writer "$released"/engine-mix-*
+          ./scripts/ltap_wrap.sh "$work/wrap"
+          PYTHONPATH="$work/python" POSTGRES_DISTRIB_DIR="$work/wrap" \
+            ./scripts/ltap_phase3.py --suite wrap
+          ./scripts/ltap_object_store.sh "$work/storage"
+          PYTHONPATH="$work/python" LTAP_WEED="$work/storage/weed" \
+            ./scripts/ltap_phase3.py --suite restart
 
       # Temporary disable this step until we figure out why it's so flaky
       # Ref https://github.com/neondatabase/neon/issues/4540

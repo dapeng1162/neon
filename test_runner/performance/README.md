@@ -352,3 +352,222 @@ the repository scripts. The [protocol and results](../../docs/features/ltap-repl
 define the four rotations, comparison metrics and scope. The first report
 starts with a primed LFC and no backend image. Construction and refresh
 times include the report itself. Write and replay timings are separate.
+
+The Arrow + DuckDB extension to this protocol runs D/F/G/H in smoke and
+A/B/O/J/P/R/D/F/G/H in each full rotation. F and G differ in the SQL
+submitted to DuckDB (join with pair count vs two per-key sums). Both
+refresh the entire image on changes. H uses the same reduced query and
+selective refresh. Require the actual DuckDB stream deliveries, joined
+cardinalities and provider counters, faster G than F on hits and faster
+H than G after sparse changes. For controls requiring the previous
+seven-arm evidence format use the runner archived with that experiment.
+See the [verification matrix](../../docs/features/ltap-arrow-duckdb/VERIFICATION.md).
+
+The separate instance lifetime study keeps the original campaign intact.
+Use the same prefixes as above. Each U sample uses a fresh connection
+on an eligible backend-local DuckDB instance. H builds a new instance
+per report. The smoke order is HU and the full study rotates ABHU.
+Record initialization inside the engine. Sample the reader's resident
+memory and thread count outside the measured query interval. Linux
+procfs access to that backend is required.
+
+```sh
+smoke=$(mktemp -d)
+TEST_OUTPUT="$smoke" ./scripts/ltap_cache.py --reuse --smoke
+poetry run python scripts/test_ltap_cache_replay.py --reuse "$smoke"/cache-*
+study=$(mktemp -d)
+TEST_OUTPUT="$study" ./scripts/ltap_cache.py --reuse --fixed-bin "$fixed/target/release" \
+  --previous-prefix "$work/earlier-guard"
+./scripts/ltap_cache.py --reuse --replay "$study"/cache-*
+```
+
+## LTAP replica-only mixed workload
+
+Use the same two service builds and guard prefix as the online report
+experiment. The primary never loads the plugin. Create the workload
+roles in all arms. The [case](test_ltap_engine_mix.py) measures provisioning,
+two separate replay checks, first and repeated reports, and a primary
+stream of 10000 transactions. Prepare the report after pgbench's bulk
+initialization and warmup so seeding cannot overwrite the ring. Hold an
+unrelated write open during the measured stream. Each H report in the
+mixed interval must use the same clean baseline without fact reads.
+An independent check requires actual report overlap with the logged
+transactions and the original 500 ms cadence.
+
+```bash
+export POSTGRES_DISTRIB_DIR="$work/guard"
+export NEON_BIN="$previous/target/release"
+smoke=$(mktemp -d)
+TEST_OUTPUT="$smoke" ./scripts/ltap_engine_mix.py --smoke
+poetry run python scripts/test_ltap_engine_mix.py "$smoke"/engine-mix-*
+study=$(mktemp -d)
+TEST_OUTPUT="$study" ./scripts/ltap_engine_mix.py --fixed-bin "$fixed/target/release"
+./scripts/ltap_engine_mix.py --replay "$study"/engine-mix-*
+```
+
+The [runner](../../scripts/ltap_engine_mix.py) rotates ABMNH four times.
+A/B are pure primary workloads on the fixed and stage builds, M/N add
+native readers on those builds, H adds the replica-only DuckDB reader
+on stage. Keep manifest.json, summary.json, collection.txt, results.xml,
+engine.json, tp.json, txn.* and pgbench stdout. A failed gate returns
+nonzero even if every individual workload completed. The
+[protocol](../../docs/features/ltap-arrow-duckdb/VERIFICATION.md)
+distinguishes the replica metrics from TP interference. Report
+initialization and barrier polling separately from server replay.
+
+By default new runs record `format_version: 2` in both `manifest.json` and
+`engine.json`. For each first and repeat barrier in M, N and H, the
+monotonic clock starts just after the primary returns the marker LSN.
+The barrier records `start_ns`, `elapsed_ns`, `target`, `attempts` and
+the ordered `polls` list. Each entry brackets the existing replica SQL
+call with `start_ns` and `end_ns` and includes `replay_lsn`, `target` and
+`success`. The case buffers observations in memory until the wait ends.
+Only the last poll may reach the target. Replay checks the clock bounds,
+LSN progression, 20 s timeout for starting a poll and at least 5 ms
+between a failed call's end and the next call's start.
+
+Sum `end_ns - start_ns` across polls for client-observed SQL time.
+The remainder of `elapsed_ns` includes retry sleeps, scheduling and
+client overhead. Use the full elapsed time for both performance gates.
+The same replay commands accept unversioned archives with aggregate
+timings only. Replay rejects a mixture of versions.
+
+### Replica-only steady profile
+
+Use a separate directory for each steady run. In all five arms this
+profile runs `VACUUM (ANALYZE)` on the two read-only report tables
+before starting the comparison. Otherwise the initial bulk load can
+trigger autovacuum on the fact table during the minute under test,
+which changes pages even with no application writes to that table.
+Keep autovacuum enabled and check the vacuum, autovacuum and autoanalyze
+counts at both boundaries. The original fixed profile remains separate.
+
+After the fixed stream, run the same four-client workload with
+`pgbench -T60` without releasing the pending write or replacing the
+reader. Keep `long.json`, `steady.*` and the additional pgbench stdout
+with the files listed above. Check client logs, source identity, replay
+progress, time windows and reports independently for each phase. The
+two streams retain separate metrics in the summary. Apply the original
+throughput, WAL, ingest and latency gates to each stream and require
+the replica-only reports to beat both native controls. Include only
+complete reports inside the corresponding logged transaction interval
+in each latency median.
+
+The replay gate checks PG17's 60-second alarm against the initial
+connection time plus the transaction count divided by the reported TPS.
+This interval must reach 60 seconds and fit inside the measured elapsed
+time, allowing five microseconds for printed precision. Check each
+client's completion times in sequence and reconstruct transaction starts
+by subtracting logged latency. The span from the earliest start to the
+last completion must agree with the TPS interval within 100 ms. Each of
+the first 120 scheduled steady reports must start during a logged transaction.
+The negative checks include compressed, reordered and shifted timestamps
+and a gap around a report inside an otherwise full-length stream.
+
+```bash
+steady_smoke=$(mktemp -d)
+TEST_OUTPUT="$steady_smoke" ./scripts/ltap_engine_mix.py --steady --smoke
+poetry run python scripts/test_ltap_engine_mix.py --steady "$steady_smoke"/engine-mix-*
+study=$(mktemp -d)
+TEST_OUTPUT="$study" ./scripts/ltap_engine_mix.py --steady --fixed-bin "$fixed/target/release"
+./scripts/ltap_engine_mix.py --steady --replay "$study"/engine-mix-*
+```
+
+### Replica provider with deferred engine loading
+
+Use a dedicated installation and explicitly select `--deferred` for
+collection, replay and negative checks. The same PG binaries serve all
+arms. Only the H replica preloads `ltap_replica`. The [installer](../../scripts/ltap_pg_duckdb.sh)
+puts the replica provider, versioned backend engine and DuckDB library in
+the private PG library directory. Mixing these with a pg_duckdb extension
+installation invalidates the experiment.
+
+```bash
+POSTGRES_DISTRIB_DIR="$standard_pg" ./scripts/ltap_pg_duckdb.sh "$work/deferred" --replica
+export POSTGRES_DISTRIB_DIR="$work/deferred"
+smoke=$(mktemp -d)
+TEST_OUTPUT="$smoke" ./scripts/ltap_engine_mix.py --deferred --smoke
+poetry run python scripts/test_ltap_engine_mix.py --deferred "$smoke"/engine-mix-*
+study=$(mktemp -d)
+TEST_OUTPUT="$study" ./scripts/ltap_engine_mix.py --deferred --fixed-bin "$fixed/target/release"
+./scripts/ltap_engine_mix.py --deferred --replay "$study"/engine-mix-*
+```
+
+On Linux the test user needs read access to the replica processes'
+`/proc` status and memory maps. The reader, monitor and postmaster must
+show only the replica provider among the monitored libraries before
+and after EXPLAIN. Immediately after the first report only the reader
+can have the engine and DuckDB mapped, from the selected installation.
+The first report includes the loading cost. Keep the original cold
+barrier timing. After the fixed comparison passes, add `--steady` to
+the same runner, replay and negative commands with fresh output paths.
+
+### Prompt retry diagnostic
+
+Use `--deferred --prompt-retry` for a separate core study. Keep the
+default study and any failed gates. This option changes monitoring
+traffic and cannot be combined with `--steady`. It keeps the same marker,
+first SQL call, four rotations and performance gates. After a miss the
+client retries immediately through the eighth query, counting the first.
+From the ninth query on it sleeps for 5 ms after each miss. One monotonic
+20-second deadline covers the whole barrier, including the successful
+query. SQL errors, missing or invalid LSNs and timeouts fail the run.
+
+```bash
+smoke=$(mktemp -d)
+TEST_OUTPUT="$smoke" ./scripts/ltap_engine_mix.py --deferred --prompt-retry --smoke
+poetry run python scripts/test_ltap_engine_mix.py --deferred --prompt-retry "$smoke"/engine-mix-*
+study=$(mktemp -d)
+TEST_OUTPUT="$study" ./scripts/ltap_engine_mix.py --deferred --prompt-retry --fixed-bin "$fixed/target/release"
+./scripts/ltap_engine_mix.py --deferred --prompt-retry --replay "$study"/engine-mix-*
+```
+
+The manifest and every cell must agree on version 3 and
+`retry_policy` equal to `prompt-retry`. For each poll, `sleep_ns`
+records the requested sleep and `gap_ns` measures the time since the
+previous SQL call ended or, on the first query, since the barrier
+started. An immediate retry can still have a nonzero gap. Each barrier
+records client thread CPU time with `time.thread_time_ns()`. In
+`summary.json`, `polling` reports raw values and medians by arm for
+the first and repeat checks. It counts all queries and those beyond the
+first, total SQL time, gaps between queries and client thread CPU time.
+These diagnostic costs are separate from the original elapsed-time gates.
+
+### Releasing the synthetic writer before the steady stream
+
+Use `--deferred --steady --release-writer` to test how much the open
+transaction contributes to the slowdown during the minute-long stream.
+This diagnostic keeps the original 5 ms barrier poll, four rotations,
+overlap checks and performance gates. It cannot use `--prompt-retry`.
+Keep its results separate from the steady study with the writer held
+open. Version 4 requires `writer_policy` equal to `release-writer` in
+the manifest and in every cell.
+
+```bash
+smoke=$(mktemp -d)
+TEST_OUTPUT="$smoke" ./scripts/ltap_engine_mix.py --deferred --steady --release-writer --smoke
+poetry run python scripts/test_ltap_engine_mix.py --deferred --steady --release-writer "$smoke"/engine-mix-*
+study=$(mktemp -d)
+TEST_OUTPUT="$study" ./scripts/ltap_engine_mix.py --deferred --steady --release-writer --fixed-bin "$fixed/target/release"
+./scripts/ltap_engine_mix.py --deferred --steady --release-writer --replay "$study"/engine-mix-*
+```
+
+M, N and H keep the unrelated write pending through all 10000 mixed
+transactions. The same writer then commits before the timed stream.
+A replica monitor must replay a fresh marker and see both rows
+`[-2, -1]`. In `engine.json`, `release` records commit and replay
+times, the writer PID and its assigned XID before and after commit.
+The original PID must remain present with no assigned XID. An independent
+primary session records `backend_xid`, the nullable `backend_xmin` and
+the xmin of its own snapshot. An idle writer can hold an XID even when
+`backend_xmin` is null. H must reuse its image for the 120 scheduled
+steady reports, accepting `hit` or `pending_hit` with zero refreshes.
+A new `resolved_marker` must replay before the final resolved hit.
+A and B remain pure TP controls without the extra writer or markers.
+
+All arms clear the statistics snapshot and read `pgbench_accounts`
+statistics outside each end of the timed stream. The two `accounts`
+observations retain the relation OID, heap and index bytes, total, HOT
+and new-page updates, maintenance counts and snapshot xmin. The dead
+tuple estimate can decrease. Use the raw `steady.*` completion log
+to compare the first and last five seconds within each run.

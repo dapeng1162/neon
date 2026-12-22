@@ -15,8 +15,8 @@ struct LtapBatch
     MemoryContextCallback cleanup;
 };
 
-/* Only the cache owns these arrays. Readers borrow them without retaining
- * buffers. Release the descriptors before PG resets the backing context. */
+/* PG owns these arrays. Synchronous readers finish before the backing
+ * context can reset. DuckDB owns only its transient stream descriptors. */
 static void
 release_batch(void *arg)
 {

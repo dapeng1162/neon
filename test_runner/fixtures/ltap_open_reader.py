@@ -73,7 +73,7 @@ def _run(channel: Connection, table_url: str, storage: Mapping[str, str], native
             (path,) = [p.locate() for p in files if p.name == f"{name}.duckdb_extension"]
             db.execute(f"LOAD {_quote(str(path))}")
 
-        # The disposable Moto instance is accessed with test credentials only.
+        # Only use the disposable loopback service and its test credentials.
         db.execute(f"""CREATE SECRET (TYPE S3,
             KEY_ID {_quote(storage["s3.access-key-id"])},
             SECRET {_quote(storage["s3.secret-access-key"])},

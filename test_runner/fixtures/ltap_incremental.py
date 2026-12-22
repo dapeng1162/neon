@@ -6,12 +6,13 @@ import json
 import os
 import subprocess
 import time
+import tomllib
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from fixtures.common_types import Lsn
+from fixtures.common_types import Lsn, TimelineId
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -46,17 +47,27 @@ WHERE d.datname=current_database() AND d.dattablespace=1663
 """
 
 
-def _identity(cur: cursor, env: NeonEnv) -> tuple[Any, ...]:
+def _timeline(env: NeonEnv, branch: str) -> TimelineId:
+    """Resolve the current local endpoint mapping, including on a no-op advance."""
+    with (env.repo_dir / "config").open("rb") as f:
+        mappings = tomllib.load(f)["branch_name_mappings"]
+    matches = [tid for tenant, tid in mappings.get(branch, []) if tenant == str(env.initial_tenant)]
+    if len(matches) != 1:
+        raise ValueError("unknown or ambiguous source branch")
+    return TimelineId(matches[0])
+
+
+def _identity(cur: cursor, env: NeonEnv, timeline: TimelineId) -> tuple[Any, ...]:
     cur.execute(IDENTITY)
     row = cur.fetchone()
-    if not row or row[-2:] != (str(env.initial_tenant), str(env.initial_timeline)):
+    if not row or row[-2:] != (str(env.initial_tenant), str(timeline)):
         raise ValueError("unsupported heap or source")
     return row
 
 
-def _source(env: NeonEnv, system_id: int) -> tuple[str, int, int]:
+def _source(env: NeonEnv, system_id: int, timeline: TimelineId) -> tuple[str, int, int, int]:
     """Require one stable membership and every configured member caught up to T."""
-    tenant, timeline = env.initial_tenant, env.initial_timeline
+    tenant = env.initial_tenant
     shards = env.storage_controller.tenant_describe(tenant)["shards"]
     ps = env.pageserver.http_client()
     loc = ps.tenant_get_location(tenant)
@@ -71,7 +82,9 @@ def _source(env: NeonEnv, system_id: int) -> tuple[str, int, int]:
         or not loc["generation"]
     ):
         raise ValueError("unstable source shard")
-    last = int(Lsn(ps.timeline_detail(tenant, timeline)["last_record_lsn"]))
+    detail = ps.timeline_detail(tenant, timeline)
+    last = int(Lsn(detail["last_record_lsn"]))
+    cutoff = int(Lsn(detail["applied_gc_cutoff_lsn"]))
     histories = set()
     durable: list[int] = []
     for sk in env.safekeepers:
@@ -101,7 +114,7 @@ def _source(env: NeonEnv, system_id: int) -> tuple[str, int, int]:
         durable.extend(int(Lsn(status[key])) for key in ("commit_lsn", "flush_lsn"))
     if len(histories) != 1:
         raise ValueError("different WAL histories")
-    return histories.pop(), last, min(durable)
+    return histories.pop(), last, min(durable), cutoff
 
 
 @dataclass(frozen=True)
@@ -118,16 +131,19 @@ class Registration:
         return json.dumps(asdict(self), sort_keys=True)
 
 
-def register(env: NeonEnv, primary: Endpoint, pages: int = 8) -> Registration:
+def register(
+    env: NeonEnv, primary: Endpoint, pages: int = 8, *, branch: str = "main"
+) -> Registration:
     if pages not in (8, 32, 128):
         raise ValueError("invalid page group size")
     nonce = uuid4().hex
     system = primary.safe_psql_scalar("SELECT system_identifier FROM pg_control_system()")
-    history, start, _ = _source(env, system)
+    timeline = _timeline(env, branch)
+    history, start, _, _ = _source(env, system, timeline)
     with primary.cursor(autocommit=False) as cur:
         cur.execute("SET LOCAL statement_timeout='2s'")
         cur.execute("LOCK TABLE public.items IN SHARE MODE NOWAIT")
-        identity = _identity(cur, env)
+        identity = _identity(cur, env, timeline)
         if identity[0] != system:
             raise ValueError("source changed during registration")
         cur.execute("SELECT pg_snapshot_xmin(pg_current_snapshot())::text")
@@ -141,12 +157,28 @@ def register(env: NeonEnv, primary: Endpoint, pages: int = 8) -> Registration:
     return Registration(identity, history, start, oldest, (marker, nonce), pages)
 
 
-def _cut(env: NeonEnv, reg: Registration, minimum: int) -> int:
+def _normalized(cut: int) -> int:
+    """Match the Pageserver's normalize_lsn for the pinned 16 MiB WAL format."""
+    if cut % 8192 == 0:
+        return cut + (40 if cut % (1 << 24) == 0 else 24)
+    return (cut + 7) & ~7
+
+
+def _cut(
+    env: NeonEnv, reg: Registration, minimum: int, branch: str = "main", base: State | None = None
+) -> int:
     deadline = time.monotonic() + 10
     while True:
-        history, last, durable = _source(env, reg.identity[0])
+        timeline = _timeline(env, branch)
+        if reg.identity[-2:] != (str(env.initial_tenant), str(timeline)):
+            raise ValueError("source branch changed")
+        history, last, durable, cutoff = _source(env, reg.identity[0], timeline)
         if history != reg.history:
             raise ValueError("source generation or history changed")
+        # A lease on a newer target says nothing about the stored parent.
+        # An expired parent requires a new registration and destination UUID.
+        if base and _normalized(base.lsn) < cutoff:
+            raise ValueError("expired source history")
         if minimum <= last <= durable:
             return last
         if time.monotonic() >= deadline:
@@ -154,11 +186,11 @@ def _cut(env: NeonEnv, reg: Registration, minimum: int) -> int:
         time.sleep(0.05)
 
 
-def _lease(env: NeonEnv, cut: int) -> datetime:
+def _lease(env: NeonEnv, cut: int, timeline: TimelineId) -> datetime:
     # The controller fan-out returns JSON null. This single-shard experiment
     # needs the actual expiry returned by the attached Pageserver.
     grant = env.pageserver.http_client().timeline_lsn_lease(
-        env.initial_tenant, env.initial_timeline, Lsn(cut), timeout=5
+        env.initial_tenant, timeline, Lsn(cut), timeout=5
     )
     return datetime.fromisoformat(grant["valid_until"])
 
@@ -168,8 +200,8 @@ def _decode(
 ) -> dict[str, Any]:
     system, database, filenode = reg.identity[:3]
     request = {
-        "tenant": str(env.initial_tenant),
-        "timeline": str(env.initial_timeline),
+        "tenant": reg.identity[-2],
+        "timeline": reg.identity[-1],
         "port": env.safekeepers[0].port.pg,
         "system_id": system,
         "database": database,
@@ -207,24 +239,30 @@ def _checkpoint(cur: cursor, cut: int) -> int:
         (str(Lsn(cut)),),
     )
     row = cur.fetchone()
-    redo = cut + (40 if cut % (1 << 24) == 0 else 24 if cut % 8192 == 0 else 0)
+    redo = _normalized(cut)
     if not row or any(int(Lsn(pos)) != redo for pos in row[:2]):
         raise ValueError(f"wrong static cut {row} at {cut}")
     epoch, low = map(int, row[2].split(":"))
     return (epoch << 32) | low
 
 
-def reference_rows(env: NeonEnv, pos: int) -> list[tuple[int, str]]:
+def reference_rows(env: NeonEnv, pos: int, *, branch: str = "main") -> list[tuple[int, str]]:
     """Independent whole-table control, never used to discover physical changes."""
-    if _lease(env, pos) <= datetime.now(UTC):
+    timeline = _timeline(env, branch)
+    if _lease(env, pos, timeline) <= datetime.now(UTC):
         raise ValueError("expired reference lease")
     ep = env.endpoints.create_start(
-        "main", lsn=Lsn(pos), config_lines=["max_prepared_transactions=16"]
+        branch, lsn=Lsn(pos), config_lines=["max_prepared_transactions=16"]
     )
     try:
         with ep.cursor(autocommit=False) as cur:
             cur.connection.set_session(isolation_level="REPEATABLE READ", readonly=True)
             _checkpoint(cur, pos)
+            cur.execute(
+                "SELECT current_setting('neon.tenant_id'), current_setting('neon.timeline_id')"
+            )
+            if cur.fetchone() != (str(env.initial_tenant), str(timeline)):
+                raise ValueError("wrong reference source")
             cur.execute("SELECT id, value FROM public.items ORDER BY id")
             return cur.fetchall()
     finally:
@@ -270,20 +308,22 @@ def advance(
     reg: Registration,
     publisher: Publisher,
     *,
+    branch: str = "main",
     verify: bool = False,
     before_commit: Callable[[], None] | None = None,
 ) -> Publication | None:
     if reg.source != publisher.source:
         raise ValueError("wrong registration")
     base = publisher.load()
-    cut = _cut(env, reg, base.lsn if base else reg.marker[0])
+    cut = _cut(env, reg, base.lsn if base else reg.marker[0], branch, base)
     if base and base.lsn == cut:
         return None
-    expiry = _lease(env, cut)
+    timeline = TimelineId(reg.identity[-1])
+    expiry = _lease(env, cut, timeline)
     if expiry <= datetime.now(UTC):
         raise ValueError("expired cut lease")
     ep = env.endpoints.create_start(
-        "main", lsn=Lsn(cut), config_lines=["max_prepared_transactions=16"]
+        branch, lsn=Lsn(cut), config_lines=["max_prepared_transactions=16"]
     )
     plans: list[dict[str, Any]] = []
     oracle = None
@@ -291,7 +331,7 @@ def advance(
         with ep.cursor(autocommit=False) as cur:
             cur.connection.set_session(isolation_level="REPEATABLE READ", readonly=True)
             anchor = _checkpoint(cur, cut)
-            if _identity(cur, env) != reg.identity:
+            if _identity(cur, env, timeline) != reg.identity:
                 raise ValueError("heap identity changed")
             changes = _decode(env, reg, base, cut, anchor)
             groups = _read(
@@ -307,8 +347,8 @@ def advance(
     def revalidate() -> None:
         if before_commit:
             before_commit()
-        _cut(env, reg, cut)
-        renewed = _lease(env, cut)
+        renewed = _lease(env, cut, timeline)
+        _cut(env, reg, cut, branch, base)
         if min(expiry, renewed) <= datetime.now(UTC):
             raise ValueError("lost cut lease")
 

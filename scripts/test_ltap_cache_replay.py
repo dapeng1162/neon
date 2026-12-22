@@ -55,10 +55,53 @@ def check_smoke(root: Path) -> None:
         except ValueError:
             continue
         raise ValueError(f"Accepted corrupt sample at {fields}")
-    print(f"Rejected all {len(changes)} invalid online measurements")
+    invalid = len(changes)
+    for code in "FGH":
+        for field in ("fact_rows", "fact_batches", "weight_rows", "weight_batches", "join_rows"):
+            altered = read_cell(root, code, 1, suffix)
+            altered["samples"][2]["engine"][field] = 0
+            try:
+                values(altered, code, 1, SMALL)
+            except ValueError:
+                invalid += 1
+                continue
+            raise ValueError(f"Accepted false DuckDB {field} in {code}")
+    print(f"Rejected all {invalid} invalid online measurements")
+
+
+def check_reuse(root: Path) -> None:
+    if summarize(root, True, True) != json.loads((root / "summary.json").read_text()):
+        raise ValueError("Reuse smoke replay differs")
+    suffix = json.loads((root / "manifest.json").read_text())["suffix"]
+    changes = [
+        ("U", 0, "reused", 1),
+        ("U", 1, "reused", 0),
+        ("U", 2, "kept", 0),
+        ("U", 3, "idle_bytes", 8 * 1024 * 1024 + 1),
+        ("U", 4, "init_ns", 1),
+        ("H", 1, "reused", 1),
+        ("H", 2, "kept", 1),
+        ("H", 0, "init_ns", 0),
+        ("U", 0, "threads", 0),
+        ("H", 2, "threads", 2),
+        ("U", 4, "threads", 99),
+        ("U", 1, "rss_kib", 0),
+        ("U", 1, "kept", True),
+    ]
+    for code, index, field, change in changes:
+        data = read_cell(root, code, 1, suffix)
+        data["samples"][index]["instance"][field] = change
+        try:
+            values(data, code, 1, SMALL, True)
+        except ValueError:
+            continue
+        raise ValueError(f"Accepted incorrect {code} {field}")
+    print(f"Rejected all {len(changes)} invalid reuse measurements")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    check_smoke(parser.parse_args().root)
+    parser.add_argument("--reuse", action="store_true")
+    args = parser.parse_args()
+    (check_reuse if args.reuse else check_smoke)(args.root)
