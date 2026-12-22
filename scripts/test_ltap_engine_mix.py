@@ -15,12 +15,18 @@ from unittest.mock import Mock, patch
 
 from ltap_engine_mix import (
     FORMAT_VERSION,
+    HELD_LAYOUTS,
+    HELD_VERSION,
+    PAGE_COUNTERS,
     PROMPT_VERSION,
     QUALIFIED_VERSION,
     RELEASE_VERSION,
     check_accounts,
     check_barrier_clocks,
     check_barriers,
+    check_initialization,
+    check_layout,
+    check_pages,
     check_release,
     compare,
     profile_version,
@@ -220,7 +226,7 @@ def check_long(directory: Path, data: dict[str, Any], deferred: bool) -> None:
     timed = json.loads((directory / "long.json").read_text())
     with tempfile.TemporaryDirectory() as tmp:
         case = Path(tmp)
-        for name in ("tp.json", "pgbench_*.stdout", "txn.*", "steady.*"):
+        for name in ("tp.json", "pgbench_*.stdout", "pgbench_*.stderr", "txn.*", "steady.*"):
             for path in directory.glob(name):
                 (case / path.name).symlink_to(path.resolve())
         for field, bad in (
@@ -234,7 +240,16 @@ def check_long(directory: Path, data: dict[str, Any], deferred: bool) -> None:
         ):
             (case / "long.json").write_text(json.dumps({**timed, field: bad}))
             try:
-                values(case, data, "H", 1, True, deferred, data.get("format_version", 1))
+                values(
+                    case,
+                    data,
+                    "H",
+                    1,
+                    True,
+                    deferred,
+                    data.get("format_version", 1),
+                    data.get("held_layout"),
+                )
             except ValueError:
                 continue
             raise ValueError(f"Accepted corrupted steady workload {field}")
@@ -252,7 +267,7 @@ def check_timing(directory: Path, data: dict[str, Any], deferred: bool) -> None:
     original = stdout.read_text()
     with tempfile.TemporaryDirectory() as tmp:
         case = Path(tmp)
-        for pattern in ("tp.json", "pgbench_*.stdout", "txn.*"):
+        for pattern in ("tp.json", "pgbench_*.stdout", "pgbench_*.stderr", "txn.*"):
             for path in directory.glob(pattern):
                 if path != stdout:
                     (case / path.name).symlink_to(path.resolve())
@@ -263,7 +278,16 @@ def check_timing(directory: Path, data: dict[str, Any], deferred: bool) -> None:
 
         def reject(reason: str) -> None:
             try:
-                values(case, data, "H", 1, True, deferred, data.get("format_version", 1))
+                values(
+                    case,
+                    data,
+                    "H",
+                    1,
+                    True,
+                    deferred,
+                    data.get("format_version", 1),
+                    data.get("held_layout"),
+                )
             except ValueError as exc:
                 if str(exc) != reason:
                     raise
@@ -335,6 +359,8 @@ def check_pure_controls(data: dict[str, Any]) -> None:
         "resolved_lsn",
         "resolved_marker",
     }
+    if data["format_version"] == HELD_VERSION:
+        mixed.update(("steady_xid", "replica_layout"))
     for arm in ("A", "B"):
         control = {k: v for k, v in data.items() if k not in mixed}
         control["arm"] = arm
@@ -380,14 +406,162 @@ def check_clock_boundaries() -> None:
     raise ValueError("Accepted disjoint wall clock offsets")
 
 
+def check_held_inputs(directory: Path, data: dict[str, Any]) -> None:
+    layout = data["held_layout"]
+    for flags in (
+        (False, True, True, False, layout),
+        (True, False, True, False, layout),
+        (True, True, False, False, layout),
+        (True, True, True, True, layout),
+        (True, True, True, False, "custom"),
+    ):
+        try:
+            profile_version(*flags)
+        except ValueError:
+            continue
+        raise ValueError(f"Accepted invalid held writer flags {flags}")
+
+    (init,) = [p for p in directory.glob("pgbench_*.stderr") if "pgbench -i " in p.read_text()]
+    raw = init.read_text()
+    option = {"original": "", "buffers": "", "hot": " -F10", "ff30": " -F30"}[layout]
+    invalid_options = ("", " -F10", " -F30", " -F100", " -F30 -F30", " -F10 -F30", " -F30 -F10")
+    with tempfile.TemporaryDirectory() as tmp:
+        case = Path(tmp)
+        for stdout in directory.glob("pgbench_*.stdout"):
+            (case / stdout.name).write_bytes(stdout.read_bytes())
+        for bad in (
+            "",
+            raw.replace("-s1 ", "-s2 "),
+            raw.replace("-I dtGvp", "-I dtGvp -F90"),
+            raw.replace("done in ", "incomplete "),
+            *(
+                raw.replace(f"-I dtGvp{option} ", f"-I dtGvp{bad_option} ", 1)
+                for bad_option in invalid_options
+                if bad_option != option
+            ),
+        ):
+            (case / init.name).write_text(bad)
+            try:
+                check_initialization(case, HELD_LAYOUTS[layout][1])
+            except ValueError:
+                continue
+            raise ValueError("Accepted corrupted initialization evidence")
+        (case / init.name).write_text(raw)
+        check_initialization(case, HELD_LAYOUTS[layout][1])
+        for duration in ("-t2500", "-T60"):
+            (path,) = [p for p in case.glob("pgbench_*.stdout") if duration in p.read_text()]
+            original = path.read_text()
+            for invalid in (
+                re.sub(r" port=\d+", " port=0", original, count=1),
+                original.replace("/pgbench -N", "/different/pgbench -N"),
+            ):
+                path.write_text(invalid)
+                try:
+                    check_initialization(case, HELD_LAYOUTS[layout][1])
+                except ValueError:
+                    continue
+                raise ValueError(f"Accepted inconsistent pgbench command for {duration}")
+            path.write_text(original)
+
+    # Even mutually consistent copies of the measured reloptions must
+    # agree with the chosen profile and the independent pgbench log.
+    tp = json.loads((directory / "tp.json").read_text())
+    for factor in (10, 30, 100):
+        if factor == HELD_LAYOUTS[layout][1]:
+            continue
+        wrong = dict(data["primary_layout"], reloptions=[f"fillfactor={factor}"])
+        try:
+            check_layout(
+                directory, dict(data, primary_layout=wrong), dict(tp, primary_layout=wrong)
+            )
+        except ValueError:
+            continue
+        raise ValueError(f"Accepted fillfactor {factor} in {layout}")
+
+    # A cache-resident interval can have zero getpage waits. Even a
+    # counted wait can take zero microseconds on a prefetch hit.
+    first, last = deepcopy(data["accounts"])
+    deltas = data["page_deltas"].copy()
+    wait = "getpage_wait_seconds_sum"
+    count = "getpage_wait_seconds_count"
+    for name in (wait, count):
+        last[name] = first[name]
+        deltas[name] = last[name] - first[name]
+    check_pages([first, last], deltas)
+    last[count] += 1
+    deltas[count] += 1
+    check_pages([first, last], deltas)
+    for name in ("heap_blks_read", "heap_blks_hit"):
+        last[name] = first[name] + 1
+        deltas[name] = 1
+    try:
+        check_pages([first, last], deltas)
+    except ValueError:
+        return
+    raise ValueError("Accepted fewer heap accesses than account updates")
+
+
+def held_changes(data: dict[str, Any]) -> list[tuple[list[str | int], Any]]:
+    release = data["release"]
+    accounts = data["accounts"]
+    changes: list[tuple[list[str | int], Any]] = [
+        (["format_version"], QUALIFIED_VERSION),
+        (["writer_policy"], "release-writer"),
+        (["primary_layout", "shared_buffers_bytes"], 64 << 20),
+        (["primary_layout", "lfc_bytes"], 256 << 20),
+        (["primary_layout", "reloptions"], ["fillfactor=90"]),
+        (["primary_layout", "heap_bytes"], 0),
+        (["primary_layout", "index_bytes"], 0),
+        (["replica_layout", "shared_buffers_bytes"], 256 << 20),
+        (["replica_layout", "lfc_bytes"], 0),
+        (["release", "before", "at_us"], data["mixed"]["start_us"]),
+        (["release", "after", "at_us"], data["steady"]["start_us"]),
+        (["release", "pending", "monitor_pid"], data["writer_pid"]),
+        (["release", "pending", "replay_lsn"], "0/1"),
+        (["release", "pending", "replay_lsn"], data["resolved_lsn"]),
+        (["release", "pending", "rows"], [-2, -1]),
+        (["release", "pending", "start_us"], data["steady"]["end_us"] - 1),
+        (["release", "pending", "end_us"], release["commit_start_us"] + 1),
+        (["release", "commit_start_us"], data["steady"]["start_us"]),
+        (["release", "released", "at_us"], data["resolved_marker"]["start_us"]),
+        (["catchups", 3, "phase"], "release"),
+        (["accounts", 1, "getpage_wait_seconds_sum"], float("nan")),
+        (["accounts", 1, "getpage_wait_seconds_count"], True),
+        (["accounts", 1, "heap_blks_hit"], accounts[0]["heap_blks_hit"] - 1),
+        (["accounts"], [dict(a, n_tup_upd=a["n_tup_upd"] + 1_000_000) for a in accounts]),
+        (["page_deltas"], {}),
+    ]
+    for other in HELD_LAYOUTS:
+        if other != data["held_layout"]:
+            changes.append((["held_layout"], other))
+    for i, account in enumerate(accounts):
+        for size in ("heap_bytes", "index_bytes"):
+            changes.append((["accounts", i, size], 1))
+            changes.append((["accounts", i, size], account[size] + 1))
+    for checkpoint in ("before", "held", "after"):
+        for name, value in (
+            ("pid", data["writer_pid"] + 1),
+            ("assigned_xid", None),
+            ("backend_xid", None),
+            ("snapshot_xmin", str(int(data["xid"]) - 1)),
+            ("state", "idle"),
+        ):
+            changes.append((["release", checkpoint, name], value))
+    for name in PAGE_COUNTERS:
+        changes.append((["page_deltas", name], data["page_deltas"][name] + 1))
+    return changes
+
+
 def check(
     root: Path,
     steady: bool = False,
     deferred: bool = False,
     prompt_retry: bool = False,
     release_writer: bool = False,
+    held_layout: str | None = None,
 ) -> None:
-    replay = summarize(root, True, steady, deferred, prompt_retry, release_writer)
+    replay = summarize(root, True, steady, deferred, prompt_retry, release_writer, held_layout)
+    observe_writer = release_writer or held_layout is not None
     if replay != json.loads((root / "summary.json").read_text()):
         raise ValueError("Smoke replay differs")
     manifest = json.loads((root / "manifest.json").read_text())
@@ -422,8 +596,10 @@ def check(
         check_prompt()
         phases = ["first", "repeat"]
         traces = data["barriers"].copy()
-        if release_writer:
-            phases.extend(("warmup", "image", "pending", "release", "final"))
+        if observe_writer:
+            phases.extend(
+                ("warmup", "image", "pending", "held" if held_layout else "release", "final")
+            )
             traces.extend(data["catchups"])
         if len(replay["polling"]) != 5 * len(phases):
             raise ValueError("Incomplete prompt retry costs")
@@ -450,7 +626,13 @@ def check(
                 (["barriers", 1, "polls", 0, "gap_ns"], -1),
             ]
         )
-    if version in (FORMAT_VERSION, PROMPT_VERSION, RELEASE_VERSION, QUALIFIED_VERSION):
+    if version in (
+        FORMAT_VERSION,
+        PROMPT_VERSION,
+        RELEASE_VERSION,
+        QUALIFIED_VERSION,
+        HELD_VERSION,
+    ):
         check_polling()
         changes.extend(
             [
@@ -473,32 +655,49 @@ def check(
             invalid_manifests = [
                 {k: v for k, v in manifest.items() if k != "format_version"},
                 dict(manifest, format_version=FORMAT_VERSION if prompt_retry else PROMPT_VERSION),
-                dict(manifest, format_version=QUALIFIED_VERSION + 1),
+                dict(manifest, format_version=HELD_VERSION + 1),
                 dict(manifest, retry_policy="interval"),
                 dict(manifest, writer_policy="held"),
             ]
             if prompt_retry:
                 invalid_manifests.append({k: v for k, v in manifest.items() if k != "retry_policy"})
-            if release_writer:
+            if observe_writer:
                 invalid_manifests.append(
                     {k: v for k, v in manifest.items() if k != "writer_policy"}
+                )
+            if held_layout:
+                invalid_manifests.extend(
+                    [
+                        {k: v for k, v in manifest.items() if k != "held_layout"},
+                        *(
+                            dict(manifest, held_layout=other)
+                            for other in HELD_LAYOUTS
+                            if other != held_layout
+                        ),
+                        dict(manifest, format_version=QUALIFIED_VERSION),
+                        dict(manifest, writer_policy="release-writer"),
+                    ]
                 )
             for invalid in invalid_manifests:
                 (case / "manifest.json").write_text(json.dumps(invalid))
                 try:
-                    summarize(case, True, steady, deferred, prompt_retry, release_writer)
+                    summarize(
+                        case, True, steady, deferred, prompt_retry, release_writer, held_layout
+                    )
                 except ValueError:
                     continue
                 raise ValueError("Accepted incorrect manifest version or retry policy")
         try:
-            summarize(root, True, steady, deferred, not prompt_retry, release_writer)
+            summarize(root, True, steady, deferred, not prompt_retry, release_writer, held_layout)
         except ValueError:
             pass
         else:
             raise ValueError("Accepted cross-policy replay")
         if deferred and steady:
             try:
-                summarize(root, True, steady, deferred, prompt_retry, not release_writer)
+                summarize(
+                    root, True, steady, deferred, prompt_retry, not release_writer, held_layout
+                )
             except ValueError:
                 pass
             else:
@@ -530,11 +729,14 @@ def check(
                 (["samples", -1, "action"], "build"),
             ]
         )
-        if release_writer:
+        if observe_writer:
             release = data["release"]
             accounts = data["accounts"]
             # Vacuum can reduce the estimate without resetting cumulative counters.
-            check_accounts([dict(accounts[0], n_dead_tup=1), dict(accounts[1], n_dead_tup=0)])
+            check_accounts(
+                [dict(accounts[0], n_dead_tup=1), dict(accounts[1], n_dead_tup=0)],
+                pages=held_layout is not None,
+            )
             changes.extend(
                 [
                     (["writer_policy"], "held"),
@@ -547,7 +749,7 @@ def check(
                     (["release", "commit_end_us"], release["marker"]["start_us"] + 1),
                     (["release", "marker", "target"], data["barriers"][1]["target"]),
                     (["release", "marker", "replay_lsn"], "0/1"),
-                    (["release", "marker", "rows"], [-2]),
+                    (["release", "marker", "rows"], [-2, -1] if held_layout else [-2]),
                     (["release", "marker", "monitor_pid"], data["steady"]["pid"]),
                     (["release", "marker", "end_us"], data["steady"]["start_us"] + 1),
                     (["release", "released", "pid"], data["writer_pid"] + 1),
@@ -620,8 +822,16 @@ def check(
                         (["release", "held", "backend_xmin"], "4294967299"),
                         (["release", "released", "backend_xmin"], data["xid"]),
                         (["release", "released", "snapshot_xmin"], data["xid"]),
-                        (["accounts", 0, "snapshot_xmin"], data["xid"]),
-                        (["accounts", 1, "snapshot_xmin"], accounts[0]["snapshot_xmin"]),
+                        (
+                            ["accounts", 0, "snapshot_xmin"],
+                            release["released"]["snapshot_xmin"] if held_layout else data["xid"],
+                        ),
+                        (
+                            ["accounts", 1, "snapshot_xmin"],
+                            release["released"]["snapshot_xmin"]
+                            if held_layout
+                            else accounts[0]["snapshot_xmin"],
+                        ),
                         (["accounts", 1, "snapshot_xmin"], "4294967299"),
                         (["accounts", 1, "n_tup_upd"], accounts[1]["n_tup_upd"] + 1),
                     ]
@@ -635,6 +845,9 @@ def check(
                             (["catchups", index, "polls", -1, "replay_lsn"], "0/1"),
                         ]
                     )
+    if held_layout:
+        check_held_inputs(directory, data)
+        changes.extend(held_changes(data))
     if deferred:
         maps = data["mappings"]
         loaded = maps["after_first"]["reader"]["libraries"]
@@ -662,7 +875,7 @@ def check(
             item = item[key]
         item[path[-1]] = replacement
         try:
-            values(directory, changed, "H", 1, steady, deferred, version)
+            values(directory, changed, "H", 1, steady, deferred, version, held_layout)
         except ValueError:
             continue
         raise ValueError(f"Accepted incomplete evidence at {path}")
@@ -676,5 +889,13 @@ if __name__ == "__main__":
     parser.add_argument("--deferred", action="store_true")
     parser.add_argument("--prompt-retry", action="store_true")
     parser.add_argument("--release-writer", action="store_true")
+    parser.add_argument("--held-layout", choices=HELD_LAYOUTS)
     args = parser.parse_args()
-    check(args.root, args.steady, args.deferred, args.prompt_retry, args.release_writer)
+    check(
+        args.root,
+        args.steady,
+        args.deferred,
+        args.prompt_retry,
+        args.release_writer,
+        args.held_layout,
+    )

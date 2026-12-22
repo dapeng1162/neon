@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import statistics
@@ -37,36 +38,86 @@ PROMPT_POLICY = "prompt-retry"
 RELEASE_VERSION = 4
 RELEASE_POLICY = "release-writer"
 QUALIFIED_VERSION = 5
+HELD_VERSION = 6
+HELD_POLICY = "held-writer"
+HELD_LAYOUTS = {
+    "original": (32, 100),
+    "buffers": (256, 100),
+    "hot": (256, 10),
+    "ff30": (256, 30),
+}
+PAGE_COUNTERS = {
+    "heap_blks_read",
+    "heap_blks_hit",
+    "idx_blks_read",
+    "idx_blks_hit",
+    "getpage_sync_requests_total",
+    "getpage_prefetch_requests_total",
+    "getpage_wait_seconds_count",
+    "getpage_wait_seconds_sum",
+}
 TIMED_PHASES = ("first", "repeat")
-CATCHUP_PHASES = ("warmup", "image", "pending", "release", "final")
 POLL_INTERVAL_NS = 5_000_000
 POLL_TIMEOUT_NS = 20_000_000_000
 
 
-def profile_version(prompt_retry: bool, deferred: bool, steady: bool, release_writer: bool) -> int:
+def catchup_phases(version: int) -> tuple[str, ...]:
+    return ("warmup", "image", "pending", "held" if version == HELD_VERSION else "release", "final")
+
+
+def profile_version(
+    prompt_retry: bool,
+    deferred: bool,
+    steady: bool,
+    release_writer: bool,
+    held_layout: str | None = None,
+) -> int:
+    if held_layout is not None:
+        if (
+            held_layout not in HELD_LAYOUTS
+            or not (deferred and steady and prompt_retry)
+            or release_writer
+        ):
+            raise ValueError(
+                "--held-layout requires --deferred --steady --prompt-retry without --release-writer"
+            )
+        return HELD_VERSION
     if release_writer:
         if not deferred or not steady:
             raise ValueError("--release-writer requires --deferred --steady")
         return QUALIFIED_VERSION if prompt_retry else RELEASE_VERSION
     if prompt_retry:
         if not deferred or steady:
-            raise ValueError("--prompt-retry requires --deferred and, if steady, --release-writer")
+            raise ValueError("--prompt-retry needs --deferred and a writer policy for --steady")
         return PROMPT_VERSION
     return FORMAT_VERSION
 
 
 def check_version(
-    record: dict[str, Any], prompt_retry: bool, deferred: bool, steady: bool, release_writer: bool
+    record: dict[str, Any],
+    prompt_retry: bool,
+    deferred: bool,
+    steady: bool,
+    release_writer: bool,
+    held_layout: str | None = None,
 ) -> int:
     version = record.get("format_version", 1)
-    expected = profile_version(prompt_retry, deferred, steady, release_writer)
+    expected = profile_version(prompt_retry, deferred, steady, release_writer, held_layout)
     if type(version) is not int or (
         version != expected and not (expected == FORMAT_VERSION and version == 1)
     ):
         raise ValueError("Invalid engine evidence version")
-    if version != QUALIFIED_VERSION and {"catchups", "monitor"} & record.keys():
+    if version not in (QUALIFIED_VERSION, HELD_VERSION) and {"catchups", "monitor"} & record.keys():
         raise ValueError("Unexpected qualification observations")
-    if release_writer:
+    if (
+        version != HELD_VERSION
+        and {"held_layout", "primary_layout", "replica_layout", "page_deltas"} & record.keys()
+    ):
+        raise ValueError("Unexpected held writer layout")
+    if version == HELD_VERSION:
+        if record.get("writer_policy") != HELD_POLICY or record.get("held_layout") != held_layout:
+            raise ValueError("Incorrect held writer policy or layout")
+    elif release_writer:
         if record.get("writer_policy") != RELEASE_POLICY or "steady_xid" in record:
             raise ValueError("Incorrect released writer profile or evidence")
     elif {"writer_policy", "release", "accounts", "resolved_marker", "writer_pid"} & record.keys():
@@ -196,7 +247,7 @@ def check_barriers(barriers: list[dict[str, Any]], version: int, flush: int) -> 
         if any(b.keys() != {"target", "elapsed_ns"} for b in barriers):
             raise ValueError("Unexpected legacy barrier fields")
         return
-    prompt = version in (PROMPT_VERSION, QUALIFIED_VERSION)
+    prompt = version in (PROMPT_VERSION, QUALIFIED_VERSION, HELD_VERSION)
     immediate = 8 if prompt else 1
 
     previous_end = 0
@@ -257,7 +308,99 @@ def check_barriers(barriers: list[dict[str, Any]], version: int, flush: int) -> 
         previous_end = start + elapsed
 
 
-def check_accounts(accounts: Any) -> None:
+def check_initialization(directory: Path, fillfactor: int) -> None:
+    # PG17 reports initialization on stderr. The capture utility removes
+    # empty stdout files and prefixes nonempty output with the command.
+    (init,) = [
+        lines
+        for path in directory.glob("pgbench_*.stderr")
+        if (lines := path.read_text().splitlines()) and "pgbench -i " in lines[0]
+    ]
+    runs = [path.read_text().splitlines() for path in directory.glob("pgbench_*.stdout")]
+    (warmup,) = [lines for lines in runs if lines and " -t250 " in lines[0]]
+    common = " -N -n -c4 -j1 --random-seed=42 "
+    binary, sep, dsn = warmup[0].partition(common + "-t250 ")
+    if fillfactor not in {factor for _, factor in HELD_LAYOUTS.values()}:
+        raise ValueError("Unknown initialization fillfactor")
+    option = "" if fillfactor == 100 else f" -F{fillfactor}"
+    if (
+        not sep
+        or not dsn
+        or not binary.endswith("/pgbench")
+        or init[0] != f"{binary} -i -s1 -I dtGvp{option} {dsn}"
+        or not any(line.startswith("done in ") for line in init)
+        or "number of transactions actually processed: 1000/1000" not in warmup
+    ):
+        raise ValueError("Incorrect pgbench initialization or warmup")
+    for duration, log in (("-t2500", "txn"), ("-T60", "steady")):
+        (header,) = [lines[0] for lines in runs if lines and f" {duration} " in lines[0]]
+        if not header.startswith(
+            f"{binary}{common}{duration} -l --log-prefix="
+        ) or not header.endswith(f"/{log} {dsn}"):
+            raise ValueError("Changed pgbench executable, arguments or endpoint between streams")
+
+
+def check_layout(directory: Path, data: dict[str, Any], tp: dict[str, Any]) -> None:
+    name = data["held_layout"]
+    buffers, fillfactor = HELD_LAYOUTS[name]
+    check_initialization(directory, fillfactor)
+    layout = data.get("primary_layout")
+    initial = data["accounts"][0]
+    if (
+        not isinstance(layout, dict)
+        or tp.get("held_layout") != name
+        or tp.get("primary_layout") != layout
+        or layout.get("oid") != initial["oid"]
+        or layout.get("reloptions") != [f"fillfactor={fillfactor}"]
+        or layout.get("shared_buffers_bytes") != buffers << 20
+        or type(layout.get("lfc_bytes")) is not int
+        or layout["lfc_bytes"] != 0
+        or layout.get("synchronous_commit") != "on"
+        or layout.get("fsync") != "off"
+        or any(
+            type(layout.get(k)) is not int
+            or layout[k] <= 0
+            or layout[k] % 8192
+            # Maintenance can shrink the heap between observations.
+            # Check both sizes against their initial allocation.
+            or any(stats[k] < layout[k] or stats[k] % 8192 for stats in data["accounts"])
+            for k in ("heap_bytes", "index_bytes")
+        )
+    ):
+        raise ValueError("Incorrect primary layout or initial account sizes")
+    if data["arm"] in ("M", "N", "H") and data.get("replica_layout") != dict(
+        shared_buffers_bytes=32 << 20, lfc_bytes=256 << 20
+    ):
+        raise ValueError("Incorrect replica buffers or LFC")
+
+
+def check_pages(accounts: list[dict[str, Any]], deltas: Any) -> None:
+    initial, final = accounts
+    if not isinstance(deltas, dict) or deltas.keys() != PAGE_COUNTERS:
+        raise ValueError("Missing page measurements")
+    for sample in (initial, final, deltas):
+        for name in PAGE_COUNTERS:
+            value = sample.get(name)
+            if name == "getpage_wait_seconds_sum":
+                if type(value) is not float or not math.isfinite(value) or value < 0:
+                    raise ValueError("Invalid getpage wait time")
+            elif type(value) is not int or value < 0:
+                raise ValueError("Missing or invalid page counter")
+        # A prefetch hit can record a wait of zero microseconds.
+        if not sample["getpage_wait_seconds_count"] and sample["getpage_wait_seconds_sum"]:
+            raise ValueError("Wait time without any getpage observations")
+    updates = final["n_tup_upd"] - initial["n_tup_upd"]
+    if (
+        any(deltas[k] != final[k] - initial[k] for k in PAGE_COUNTERS)
+        or initial["n_tup_upd"] != 1000 + 10000
+        or deltas["heap_blks_read"] + deltas["heap_blks_hit"] < updates
+        or not deltas["idx_blks_read"] + deltas["idx_blks_hit"]
+        or sum(final[k] - initial[k] for k in ("n_tup_hot_upd", "n_tup_newpage_upd")) > updates
+    ):
+        raise ValueError("Inconsistent account and getpage deltas")
+
+
+def check_accounts(accounts: Any, *, pages: bool = False) -> None:
     counters = {
         "n_tup_upd",
         "n_tup_hot_upd",
@@ -270,10 +413,13 @@ def check_accounts(accounts: Any) -> None:
     positive = {"heap_bytes", "index_bytes", "at_us"}
     if not isinstance(accounts, list) or len(accounts) != 2:
         raise ValueError("Missing account statistics")
+    fields = counters | positive | {"oid", "n_dead_tup", "snapshot_xmin"}
+    if pages:
+        fields.update(PAGE_COUNTERS)
     for stats in accounts:
         if (
             not isinstance(stats, dict)
-            or stats.keys() != counters | positive | {"oid", "n_dead_tup", "snapshot_xmin"}
+            or stats.keys() != fields
             or not isinstance(stats["oid"], str)
             or not re.fullmatch("[1-9][0-9]{0,9}", stats["oid"])
             or int(stats["oid"]) > 0xFFFFFFFF
@@ -298,9 +444,10 @@ def valid_xid(value: Any) -> bool:
 
 def check_release(data: dict[str, Any], tp: dict[str, Any], timed: dict[str, Any]) -> None:
     """Tie the pending writer and replica visibility to the two transaction streams."""
+    held_open = data.get("format_version") == HELD_VERSION
     if data["arm"] in ("A", "B"):
-        if data.get("format_version") == QUALIFIED_VERSION:
-            if data.keys() != {
+        if data.get("format_version") == QUALIFIED_VERSION or held_open:
+            fields = {
                 "format_version",
                 "arm",
                 "profile",
@@ -316,7 +463,10 @@ def check_release(data: dict[str, Any], tp: dict[str, Any], timed: dict[str, Any
                 "writer_policy",
                 "maintenance",
                 "accounts",
-            }:
+            }
+            if held_open:
+                fields.update(("primary_layout", "held_layout", "page_deltas"))
+            if data.keys() != fields:
                 raise ValueError("Incorrect fields in qualified pure TP control")
         elif {
             "release",
@@ -336,9 +486,12 @@ def check_release(data: dict[str, Any], tp: dict[str, Any], timed: dict[str, Any
     release = data.get("release")
     pid = data.get("writer_pid")
     xid = data.get("xid")
+    fields = {"held", "commit_start_us", "commit_end_us", "marker", "released"}
+    if held_open:
+        fields.update(("before", "after", "pending"))
     if (
         not isinstance(release, dict)
-        or release.keys() != {"held", "commit_start_us", "commit_end_us", "marker", "released"}
+        or release.keys() != fields
         or type(pid) is not int
         or pid <= 0
         or not isinstance(xid, str)
@@ -347,10 +500,11 @@ def check_release(data: dict[str, Any], tp: dict[str, Any], timed: dict[str, Any
     ):
         raise ValueError("Missing pending writer or release")
     held, released = release["held"], release["released"]
-    for state, expected_xid, status in (
-        (held, xid, "idle in transaction"),
-        (released, None, "idle"),
-    ):
+    checkpoints = ("before", "held", "after", "released") if held_open else ("held", "released")
+    for checkpoint in checkpoints:
+        state = release[checkpoint]
+        expected_xid = None if checkpoint == "released" else xid
+        status = "idle" if expected_xid is None else "idle in transaction"
         if (
             not isinstance(state, dict)
             or state.keys()
@@ -370,15 +524,21 @@ def check_release(data: dict[str, Any], tp: dict[str, Any], timed: dict[str, Any
             or state["backend_xid"] != expected_xid
             or (state["backend_xmin"] is not None and not valid_xid(state["backend_xmin"]))
             or not valid_xid(state["snapshot_xmin"])
+            or (held_open and expected_xid is not None and state["snapshot_xmin"] != xid)
+            or (
+                held_open
+                and state["backend_xmin"] is not None
+                and int(state["backend_xmin"]) > 0xFFFFFFFF
+            )
         ):
             raise ValueError("Incorrect writer activity or transaction horizon")
     first, final = release["marker"], data["resolved_marker"]
-    for marker in (first, final):
+    for marker, rows in ((first, [-2] if held_open else [-2, -1]), (final, [-2, -1])):
         if (
             not isinstance(marker, dict)
             or marker.keys()
             != {"monitor_pid", "start_us", "end_us", "target", "replay_lsn", "rows"}
-            or marker["rows"] != [-2, -1]
+            or marker["rows"] != rows
             or type(marker["monitor_pid"]) is not int
             or marker["monitor_pid"] <= 0
             or any(
@@ -402,24 +562,44 @@ def check_release(data: dict[str, Any], tp: dict[str, Any], timed: dict[str, Any
         or final["target"] != data["resolved_lsn"]
     ):
         raise ValueError("Incorrect writer identity, horizon or marker progression")
-    times = [
-        data["mixed"]["end_us"],
-        held["at_us"],
-        release["commit_start_us"],
-        release["commit_end_us"],
-        first["start_us"],
-        first["end_us"],
-        released["at_us"],
-        data["accounts"][0]["at_us"],
-        data["steady"]["start_us"],
-        data["steady"]["end_us"],
-        data["accounts"][1]["at_us"],
-        final["start_us"],
-        final["end_us"],
-        data["samples"][-1]["start_us"],
-    ]
+    times = [data["mixed"]["end_us"], held["at_us"]]
+    commit = [release["commit_start_us"], release["commit_end_us"]]
+    if not held_open:
+        times.extend(commit)
+    times.extend((first["start_us"], first["end_us"]))
+    if not held_open:
+        times.append(released["at_us"])
+    times.extend(
+        [
+            data["accounts"][0]["at_us"],
+            data["steady"]["start_us"],
+            data["steady"]["end_us"],
+            data["accounts"][1]["at_us"],
+        ]
+    )
+    if held_open:
+        probe = release["pending"]
+        if (
+            not isinstance(probe, dict)
+            or probe.keys() != {"monitor_pid", "start_us", "end_us", "replay_lsn", "rows"}
+            or type(probe["monitor_pid"]) is not int
+            or probe["monitor_pid"] != monitor
+            or probe["rows"] != [-2]
+            or not last_replay <= position(probe["replay_lsn"]) < position(final["target"])
+        ):
+            raise ValueError("Missing pending-row observation after the steady stream")
+        times.extend([release["after"]["at_us"], probe["start_us"], probe["end_us"], *commit])
+    times.extend((final["start_us"], final["end_us"]))
+    if held_open:
+        times.append(released["at_us"])
+    times.append(data["samples"][-1]["start_us"])
     if any(type(t) is not int or t <= 0 for t in times) or times != sorted(times):
         raise ValueError("Unordered writer release, replay or steady stream")
+    if held_open and (
+        release["pending"]["start_us"] >= release["pending"]["end_us"]
+        or release["commit_start_us"] >= release["commit_end_us"]
+    ):
+        raise ValueError("Missing pending read or writer commit duration")
 
 
 def check_barrier_clocks(traces: list[dict[str, Any]], mixed_ns: int, steady_ns: int) -> None:
@@ -441,11 +621,18 @@ def check_barrier_clocks(traces: list[dict[str, Any]], mixed_ns: int, steady_ns:
 
 
 def check_qualification(data: dict[str, Any], tp: dict[str, Any], timed: dict[str, Any]) -> None:
-    """Cross-check v5 horizons and all seven replay observations against the two streams."""
+    """Cross-check horizons and all seven replay observations against the two streams."""
     initial, final = data["accounts"]
+    version = data["format_version"]
+    held_open = version == HELD_VERSION
+    pinned = held_open and data["arm"] in ("M", "N", "H")
     if (
         final["n_tup_upd"] - initial["n_tup_upd"] != timed["transactions"]
-        or not int(initial["snapshot_xmin"]) < int(final["snapshot_xmin"]) <= 0xFFFFFFFF
+        or (pinned and not initial["snapshot_xmin"] == final["snapshot_xmin"] == data["xid"])
+        or (
+            not pinned
+            and not int(initial["snapshot_xmin"]) < int(final["snapshot_xmin"]) <= 0xFFFFFFFF
+        )
     ):
         raise ValueError("Incorrect steady updates or transaction horizon")
     if data["arm"] in ("A", "B"):
@@ -459,7 +646,8 @@ def check_qualification(data: dict[str, Any], tp: dict[str, Any], timed: dict[st
     if (
         (held_xmin is not None and int(held_xmin) > 0xFFFFFFFF)
         or released["backend_xmin"] is not None
-        or not int(data["xid"]) < int(released["snapshot_xmin"]) <= int(initial["snapshot_xmin"])
+        or not int(data["xid"]) < int(released["snapshot_xmin"]) <= 0xFFFFFFFF
+        or (not held_open and int(released["snapshot_xmin"]) > int(initial["snapshot_xmin"]))
     ):
         raise ValueError("Writer release did not advance the transaction horizon")
     samples = data["samples"]
@@ -473,15 +661,16 @@ def check_qualification(data: dict[str, Any], tp: dict[str, Any], timed: dict[st
         raise ValueError("Incorrect monitor identity, isolation or statement timeout")
 
     auxiliary = data.get("catchups")
-    if not isinstance(auxiliary, list) or len(auxiliary) != len(CATCHUP_PHASES):
+    phases = catchup_phases(version)
+    if not isinstance(auxiliary, list) or len(auxiliary) != len(phases):
         raise ValueError("Incomplete catch-up evidence")
     traces = [*data["barriers"], *auxiliary]
     # A single pass checks monotonic time and LSN across all waits. The
     # individual stage ceilings below differ after the first pgbench run.
-    check_barriers(traces, QUALIFIED_VERSION, 1 << 64)
+    check_barriers(traces, version, 1 << 64)
     previous_end = 0
     previous_lsn = 0
-    for phase, trace in zip((*TIMED_PHASES, *CATCHUP_PHASES), traces, strict=True):
+    for phase, trace in zip((*TIMED_PHASES, *phases), traces, strict=True):
         start, end = trace.get("start_us"), trace.get("end_us")
         target = position(trace["target"])
         actual = position(trace["polls"][-1]["replay_lsn"])
@@ -496,18 +685,18 @@ def check_qualification(data: dict[str, Any], tp: dict[str, Any], timed: dict[st
             or trace["elapsed_ns"] > (end - start + 1) * 1000
         ):
             raise ValueError("Unexpected monitor, barrier order or duration")
-        if phase in CATCHUP_PHASES:
+        if phase in phases:
             flushed = position(trace.get("flush_lsn"))
             if not previous_lsn <= flushed < target:
                 raise ValueError("Catch-up marker did not follow the primary flush")
         elif "flush_lsn" in trace:
             raise ValueError("Unexpected pre-query in a timed barrier")
-        if phase not in ("release", "final"):
+        if phase not in ("release", "held", "final"):
             if not target < position(tp["flush_lsn"][0]) or actual > position(tp["flush_lsn"][0]):
                 raise ValueError("Late setup barrier")
         else:
             stream, marker = (
-                (tp, release["marker"]) if phase == "release" else (timed, data["resolved_marker"])
+                (timed, data["resolved_marker"]) if phase == "final" else (tp, release["marker"])
             )
             if (
                 position(trace["flush_lsn"]) < position(stream["flush_lsn"][1])
@@ -523,6 +712,16 @@ def check_qualification(data: dict[str, Any], tp: dict[str, Any], timed: dict[st
     check_barrier_clocks(traces, tp["elapsed_ns"], timed["elapsed_ns"])
     _, image, pending, _, resolved = auxiliary
     before, after = map(position, data["steady_replay"])
+    if held_open:
+        observed = release["before"]["at_us"]
+        last = position(release["pending"]["replay_lsn"])
+        if (
+            type(observed) is not int
+            or not pending["end_us"] <= observed <= samples[2]["start_us"]
+            or last > position(resolved["polls"][0]["replay_lsn"])
+            or last > position(resolved["flush_lsn"])
+        ):
+            raise ValueError("Pending writer and final replay observations out of order")
     if (
         image["end_us"] > samples[0]["start_us"]
         or pending["start_us"] < samples[1]["end_us"]
@@ -541,14 +740,19 @@ def values(
     steady: bool = False,
     deferred: bool = False,
     version: int | None = None,
+    held_layout: str | None = None,
 ) -> dict[str, float]:
     release_writer = version in (RELEASE_VERSION, QUALIFIED_VERSION)
+    held_open = version == HELD_VERSION
+    qualified = version in (QUALIFIED_VERSION, HELD_VERSION)
     actual_version = check_version(
-        data, version in (PROMPT_VERSION, QUALIFIED_VERSION), deferred, steady, release_writer
+        data, version == PROMPT_VERSION or qualified, deferred, steady, release_writer, held_layout
     )
     if version is not None and actual_version != version:
         raise ValueError("Incorrect engine evidence version")
     tp = json.loads((directory / "tp.json").read_text())
+    if not held_open and {"held_layout", "primary_layout"} & tp.keys():
+        raise ValueError("Unexpected layout in a legacy transaction stream")
     bounds = {"mixed": _transactions(directory, "mixed", tp)}
     if (
         key not in ORDER
@@ -586,10 +790,13 @@ def values(
         ):
             raise ValueError("Missing initial VACUUM or maintenance during the stream")
         timed = json.loads((directory / "long.json").read_text())
-        if release_writer:
-            check_accounts(data.get("accounts"))
+        if release_writer or held_open:
+            check_accounts(data.get("accounts"), pages=held_open)
             check_release(data, tp, timed)
-            if version == QUALIFIED_VERSION:
+            if held_open:
+                check_layout(directory, data, tp)
+                check_pages(data["accounts"], data.get("page_deltas"))
+            if qualified:
                 check_qualification(data, tp, timed)
         if (
             any(timed[k] != tp[k] for k in ("tenant", "timeline"))
@@ -601,7 +808,7 @@ def values(
         check_steady_timing(directory, timed, data.get("samples"))
         if bounds["steady"][0] <= bounds["mixed"][1]:
             raise ValueError("Unordered transaction streams")
-        if release_writer and not (
+        if (release_writer or held_open) and not (
             bounds["mixed"][1] <= data["accounts"][0]["at_us"] <= bounds["steady"][0]
             and bounds["steady"][1] <= data["accounts"][1]["at_us"]
         ):
@@ -613,7 +820,7 @@ def values(
 
     engine = key == "H"
     first, repeat = data["barriers"]
-    if actual_version != QUALIFIED_VERSION:
+    if not qualified:
         check_barriers(data["barriers"], actual_version, _lsn(tp["flush_lsn"][0]))
     if (
         not 0 < _lsn(first["target"]) < _lsn(repeat["target"]) < _lsn(tp["flush_lsn"][0])
@@ -641,7 +848,7 @@ def values(
         before, after = map(_lsn, data["steady_replay"])
         start, end = map(_lsn, timed["flush_lsn"])
         if (
-            (not release_writer and data["steady_xid"] != data["xid"])
+            (not release_writer and data.get("steady_xid") != data["xid"])
             or not _lsn(repeat["target"]) <= before <= start < after < _lsn(data["resolved_lsn"])
             or end >= _lsn(data["resolved_lsn"])
             or data["mixed"]["pid"] != data["steady"]["pid"]
@@ -713,7 +920,7 @@ def values(
             raise ValueError("Unexpected acceleration in native control")
     for phase, interval in bounds.items():
         latencies = _overlap(samples, phase, 1, interval)
-        if actual_version == QUALIFIED_VERSION and phase == "steady" and len(latencies) != 120:
+        if qualified and phase == "steady" and len(latencies) != 120:
             raise ValueError("Steady report did not finish within the measured stream")
         metrics[phase + "_ms"] = statistics.median(latencies)
     return metrics
@@ -726,9 +933,10 @@ def summarize(
     deferred: bool = False,
     prompt_retry: bool = False,
     release_writer: bool = False,
+    held_layout: str | None = None,
 ) -> dict[str, Any]:
     manifest = json.loads((root / "manifest.json").read_text())
-    version = check_version(manifest, prompt_retry, deferred, steady, release_writer)
+    version = check_version(manifest, prompt_retry, deferred, steady, release_writer, held_layout)
     blocks = ["H"] if smoke else BLOCKS
     if manifest["blocks"] != blocks or manifest.get("profile", "core") != (
         "steady" if steady else "core"
@@ -758,13 +966,15 @@ def summarize(
             if data["tenant"] in tenants:
                 raise ValueError("Tenant reused")
             tenants.add(data["tenant"])
-            for name, value in values(case, data, key, block, steady, deferred, version).items():
+            for name, value in values(
+                case, data, key, block, steady, deferred, version, held_layout
+            ).items():
                 runs.setdefault(name, {}).setdefault(key, []).append(value)
             if prompt_retry and key in "MNH":
                 phases: tuple[str, ...] = TIMED_PHASES
                 barriers = data["barriers"]
-                if version == QUALIFIED_VERSION:
-                    phases = (*TIMED_PHASES, *CATCHUP_PHASES)
+                if version in (QUALIFIED_VERSION, HELD_VERSION):
+                    phases = (*TIMED_PHASES, *catchup_phases(version))
                     barriers = [*barriers, *data["catchups"]]
                 for phase, barrier in zip(phases, barriers, strict=True):
                     extra = dict(
@@ -827,8 +1037,9 @@ def run(
     deferred: bool = False,
     prompt_retry: bool = False,
     release_writer: bool = False,
+    held_layout: str | None = None,
 ) -> Path:
-    version = profile_version(prompt_retry, deferred, steady, release_writer)
+    version = profile_version(prompt_retry, deferred, steady, release_writer, held_layout)
     prefix = Path(os.environ["POSTGRES_DISTRIB_DIR"]).resolve()
     bins = {"B": Path(os.environ["NEON_BIN"]).resolve()}
     if not smoke:
@@ -860,6 +1071,8 @@ def run(
         manifest["retry_policy"] = PROMPT_POLICY
     if release_writer:
         manifest["writer_policy"] = RELEASE_POLICY
+    if held_layout:
+        manifest.update(held_layout=held_layout, writer_policy=HELD_POLICY)
     (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     for block, sequence in enumerate(blocks, 1):
         for key in sequence:
@@ -873,12 +1086,13 @@ def run(
                 LTAP_ENGINE_DEFERRED=str(int(deferred)),
                 LTAP_ENGINE_PROMPT_RETRY=str(int(prompt_retry)),
                 LTAP_ENGINE_RELEASE_WRITER=str(int(release_writer)),
+                LTAP_ENGINE_HELD_LAYOUT=held_layout or "",
                 TEST_OUTPUT=str(root / f"{key}{block}"),
                 LTAP_ENGINE_BLOCK=str(block),
             )
             run_cases({PATH: (CASE,)}, lfc=True)
             directory, data = read(root, key, block, suffix)
-            values(directory, data, key, block, steady, deferred, version)
+            values(directory, data, key, block, steady, deferred, version, held_layout)
     return root
 
 
@@ -900,6 +1114,9 @@ if __name__ == "__main__":
         help="Commit the pending writer before the 60-second stream",
     )
     parser.add_argument("--fixed-bin", type=Path)
+    parser.add_argument(
+        "--held-layout", choices=HELD_LAYOUTS, help="Keep the pending writer through both streams"
+    )
     parser.add_argument("--replay", type=Path)
     args = parser.parse_args()
     root = args.replay or run(
@@ -909,9 +1126,16 @@ if __name__ == "__main__":
         args.deferred,
         args.prompt_retry,
         args.release_writer,
+        args.held_layout,
     )
     result = summarize(
-        root, args.smoke, args.steady, args.deferred, args.prompt_retry, args.release_writer
+        root,
+        args.smoke,
+        args.steady,
+        args.deferred,
+        args.prompt_retry,
+        args.release_writer,
+        args.held_layout,
     )
     path = root / "summary.json"
     if args.replay:

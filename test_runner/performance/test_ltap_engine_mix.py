@@ -19,7 +19,7 @@ from fixtures.ltap_guard import REPORT, replica_settings, schema
 from fixtures.ltap_rc import require_replica, table_scans
 from fixtures.utils import USE_LFC, query_scalar, wait_until
 
-from performance.test_ltap_baseline_tp import measure_tp
+from performance.test_ltap_baseline_tp import PRIMARY_LAYOUTS, measure_tp
 from performance.test_ltap_guard_mix import _steady
 from performance.test_ltap_mix import NO_CACHE
 
@@ -33,6 +33,13 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.skipif(
     not os.getenv("LTAP_ENGINE_MIX"), reason="Dedicated PG17 replica mix"
 )
+GETPAGE_COUNTERS = (
+    "getpage_sync_requests_total",
+    "getpage_prefetch_requests_total",
+    "getpage_wait_seconds_count",
+    "getpage_wait_seconds_sum",
+)
+BLOCK_COUNTERS = ("heap_blks_read", "heap_blks_hit", "idx_blks_read", "idx_blks_hit")
 
 
 def _prompt_barrier(
@@ -157,23 +164,48 @@ def _writer_state(pending: cursor, observer: cursor) -> dict[str, Any]:
     )
 
 
-def _visible_marker(
-    writer: cursor, monitor: cursor, trace: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    """Prove that a fresh marker and both earlier inserts are visible on the replica."""
-    start = trace["start_us"] if trace else time.time_ns() // 1000
-    target = Lsn(trace["target"]) if trace else catch_up(writer, monitor)
-    actual = Lsn(query_scalar(monitor, "SELECT pg_last_wal_replay_lsn()"))
+def _visibility(monitor: cursor, start: int, *, pending: bool) -> dict[str, Any]:
+    actual = query_scalar(monitor, "SELECT pg_last_wal_replay_lsn()")
+    assert int(Lsn(actual)) and str(Lsn(actual)) == actual
     rows = query_scalar(monitor, "SELECT array_agg(i ORDER BY i) FROM warmup WHERE i < 0")
-    assert actual >= target and rows == [-2, -1]
+    assert rows == ([-2] if pending else [-2, -1])
     return dict(
         monitor_pid=monitor.connection.get_backend_pid(),
         start_us=start,
         end_us=time.time_ns() // 1000,
-        target=str(target),
-        replay_lsn=str(actual),
+        replay_lsn=actual,
         rows=rows,
     )
+
+
+def _visible_marker(
+    writer: cursor, monitor: cursor, trace: dict[str, Any] | None = None, *, pending: bool = False
+) -> dict[str, Any]:
+    """Check replay and row visibility independently of the marker transaction."""
+    start = trace["start_us"] if trace else time.time_ns() // 1000
+    target = Lsn(trace["target"]) if trace else catch_up(writer, monitor)
+    observation = _visibility(monitor, start, pending=pending)
+    assert Lsn(observation["replay_lsn"]) >= target
+    return dict(observation, target=str(target))
+
+
+def _page_counters(cur: cursor) -> dict[str, Any]:
+    cur.execute("""SELECT heap_blks_read, heap_blks_hit, idx_blks_read, idx_blks_hit
+                     FROM pg_statio_user_tables WHERE relid='public.pgbench_accounts'::regclass""")
+    (row,) = cur.fetchall()
+    counters = dict(zip(BLOCK_COUNTERS, row, strict=True))
+    cur.execute(
+        "SELECT metric, value FROM neon_perf_counters WHERE metric = ANY(%s)",
+        (list(GETPAGE_COUNTERS),),
+    )
+    counts = dict(cur.fetchall())
+    assert counts.keys() == set(GETPAGE_COUNTERS)
+    for name, value in counts.items():
+        if name != "getpage_wait_seconds_sum":
+            assert value.is_integer()
+            value = int(value)
+        counters[name] = value
+    return counters
 
 
 def test_ltap_engine_mix(
@@ -184,14 +216,25 @@ def test_ltap_engine_mix(
     deferred = os.getenv("LTAP_ENGINE_DEFERRED") == "1"
     prompt_retry = os.getenv("LTAP_ENGINE_PROMPT_RETRY") == "1"
     release_writer = os.getenv("LTAP_ENGINE_RELEASE_WRITER") == "1"
-    qualify = prompt_retry and release_writer
-    assert not prompt_retry or (deferred and (not steady or release_writer))
+    layout = os.getenv("LTAP_ENGINE_HELD_LAYOUT") or None
+    if layout:
+        assert (
+            layout in PRIMARY_LAYOUTS
+            and deferred
+            and steady
+            and prompt_retry
+            and not release_writer
+        )
+    observe_writer = release_writer or layout is not None
+    qualify = prompt_retry and observe_writer
+    assert not prompt_retry or (deferred and (not steady or observe_writer))
     assert not release_writer or (deferred and steady)
     provider = "ltap_replica" if deferred else "pg_duckdb"
     assert USE_LFC and key in ("A", "B", "M", "N", "H")
     engine = key == "H"
     env = neon_simple_env
-    config = ["shared_buffers=32MB", "synchronous_commit=on"]
+    primary_buffers, _ = PRIMARY_LAYOUTS[layout or "original"]
+    config = [f"shared_buffers={primary_buffers}", "synchronous_commit=on"]
     begin = time.monotonic_ns()
     primary = env.endpoints.create_start("main", config_lines=config + NO_CACHE)
     startup = time.monotonic_ns() - begin
@@ -238,9 +281,11 @@ def test_ltap_engine_mix(
         data["retry_policy"] = "prompt-retry"
     if release_writer:
         data["writer_policy"] = "release-writer"
+    if layout:
+        data.update(format_version=6, held_layout=layout, writer_policy="held-writer")
 
     def accounts() -> None:
-        if release_writer:
+        if observe_writer:
             with primary.cursor() as cur:
                 cur.execute("SELECT pg_stat_clear_snapshot()")
                 stats = query_scalar(
@@ -255,6 +300,8 @@ def test_ltap_engine_mix(
                             WHERE relid = 'public.pgbench_accounts'::regclass
                        ) s""",
                 )
+                if layout:
+                    stats.update(_page_counters(cur))
                 data.setdefault("accounts", []).append(dict(stats, at_us=time.time_ns() // 1000))
 
     def maintenance() -> dict[str, list[int]]:
@@ -275,12 +322,19 @@ def test_ltap_engine_mix(
         data["maintenance"] = [maintenance()]
 
     def save() -> None:
+        if layout:
+            tp = json.loads((test_output_dir / "tp.json").read_text())
+            data["primary_layout"] = tp["primary_layout"]
+            initial, final = data["accounts"]
+            data["page_deltas"] = {
+                name: final[name] - initial[name] for name in (*BLOCK_COUNTERS, *GETPAGE_COUNTERS)
+            }
         if steady:
             data["maintenance"].append(maintenance())
         output.write_text(json.dumps(data, indent=2) + "\n")
 
     if key in ("A", "B"):
-        measure_tp(primary, pg_bin, zenbenchmark, test_output_dir)
+        measure_tp(primary, pg_bin, zenbenchmark, test_output_dir, held_layout=layout)
         if steady:
             accounts()
             _steady(primary, pg_bin, test_output_dir, nullcontext())
@@ -288,7 +342,9 @@ def test_ltap_engine_mix(
         save()
         return
 
-    settings = config + [
+    settings = [
+        "shared_buffers=32MB",
+        "synchronous_commit=on",
         "neon.max_file_cache_size=256MB",
         "neon.file_cache_size_limit=256MB",
         "neon.running_xacts_overflow_policy=wait",
@@ -403,6 +459,18 @@ def test_ltap_engine_mix(
         else:
             data["barriers"] = [barrier(), barrier()]
         require_replica(monitor, replica, 256 * 1024 * 1024)
+        if layout:
+            data["replica_layout"] = query_scalar(
+                monitor,
+                """
+                SELECT json_build_object(
+                    'shared_buffers_bytes', pg_size_bytes(current_setting('shared_buffers')),
+                    'lfc_bytes', pg_size_bytes(current_setting('neon.file_cache_size_limit'))
+                )""",
+            )
+            assert data["replica_layout"] == dict(
+                shared_buffers_bytes=32 << 20, lfc_bytes=256 << 20
+            )
         assert not query_scalar(monitor, installed)
         data["reader_preload"] = query_scalar(monitor, "SHOW shared_preload_libraries")
         assert ("pg_duckdb" in data["reader_preload"]) == (engine and not deferred)
@@ -461,6 +529,31 @@ def test_ltap_engine_mix(
                 )
             )
 
+        def held_state() -> dict[str, Any]:
+            state = _writer_state(pending, writer)
+            assert state["pid"] == data["writer_pid"]
+            assert state["assigned_xid"] == state["backend_xid"] == data["xid"]
+            assert state["state"] == "idle in transaction"
+            if layout:
+                assert state["snapshot_xmin"] == data["xid"]
+            return state
+
+        def commit_writer() -> None:
+            release = data["release"]
+            release["commit_start_us"] = time.time_ns() // 1000
+            pending.execute("COMMIT")
+            release["commit_end_us"] = time.time_ns() // 1000
+            assert pending.statusmessage == "COMMIT"
+
+        def check_idle() -> None:
+            state = _writer_state(pending, writer)
+            assert state["pid"] == data["writer_pid"] and state["state"] == "idle"
+            assert state["assigned_xid"] is None and state["backend_xid"] is None
+            if qualify:
+                assert state["backend_xmin"] is None
+                assert int(data["xid"]) < int(state["snapshot_xmin"]) <= 0xFFFFFFFF
+            data["release"]["released"] = state
+
         # The bulk pgbench initialization can lap the entire page ring.
         # Build the first image after seeding and before measured writes.
         def prepare() -> None:
@@ -478,8 +571,11 @@ def test_ltap_engine_mix(
             if qualify:
                 data["catchups"][-1]["rows"] = rows
             data["xid"] = xid
-            if release_writer:
+            if observe_writer:
                 data["writer_pid"] = pending.connection.get_backend_pid()
+                data["release"] = {}
+                if layout:
+                    data["release"]["before"] = held_state()
             report("pending")
 
         @contextmanager
@@ -510,29 +606,26 @@ def test_ltap_engine_mix(
                     data[phase] = window
 
         measure_tp(
-            primary, pg_bin, zenbenchmark, test_output_dir, mix("mixed"), after_warmup=prepare
+            primary,
+            pg_bin,
+            zenbenchmark,
+            test_output_dir,
+            mix("mixed"),
+            after_warmup=prepare,
+            held_layout=layout,
         )
         assert query_scalar(pending, "SELECT pg_current_xact_id()::text") == data["xid"]
+        if observe_writer:
+            data["release"]["held"] = held_state()
         if release_writer:
-            held = _writer_state(pending, writer)
-            assert held["assigned_xid"] == held["backend_xid"] == data["xid"]
-            commit_start = time.time_ns() // 1000
-            pending.execute("COMMIT")
-            commit_end = time.time_ns() // 1000
-            assert pending.statusmessage == "COMMIT"
-            marker = _visible_marker(writer, monitor, prompt("release") if qualify else None)
-            released = _writer_state(pending, writer)
-            assert held["pid"] == released["pid"] == data["writer_pid"]
-            assert released["assigned_xid"] is None and released["backend_xid"] is None
-            if qualify:
-                assert released["backend_xmin"] is None
-                assert int(data["xid"]) < int(released["snapshot_xmin"]) <= 0xFFFFFFFF
-            data["release"] = dict(
-                held=held,
-                commit_start_us=commit_start,
-                commit_end_us=commit_end,
-                marker=marker,
-                released=released,
+            commit_writer()
+            data["release"]["marker"] = _visible_marker(
+                writer, monitor, prompt("release") if qualify else None
+            )
+            check_idle()
+        elif layout:
+            data["release"]["marker"] = _visible_marker(
+                writer, monitor, prompt("held"), pending=True
             )
         if steady:
             # Keep the same reader and its image. No markers inside the timed stream.
@@ -547,11 +640,17 @@ def test_ltap_engine_mix(
             if not release_writer:
                 data["steady_xid"] = query_scalar(pending, "SELECT pg_current_xact_id()::text")
                 assert data["steady_xid"] == data["xid"]
-        if release_writer:
+        if layout:
+            data["release"]["after"] = held_state()
+            data["release"]["pending"] = _visibility(monitor, time.time_ns() // 1000, pending=True)
+            commit_writer()
+        if observe_writer:
             data["resolved_marker"] = _visible_marker(
                 writer, monitor, prompt("final") if qualify else None
             )
             data["resolved_lsn"] = data["resolved_marker"]["target"]
+            if layout:
+                check_idle()
         else:
             pending.execute("COMMIT")
             data["resolved_lsn"] = str(catch_up(writer, monitor))

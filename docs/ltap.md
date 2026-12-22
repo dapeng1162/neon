@@ -132,6 +132,79 @@ The [boundary test](../test_runner/regress/ltap-boundary.md) measures
 each commit through a fresh external query, including staged failure
 and retry. A 30-second limit applies to the measured workload.
 
+## Sustained writes with a long transaction
+
+The [open writer experiment](features/ltap-arrow-duckdb/VERIFICATION.md#open-writer-on-the-primary)
+keeps the original same-database transaction open through the full
+minute. The [driver](../test_runner/performance/README.md) can vary
+the primary's shared buffer budget and initial heap fillfactor while
+retaining the replica settings and the transaction stream. These are
+deployment choices for a fixed working set. LTAP never changes the
+primary's settings or cancels an application transaction.
+
+For the 100,000-account fixture, start with the explicit `ff30`
+experiment on a fresh tenant. Its primary uses 256 MiB shared buffers
+and pgbench initializes tables with fillfactor 30. The account heap
+starts at 43.41 MiB instead of 12.81 MiB. This combination met the
+mixed workload limits with four clients and 60 seconds of sustained
+writes. The original 32 MiB primary ran out of buffer space for the
+working set, and the larger `hot` layout missed the WAL byte rate
+requirement. Results depend on write rate, initial layout, row width
+and retention time. The fixture uses synchronous commit with fsync
+disabled. Recheck with the intended durability and concurrency settings
+before choosing an application configuration.
+
+### Diagnosing retained versions
+
+On the primary, inspect the XID and snapshot horizons together. An
+idle transaction with an assigned XID can limit cleanup even when
+`backend_xmin` is null. In PG17, use a monitoring role with visibility
+into the relevant sessions. The following read-only observations are
+specific to one database and use the example account table.
+
+```sql
+SELECT pid, state, clock_timestamp() - xact_start AS transaction_age,
+       backend_xid, backend_xmin
+  FROM pg_stat_activity
+ WHERE datname = current_database() AND pid <> pg_backend_pid()
+   AND (backend_xid IS NOT NULL OR backend_xmin IS NOT NULL)
+ ORDER BY xact_start NULLS LAST;
+
+SELECT s.relid, s.n_tup_upd, s.n_tup_hot_upd, s.n_tup_newpage_upd,
+       s.n_dead_tup, pg_relation_size(s.relid) AS heap_bytes,
+       pg_indexes_size(s.relid) AS index_bytes,
+       i.heap_blks_read, i.heap_blks_hit, i.idx_blks_read, i.idx_blks_hit
+  FROM pg_stat_user_tables s JOIN pg_statio_user_tables i USING (relid)
+ WHERE s.relid = 'public.pgbench_accounts'::regclass;
+
+SELECT metric, value
+  FROM neon_perf_counters
+ WHERE metric IN ('getpage_sync_requests_total', 'getpage_prefetch_requests_total',
+                  'getpage_wait_seconds_count', 'getpage_wait_seconds_sum');
+```
+
+The last query requires the Neon extension. Repeat in fresh statements
+around a representative interval on the same endpoint and relation.
+Discard intervals with a counter reset, restart or relation replacement.
+Use update deltas for HOT and cross-page fractions. Compare heap misses
+and synchronous fetches per completed transaction as the heap and
+indexes grow. Block reads can hit another cache. Neon counters include
+other relations and workers, and the accumulated wait across backends
+can exceed wall time. Dead tuples are estimates. Check replication slots
+and prepared transactions separately when the session list appears clear.
+
+Reserve memory for concurrent work, indexes and history before increasing
+shared buffers. Size for retained versions at the intended write rate
+and maximum expected retention interval, then test tail latency near
+that boundary. A larger buffer pool requires a primary restart. Lower
+fillfactor reserves room on newly filled pages and can avoid index work
+for updates that qualify for HOT. It can also enlarge the initial
+relation and make scans more expensive. Changing the option on an existing
+table does not redistribute stored rows. Reverting an option does not
+compact them either. Rehearse layout changes on a copy. For the scratch
+experiment, discard the tenant and omit the layout flag to return to
+the previous profiles.
+
 ## Qualification boundary
 
 The [initial architecture](rfcs/2026-12-18-ltap-baseline.md) defines the

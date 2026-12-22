@@ -1257,3 +1257,457 @@ Keep the provider opt-in. The polling deadline detects late completion
 but cannot preempt blocked network I/O. Long application transactions,
 other query shapes, publication availability and production rollout
 remain open.
+
+## Open writer on the primary
+
+Pre-measurement plan for the [held writer RFC](../../rfcs/2026-12-22-ltap-held-writer.md).
+Use one fresh Linux x86-64 ECS with release testing services b3df668
+and 0ffd47b, PG17.5 1e01fce, a single standalone provider, the same
+scale, fixed streams, isolation, timing and 20% gates as Q4. No release
+until both streams and the final pending check complete.
+
+| ID | Acceptance and falsification | State |
+| --- | --- | --- |
+| L1 | Original CLI refuses new option. v6 requires explicit layout, deferred, prompt and steady, forbids release. Manifest, effective primary and replica settings, initialization, raw streams and measured page counters agree. Reject version, policy, layout, counter and pure-arm contamination | PASS |
+| L2 | Same writer and pinned XID over both streams, rows [-2] until commit then [-2,-1], idle with advanced horizon. All seven waits and clocks, fresh LSN, same reader, 120 actual steady overlaps and pending H hits without refresh. Reject broken timing, identity, visibility, updates and path. Dedicated CI smoke with negative replay | PASS |
+| L3 | Serial diagnostic H with original, buffers, hot then reverse. Report both observations, first and last five seconds, HOT fraction, heap and index growth, cross-page updates, block reads, endpoint wait and getpage requests per transaction. No pass from diagnostics alone | PASS, diagnostic only |
+| L4 | Full hot comparison ABMNH, BMNHA, MNHAB, NHABM. Unchanged Q4 median/range, directions, all 96 per-metric gates, retain failures. Also require higher sustained H throughput and lower H P99 than original diagnostic medians, with last five seconds within 20% of first by median TPS. Report memory and initial size separately. Re-review before changing profile or repeating a failed gate | FAIL, six byte rate comparisons |
+| L5 | Clean source, full diff, static checks, previous evidence and new replay, CI selection including failure paths, independent review of code and raw results | PASS for this increment |
+| L6a | Layout identity, old CLI refusal, cross-layout rejection, smoke, permanent negatives and CI selection | PASS |
+| L6b | Full ff30 matrix, H progress, space and WAL checks against the pre-registered controls | PASS for this configuration |
+
+L3 holds the writer and prompt policy fixed across layouts. L4 measures
+impact against both pure baselines at identical candidate settings.
+The previous unmodified service builds, replica policy and TP statements
+remain the controls. L3 deltas across different settings are diagnostic.
+The original small-buffer qualification remains a separate verdict.
+
+Independent pre-implementation review accepted the workload, baselines
+and matrix. Preliminary implementation review reproduced mismatched
+pgbench endpoints and inconsistent relation sizes, update counts and
+page touches passing validation. The revised checks bind all four
+commands to one endpoint and executable, require whole pages and at
+least the initial allocation, exactly 11000 updates before steady
+writes and at least one heap access per update. The same seven cases
+now fail closed. Another 43 simulated cases exercise identity,
+visibility, intermediate markers, reporting and timing. Simulation
+tests the validator only.
+
+### Open writer ablation
+
+The new ECS has 16 vCPUs on an AMD EPYC 9T24. Each trial used tmpfs,
+a private network namespace and loopback. The server sources match
+the project and stage Git archives. Only PG17 ran, with the pinned
+gitlink checked out. Other PG archives were used for header generation
+only. The deployment matches Git tree 79b12a902a3a63466871a5d2a61bb4e0b22da876.
+The old driver refused the new switch. A v5 H smoke with early release
+on this host recorded 11784.17 TPS and a P99 of 407 µs. This smoke is
+a compatibility check outside L3 and L4.
+
+For L3, take the first and last five seconds from the earliest
+transaction start and latest completion. Count completions in each
+window, dividing by five. The two H runs per layout appear in actual
+execution order. The next table gives the corresponding steady counter
+deltas. HOT and cross-page percentages use completed updates. Request
+counts cover all primary backends. The wait sum includes concurrent
+workers and is normalized by completion count.
+
+| H layout and run | TPS | P99 µs | WAL B/tx | First 5 s TPS | Last 5 s TPS | Report ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| original 1 | 4,072.81 | 6,504.00 | 462.57 | 11,612.80 | 1,346.40 | 19.88 |
+| buffers 1 | 11,457.32 | 437.00 | 458.03 | 11,612.60 | 11,324.20 | 20.15 |
+| hot 1 | 11,934.61 | 403.00 | 313.67 | 11,910.80 | 11,884.40 | 20.10 |
+| hot 2 | 11,959.13 | 404.00 | 313.67 | 11,922.00 | 11,909.20 | 20.47 |
+| buffers 2 | 11,469.34 | 437.00 | 458.05 | 11,620.00 | 11,344.60 | 20.46 |
+| original 2 | 4,071.96 | 6,600.00 | 462.69 | 11,589.80 | 1,360.80 | 19.96 |
+
+| Layout | HOT % | New page % | Initial heap MiB | Final heap MiB | Final indexes MiB | Heap reads | Sync requests | Prefetch requests | Wait µs/tx | Estimated dead tuple change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| original 1 | 0.1567 | 99.84 | 12.81 | 45.41 | 5.36 | 98,872 | 32,324 | 74,879 | 632.48 | 244,353 |
+| buffers 1 | 0.1443 | 99.86 | 12.81 | 102.16 | 8.58 | 0 | 1 | 0 | 0.0005 | 692,306 |
+| hot 1 | 99.76 | 0.2401 | 130.21 | 132.49 | 2.16 | 0 | 1 | 0 | 0.0004 | 721,507 |
+| hot 2 | 99.75 | 0.2467 | 130.21 | 132.55 | 2.16 | 0 | 1 | 0 | 0.0004 | 722,723 |
+| buffers 2 | 0.1270 | 99.87 | 12.81 | 102.26 | 8.58 | 0 | 1 | 0 | 0.0005 | 692,762 |
+| original 2 | 0.1731 | 99.83 | 12.81 | 45.40 | 5.43 | 98,711 | 32,334 | 74,780 | 632.68 | 244,324 |
+
+At the same fillfactor, moving from 32 to 256 MiB eliminated steady
+account heap reads outside shared buffers. Median steady throughput
+rose 181.49%, P99 fell 93.33% and WAL per commit fell only 0.99%.
+The open writer still prevented cleanup. Account indexes reached
+8.58 MiB and almost every update moved to a different page.
+The retained heap was larger at the higher transaction count.
+
+At 256 MiB, changing the fillfactor from 100 to 10 raised the median
+HOT fraction from 0.14% to 99.76%. WAL per commit fell another 31.52%.
+Throughput rose 4.22% and P99 fell 7.67%. This required 224 MiB more
+primary shared buffers relative to the original setting and a 10.16x
+initial account heap. The final heap was 29.66% larger than with only
+the buffer increase. The dead tuple estimates show continuing retention
+even with many HOT updates. The experiment does not establish the
+smallest sufficient memory budget or the optimal fillfactor.
+
+### L6 pre-registration
+
+The following plan predates any ff30 execution. Retain v6, PG, Neon and
+DuckDB unchanged. The L4 layout is still under test. Its initial space
+cost and the byte rate in the first three cells warrant a more compact
+alternative even if later blocks pass. Do not add WAL, change the write
+stream or adjust a threshold.
+
+For a rough sizing model an 8192-byte page with a 24-byte header and
+132 bytes per version including its line pointer holds 61 versions.
+Allow for the requested free space on insertion and let updates stay
+on the old page until full. Uniform key selection with seed 42,
+11000 initial updates and 710000 more, assigning displaced versions
+to the latest insertion page, gives the following estimates. This
+model ignores pruning, multiple writers and free space map effects.
+It is independent of pgbench's key generator and supplies no acceptance
+evidence.
+
+| Fillfactor | Rows per new page | Initial MiB | Final MiB | HOT % |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | 6 | 130.21 | 132.22 | 99.78 |
+| 25 | 15 | 52.09 | 118.93 | 81.93 |
+| 30 | 18 | 43.41 | 116.69 | 76.23 |
+| 35 | 21 | 37.20 | 113.20 | 71.24 |
+| 40 | 24 | 32.55 | 111.31 | 65.94 |
+| 50 | 30 | 26.05 | 108.57 | 55.38 |
+| 100 | 61 | 12.81 | 105.16 | 0.03 |
+
+Choose 30 for this additional comparison. It reserves room for two
+further versions per initial row on average while reducing the initial
+heap by about two thirds versus 10. At 25 it takes more initial space.
+At 35 and above the model loses this two-version allowance and predicts
+more index work. The choice is a compromise for this workload.
+
+* L6a. Require the new layout in the CLI, manifest, each observation,
+  measured GUCs, initialization command and actual relation options.
+  Reject missing, wrong and conflicting initialization flags and any
+  cross-layout replay. Keep earlier checks and CI coverage, add explicit
+  parameter coverage. Reproduce the old CLI refusal, then run an ECS
+  smoke, the permanent negatives and replay on the new snapshot.
+* L6b. Require the exact L4 four rotations for ff30 and all 96 original
+  comparisons against the corresponding pure and native arms. Keep
+  the extra L4 speed, P99 and last-five-second criteria against the
+  unchanged L3 original diagnostics. Require a median initial H heap
+  below half the hot value, lower median final H heap plus indexes
+  than hot and lower median H WAL per transaction than buffers.
+  Compare physical costs and throughput with the other layouts separately.
+  At most one new qualification run for this change. A failed comparison
+  stays failed. Re-review if measurement or design needs to change.
+* L5 covers both full trials, every measured source hash, version and
+  the complete delivery. Compare the raw byte rate with generated WAL
+  per commit and the committed WAL record counter per transaction.
+  These observations do not isolate the service's maximum ingest capacity.
+
+Independent review reproduced all seven sizing estimates and approved
+L6 before implementation. Lock the two hot space references to the four
+L4 H cells. Add final heap and index sizes within each cell before
+taking the median. Use both L3 buffers diagnostics for median WAL per
+commit and both L3 original diagnostics for throughput and P99. Verify
+the old CLI on 79b12a90 and keep its source hashes separate from L6.
+
+### L4 qualification with hot
+
+All 20 cells ran. The full trial failed six of 96 comparisons.
+The failure is specific to steady WAL bytes per second in M, N and H
+against both pure controls. All six reporting phases improved against
+both native controls. In H the steady report took 20.06 ms versus
+286.54 and 285.02 ms. The first and repeat replay waits stayed below
+the limit. The H steady TPS and P99 improvements over L3 original
+and the closing rate check passed. The extra checks do not override
+the byte rate failures.
+
+The byte rate divides the change in the primary flush LSN by the
+interval through Pageserver catch-up. Each cell therefore reflects
+both bytes per commit and commits per wall second. In H the former
+fell 17.18% against either control and pgbench throughput fell 5.62%
+and 5.70%. All elapsed times were within 1 ms of 60.008 seconds.
+The records written to Pageserver per transaction also fell, from
+about 4.026 to 3.012. The pure arms had almost entirely HOT updates
+and retained far fewer dead tuples. One possible source of extra
+WAL in those arms is PG17 heap pruning on access. No record-type
+breakdown was taken. These counters cannot establish the maximum
+sustainable ingest rate. The gate remains failed.
+
+In both full trials each value is the median across four fresh
+tenants with the minimum and maximum in parentheses. The percentage
+tables show directional degradation, positive when worse. Use
+transactions per second, latency units in the metric names and
+physical WAL bytes. The short and steady windows each compare M,
+N and H separately against A and B. Setup and reporting comparisons
+use the same eligible arms as Q4. The full precision values in
+summary.json determine the verdict.
+
+| Metric | A | B | M | N | H |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ingest_bytes_per_second` | 4,042,963.06 (4,002,899.76–4,132,859.67) | 4,034,586.15 (4,001,268.60–4,105,232.18) | 3,600,698.64 (3,592,704.99–3,606,834.79) | 3,607,500.32 (3,566,465.06–3,682,342.99) | 3,681,228.82 (3,653,638.34–3,691,921.17) |
+| `p50_us` | 313.00 (304.00–321.00) | 317.00 (309.00–317.00) | 336.00 (335.00–336.00) | 334.50 (329.00–339.00) | 327.50 (327.00–331.00) |
+| `p95_us` | 366.00 (357.00–372.00) | 367.00 (367.00–368.00) | 388.00 (385.00–390.00) | 387.00 (382.00–392.00) | 380.00 (377.00–382.00) |
+| `p99_us` | 393.00 (382.00–399.00) | 395.00 (392.00–397.00) | 419.00 (414.00–420.00) | 417.00 (413.00–430.00) | 410.50 (408.00–415.00) |
+| `tps` | 12,291.89 (12,164.86–12,566.60) | 12,262.96 (12,162.27–12,481.71) | 11,461.15 (11,435.98–11,481.41) | 11,483.78 (11,348.75–11,725.69) | 11,722.46 (11,631.30–11,760.06) |
+| `wal_bytes_per_commit` | 334.87 (334.83–334.90) | 334.88 (334.87–334.90) | 319.48 (319.46–319.48) | 319.47 (319.46–319.48) | 319.48 (319.44–319.48) |
+| `primary_ms` | 118.08 (117.68–118.30) | 117.99 (117.93–118.40) | 118.07 (117.92–118.53) | 118.35 (118.22–118.41) | 118.02 (117.89–118.32) |
+| `steady.ingest_bytes_per_second` | 4,789,475.46 (4,762,593.80–4,878,700.44) | 4,793,383.79 (4,764,946.64–4,846,100.66) | 3,693,195.73 (3,684,494.13–3,696,471.21) | 3,691,679.52 (3,682,157.34–3,752,426.78) | 3,743,542.21 (3,726,378.25–3,785,276.02) |
+| `steady.p50_us` | 309.00 (303.00–311.00) | 309.00 (305.00–311.00) | 331.00 (331.00–332.00) | 331.00 (326.00–332.00) | 327.50 (323.00–329.00) |
+| `steady.p95_us` | 363.00 (358.00–365.00) | 362.50 (361.00–365.00) | 382.00 (381.00–383.00) | 382.00 (377.00–383.00) | 377.50 (374.00–378.00) |
+| `steady.p99_us` | 389.50 (385.00–391.00) | 388.50 (388.00–391.00) | 410.00 (408.00–411.00) | 409.50 (405.00–411.00) | 403.50 (400.00–404.00) |
+| `steady.tps` | 12,649.02 (12,577.35–12,885.34) | 12,659.08 (12,583.39–12,799.26) | 11,779.29 (11,752.07–11,789.61) | 11,774.54 (11,744.79–11,965.58) | 11,937.75 (11,883.77–12,068.44) |
+| `steady.wal_bytes_per_commit` | 378.74 (378.72–378.76) | 378.74 (378.72–378.76) | 313.61 (313.60–313.61) | 313.61 (313.59–313.68) | 313.67 (313.65–313.73) |
+
+| Metric | M/A | M/B | N/A | N/B | H/A | H/B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ingest_bytes_per_second` | +10.94 | +10.75 | +10.77 | +10.59 | +8.95 | +8.76 |
+| `p50_us` | +7.35 | +5.99 | +6.87 | +5.52 | +4.63 | +3.31 |
+| `p95_us` | +6.01 | +5.72 | +5.74 | +5.45 | +3.83 | +3.54 |
+| `p99_us` | +6.62 | +6.08 | +6.11 | +5.57 | +4.45 | +3.92 |
+| `tps` | +6.76 | +6.54 | +6.57 | +6.35 | +4.63 | +4.41 |
+| `wal_bytes_per_commit` | -4.60 | -4.60 | -4.60 | -4.60 | -4.60 | -4.60 |
+| `primary_ms` | -0.01 | +0.07 | +0.22 | +0.30 | -0.05 | +0.03 |
+| `steady.ingest_bytes_per_second` | +22.89 | +22.95 | +22.92 | +22.98 | +21.84 | +21.90 |
+| `steady.p50_us` | +7.12 | +7.12 | +7.12 | +7.12 | +5.99 | +5.99 |
+| `steady.p95_us` | +5.23 | +5.38 | +5.23 | +5.38 | +3.99 | +4.14 |
+| `steady.p99_us` | +5.26 | +5.53 | +5.13 | +5.41 | +3.59 | +3.86 |
+| `steady.tps` | +6.88 | +6.95 | +6.91 | +6.99 | +5.62 | +5.70 |
+| `steady.wal_bytes_per_commit` | -17.20 | -17.20 | -17.20 | -17.20 | -17.18 | -17.18 |
+
+| Metric | M | N | H |
+| --- | ---: | ---: | ---: |
+| `replica_ms` | 120.29 (119.93–120.70) | 120.08 (119.66–120.60) | 120.08 (119.91–120.26) |
+| `replay_ms` | 1.00 (0.96–1.01) | 0.99 (0.93–1.00) | 0.96 (0.94–1.02) |
+| `repeat_replay_ms` | 0.10 (0.09–0.14) | 0.11 (0.09–0.12) | 0.09 (0.09–0.14) |
+| `first_ms` | 268.15 (266.67–269.74) | 266.31 (266.27–270.45) | 88.70 (86.87–91.78) |
+| `repeat_ms` | 243.74 (242.55–247.66) | 239.59 (238.49–240.12) | 13.09 (13.00–14.48) |
+| `pending_ms` | 238.64 (236.86–242.57) | 239.02 (238.70–244.27) | 13.21 (12.94–14.42) |
+| `resolved_ms` | 241.68 (238.17–243.03) | 239.96 (239.44–243.80) | 16.59 (16.00–17.10) |
+| `mixed_ms` | 285.19 (280.80–290.00) | 282.20 (276.62–287.41) | 20.36 (19.53–21.64) |
+| `steady_ms` | 286.54 (286.14–287.36) | 285.02 (283.07–286.05) | 20.06 (19.87–20.16) |
+
+| Metric | H/M | H/N |
+| --- | ---: | ---: |
+| `replica_ms` | -0.17 | +0.00 |
+| `replay_ms` | -3.86 | -3.35 |
+| `repeat_replay_ms` | -2.07 | -13.45 |
+| `first_ms` | -66.92 | -66.69 |
+| `repeat_ms` | -94.63 | -94.54 |
+| `pending_ms` | -94.46 | -94.47 |
+| `resolved_ms` | -93.14 | -93.09 |
+| `mixed_ms` | -92.86 | -92.79 |
+| `steady_ms` | -93.00 | -92.96 |
+
+### Physical costs for hot
+
+The following entries are medians and ranges over four rotations.
+WAL records count changes written to Pageserver storage per transaction.
+Received bytes refer to the Pageserver counter on its input stream.
+They use different accounting from the flush LSN distance in the gates.
+
+| Arm | First 5 s TPS | Last 5 s TPS | Short records/tx | Steady records/tx | Received B/tx | Steady wall s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 12,606.4 (12,463.4–12,882.8) | 12,642.3 (12,521.8–12,901.8) | 3.343 (3.342–3.343) | 4.026 (4.026–4.026) | 257.01 (255.70–257.88) | 60.0080 (60.0077–60.0083) |
+| B | 12,588.4 (12,489.8–12,993.0) | 12,580.9 (12,571.6–12,917.4) | 3.343 (3.343–3.343) | 4.026 (4.026–4.026) | 257.31 (255.82–257.80) | 60.0080 (60.0078–60.0080) |
+| M | 11,794.1 (11,743.4–11,813.2) | 11,719.3 (11,672.2–11,746.6) | 3.103 (3.103–3.103) | 3.011 (3.011–3.011) | 205.14 (204.19–205.54) | 60.0080 (60.0078–60.0083) |
+| N | 11,790.7 (11,736.0–11,968.2) | 11,745.0 (11,720.6–11,932.8) | 3.103 (3.103–3.103) | 3.011 (3.011–3.012) | 205.71 (204.87–206.98) | 60.0080 (60.0079–60.0082) |
+| H | 11,932.0 (11,896.2–12,036.4) | 11,894.8 (11,817.2–12,015.2) | 3.103 (3.102–3.103) | 3.012 (3.011–3.013) | 206.21 (205.48–206.35) | 60.0080 (60.0077–60.0083) |
+
+| Arm | HOT % | Cross-page % | Initial heap MiB | End heap MiB | End indexes MiB | End combined MiB | Dead change estimate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 100.00 (100.00–100.00) | 0.00 (0.00–0.00) | 130.21 (130.21–130.21) | 130.21 (130.21–130.21) | 2.16 (2.16–2.16) | 132.37 (132.37–132.37) | 7,274 (7,118–7,443) |
+| B | 100.00 (100.00–100.00) | 0.00 (0.00–0.00) | 130.21 (130.21–130.21) | 130.21 (130.21–130.21) | 2.16 (2.16–2.16) | 132.37 (132.37–132.37) | 7,232 (7,028–7,449) |
+| M | 99.80 (99.80–99.81) | 0.20 (0.19–0.20) | 130.21 (130.21–130.21) | 132.11 (132.03–132.15) | 2.16 (2.16–2.16) | 134.27 (134.19–134.30) | 716,267 (714,435–716,890) |
+| N | 99.80 (99.75–99.81) | 0.20 (0.19–0.25) | 130.21 (130.21–130.21) | 132.10 (132.01–132.59) | 2.16 (2.16–2.16) | 134.26 (134.16–134.74) | 715,976 (714,178–728,010) |
+| H | 99.76 (99.72–99.77) | 0.24 (0.23–0.28) | 130.21 (130.21–130.21) | 132.51 (132.34–132.93) | 2.16 (2.16–2.16) | 134.67 (134.50–135.09) | 721,702 (718,182–729,779) |
+
+| Arm | Heap reads/tx | Heap hits/tx | Index reads/tx | Index hits/tx | Sync/tx | Prefetch/tx | Wait µs/tx |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 0.00000 (0.00000–0.00000) | 4.09 (4.09–4.09) | 0.00000 (0.00000–0.00000) | 4.00 (4.00–4.00) | 0.000001 (0.000001–0.000001) | 0.000000 (0.000000–0.000000) | 0.0004 (0.0003–0.0004) |
+| B | 0.00000 (0.00000–0.00000) | 4.09 (4.09–4.09) | 0.00000 (0.00000–0.00000) | 4.00 (4.00–4.00) | 0.000001 (0.000001–0.000001) | 0.000000 (0.000000–0.000000) | 0.0004 (0.0003–0.0004) |
+| M | 0.00000 (0.00000–0.00000) | 4.09 (4.09–4.09) | 0.00000 (0.00000–0.00000) | 4.00 (4.00–4.00) | 0.000001 (0.000001–0.000001) | 0.000000 (0.000000–0.000000) | 0.0004 (0.0004–0.0006) |
+| N | 0.00000 (0.00000–0.00000) | 4.09 (4.09–4.09) | 0.00000 (0.00000–0.00000) | 4.00 (4.00–4.00) | 0.000001 (0.000001–0.000001) | 0.000000 (0.000000–0.000000) | 0.0004 (0.0004–0.0005) |
+| H | 0.00000 (0.00000–0.00000) | 4.09 (4.09–4.09) | 0.00000 (0.00000–0.00000) | 4.00 (4.00–4.01) | 0.000001 (0.000001–0.000001) | 0.000000 (0.000000–0.000000) | 0.0004 (0.0003–0.0004) |
+
+The H median changed by -0.31% between the first and last five seconds.
+All 20 cells together recorded 14,617,289 sustained transactions
+and 200,000 measured short transactions.
+The 84 replay waits used 204 SQL polls,
+21.82 ms in SQL and
+6.14 ms of client thread CPU in total.
+
+### L6 qualification with ff30
+
+The second checkout matched Git tree
+e871ef9a34876e0e4bc99845d69623fd75f747bb. The first checkout refused
+the new choice. The new one passed the H smoke and negative suite.
+The configuration then met all 96 comparisons in a single four-block
+trial. The largest degradation was 15.47% in short-stream WAL bytes
+per second for N versus A. The first replay median for H was 0.971 ms.
+The second was 86.10 µs against 102.13 and 83.56 µs. The first two
+blocks alone would have shown a 31.54% increase over N. Keep all four
+blocks. The final difference was 3.04%. Single SQL round trips can
+dominate these short waits.
+
+The median steady H report took 20.06 ms versus 284.83 ms in M and
+290.08 ms in N. H throughput fell 6.41% and 5.79% against A and B,
+and P99 rose 5.81% and 5.27%. The same H transactions generated
+7.80% and 7.81% fewer WAL bytes per commit than the pure arms.
+Steady byte rates fell 13.71% and 13.14%. The directly comparable
+mixed arms had nearly identical WAL per commit.
+
+All extra checks passed. Compare H medians across configurations for
+diagnosis only. Against L3 original, steady TPS rose 189.45% and P99
+fell 93.75%. First to last five-second throughput fell 2.34%, compared
+with 88.33% in the original layout. Holding 256 MiB fixed, H used
+23.87% less WAL per commit than L3 buffers. It ended with 8.89% more
+heap plus index space. Against L4 hot, ff30 reduced the initial heap
+by 66.66% and final heap plus indexes by 10.42%. The lower HOT share
+raised WAL per commit by 11.16%. Steady TPS fell 1.26% and P99 rose
+1.49%. This trade-off matters even when both layouts fit in memory.
+
+| Metric | A | B | M | N | H |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ingest_bytes_per_second` | 4,277,955.25 (4,229,689.25–4,395,544.98) | 4,215,847.87 (4,152,781.92–4,276,314.31) | 3,625,948.17 (3,564,385.90–3,667,676.90) | 3,616,244.67 (3,601,230.76–3,662,961.08) | 3,665,965.34 (3,656,336.58–3,721,017.83) |
+| `p50_us` | 312.50 (303.00–316.00) | 316.50 (314.00–321.00) | 332.00 (329.00–338.00) | 333.00 (330.00–334.00) | 330.00 (325.00–331.00) |
+| `p95_us` | 364.00 (357.00–368.00) | 365.00 (360.00–372.00) | 381.50 (380.00–394.00) | 384.00 (379.00–389.00) | 376.00 (373.00–380.00) |
+| `p99_us` | 391.50 (386.00–397.00) | 392.00 (386.00–398.00) | 413.00 (406.00–441.00) | 415.50 (410.00–419.00) | 406.00 (401.00–406.00) |
+| `tps` | 12,329.11 (12,184.17–12,671.81) | 12,142.85 (11,959.18–12,322.30) | 11,557.65 (11,356.67–11,692.87) | 11,525.26 (11,476.54–11,675.37) | 11,687.99 (11,655.08–11,862.02) |
+| `wal_bytes_per_commit` | 353.25 (353.25–353.27) | 353.26 (353.22–353.27) | 319.12 (319.11–319.12) | 319.12 (319.09–319.12) | 319.11 (319.10–319.12) |
+| `primary_ms` | 118.28 (118.15–118.35) | 118.19 (118.05–118.27) | 118.32 (117.91–119.17) | 118.13 (118.10–118.36) | 118.28 (118.06–118.77) |
+| `steady.ingest_bytes_per_second` | 4,761,969.48 (4,754,018.46–4,777,662.37) | 4,731,005.42 (4,721,053.39–4,777,691.53) | 4,064,496.05 (4,060,875.73–4,068,336.75) | 4,051,889.07 (4,047,596.15–4,081,953.65) | 4,109,119.25 (4,096,781.28–4,117,198.19) |
+| `steady.p50_us` | 310.50 (310.00–311.00) | 312.50 (310.00–314.00) | 335.00 (335.00–335.00) | 336.00 (334.00–336.00) | 331.50 (331.00–333.00) |
+| `steady.p95_us` | 361.50 (361.00–362.00) | 364.00 (361.00–366.00) | 384.50 (384.00–385.00) | 385.50 (383.00–386.00) | 380.50 (380.00–382.00) |
+| `steady.p99_us` | 387.00 (386.00–388.00) | 389.00 (386.00–392.00) | 415.00 (414.00–416.00) | 416.50 (414.00–417.00) | 409.50 (409.00–410.00) |
+| `steady.tps` | 12,594.20 (12,573.10–12,635.56) | 12,512.09 (12,485.72–12,635.74) | 11,661.54 (11,651.14–11,671.75) | 11,625.52 (11,613.42–11,710.77) | 11,787.43 (11,752.40–11,810.37) |
+| `steady.wal_bytes_per_commit` | 378.20 (378.20–378.20) | 378.21 (378.20–378.21) | 348.62 (348.62–348.65) | 348.62 (348.61–348.65) | 348.69 (348.68–348.69) |
+
+| Metric | M/A | M/B | N/A | N/B | H/A | H/B |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ingest_bytes_per_second` | +15.24 | +13.99 | +15.47 | +14.22 | +14.31 | +13.04 |
+| `p50_us` | +6.24 | +4.90 | +6.56 | +5.21 | +5.60 | +4.27 |
+| `p95_us` | +4.81 | +4.52 | +5.49 | +5.21 | +3.30 | +3.01 |
+| `p99_us` | +5.49 | +5.36 | +6.13 | +5.99 | +3.70 | +3.57 |
+| `tps` | +6.26 | +4.82 | +6.52 | +5.09 | +5.20 | +3.75 |
+| `wal_bytes_per_commit` | -9.66 | -9.66 | -9.66 | -9.66 | -9.67 | -9.67 |
+| `primary_ms` | +0.03 | +0.10 | -0.13 | -0.05 | +0.00 | +0.08 |
+| `steady.ingest_bytes_per_second` | +14.65 | +14.09 | +14.91 | +14.35 | +13.71 | +13.14 |
+| `steady.p50_us` | +7.89 | +7.20 | +8.21 | +7.52 | +6.76 | +6.08 |
+| `steady.p95_us` | +6.36 | +5.63 | +6.64 | +5.91 | +5.26 | +4.53 |
+| `steady.p99_us` | +7.24 | +6.68 | +7.62 | +7.07 | +5.81 | +5.27 |
+| `steady.tps` | +7.41 | +6.80 | +7.69 | +7.09 | +6.41 | +5.79 |
+| `steady.wal_bytes_per_commit` | -7.82 | -7.82 | -7.82 | -7.82 | -7.80 | -7.81 |
+
+| Metric | M | N | H |
+| --- | ---: | ---: | ---: |
+| `replica_ms` | 119.96 (119.70–120.23) | 120.09 (119.87–120.40) | 120.26 (119.78–120.37) |
+| `replay_ms` | 1.01 (0.99–1.04) | 1.00 (0.94–1.05) | 0.97 (0.92–1.06) |
+| `repeat_replay_ms` | 0.10 (0.09–0.12) | 0.08 (0.06–0.10) | 0.09 (0.08–0.11) |
+| `first_ms` | 268.60 (267.39–269.34) | 270.45 (266.26–280.27) | 88.58 (86.88–89.75) |
+| `repeat_ms` | 240.30 (239.63–240.53) | 250.30 (238.79–257.54) | 13.09 (13.02–13.32) |
+| `pending_ms` | 240.91 (239.07–242.47) | 250.09 (238.68–256.43) | 13.16 (13.05–13.31) |
+| `resolved_ms` | 240.07 (239.46–241.11) | 245.23 (239.84–256.75) | 16.46 (16.04–16.60) |
+| `mixed_ms` | 283.04 (280.35–286.60) | 287.41 (279.50–311.45) | 20.77 (18.67–21.35) |
+| `steady_ms` | 284.83 (283.83–285.48) | 290.08 (282.76–301.65) | 20.06 (19.81–20.41) |
+
+| Metric | H/M | H/N |
+| --- | ---: | ---: |
+| `replica_ms` | +0.25 | +0.14 |
+| `replay_ms` | -3.51 | -2.71 |
+| `repeat_replay_ms` | -15.70 | +3.04 |
+| `first_ms` | -67.02 | -67.25 |
+| `repeat_ms` | -94.55 | -94.77 |
+| `pending_ms` | -94.54 | -94.74 |
+| `resolved_ms` | -93.14 | -93.29 |
+| `mixed_ms` | -92.66 | -92.77 |
+| `steady_ms` | -92.96 | -93.09 |
+
+### Physical costs for ff30
+
+The following entries are medians and ranges over four rotations.
+WAL records count changes written to Pageserver storage per transaction.
+Received bytes refer to the Pageserver counter on its input stream.
+They use different accounting from the flush LSN distance in the gates.
+
+| Arm | First 5 s TPS | Last 5 s TPS | Short records/tx | Steady records/tx | Received B/tx | Steady wall s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 12,516.4 (12,496.2–12,578.8) | 12,620.1 (12,560.4–12,643.4) | 3.629 (3.629–3.629) | 4.018 (4.018–4.018) | 256.96 (256.13–257.25) | 60.0079 (60.0078–60.0083) |
+| B | 12,536.9 (12,379.4–12,576.6) | 12,506.9 (12,443.4–12,534.0) | 3.629 (3.629–3.630) | 4.018 (4.018–4.018) | 257.00 (256.51–257.43) | 60.0082 (60.0078–60.0082) |
+| M | 11,833.4 (11,781.8–11,859.4) | 11,558.7 (11,530.4–11,576.6) | 3.097 (3.097–3.097) | 3.497 (3.497–3.497) | 239.85 (239.09–240.69) | 60.0080 (60.0079–60.0081) |
+| N | 11,785.3 (11,779.0–11,920.2) | 11,556.4 (11,534.0–11,665.4) | 3.097 (3.097–3.097) | 3.497 (3.496–3.497) | 239.84 (239.40–240.39) | 60.0079 (60.0079–60.0081) |
+| H | 11,986.0 (11,926.6–12,020.8) | 11,705.2 (11,677.8–11,734.4) | 3.097 (3.097–3.097) | 3.498 (3.498–3.498) | 241.12 (240.44–241.19) | 60.0079 (60.0076–60.0080) |
+
+| Arm | HOT % | Cross-page % | Initial heap MiB | End heap MiB | End indexes MiB | End combined MiB | Dead change estimate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 100.00 (100.00–100.00) | 0.00 (0.00–0.00) | 43.41 (43.41–43.41) | 43.41 (43.41–43.41) | 2.16 (2.16–2.16) | 45.56 (45.56–45.56) | 1,777 (1,743–1,813) |
+| B | 100.00 (100.00–100.00) | 0.00 (0.00–0.00) | 43.41 (43.41–43.41) | 43.41 (43.41–43.41) | 2.16 (2.16–2.16) | 45.56 (45.56–45.56) | 1,751 (1,727–1,797) |
+| M | 76.32 (76.31–76.33) | 23.68 (23.67–23.69) | 43.41 (43.41–43.41) | 115.41 (115.36–115.55) | 4.30 (4.30–4.30) | 119.71 (119.66–119.85) | 709,680 (708,902–710,189) |
+| N | 76.33 (76.31–76.33) | 23.67 (23.67–23.69) | 43.41 (43.41–43.41) | 115.18 (115.10–115.78) | 4.30 (4.30–4.30) | 119.49 (119.41–120.09) | 707,034 (706,584–712,057) |
+| H | 76.28 (76.27–76.28) | 23.72 (23.72–23.73) | 43.41 (43.41–43.41) | 116.33 (116.09–116.50) | 4.30 (4.30–4.30) | 120.63 (120.39–120.80) | 713,046 (711,007–714,781) |
+
+| Arm | Heap reads/tx | Heap hits/tx | Index reads/tx | Index hits/tx | Sync/tx | Prefetch/tx | Wait µs/tx |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 0.00000 (0.00000–0.00000) | 4.03 (4.03–4.03) | 0.00000 (0.00000–0.00000) | 4.00 (4.00–4.00) | 0.000001 (0.000001–0.000001) | 0.000000 (0.000000–0.000000) | 0.0004 (0.0003–0.0004) |
+| B | 0.00000 (0.00000–0.00000) | 4.03 (4.03–4.03) | 0.00000 (0.00000–0.00000) | 4.00 (4.00–4.00) | 0.000001 (0.000001–0.000001) | 0.000000 (0.000000–0.000000) | 0.0004 (0.0003–0.0004) |
+| M | 0.00000 (0.00000–0.00000) | 6.18 (6.18–6.19) | 0.00000 (0.00000–0.00000) | 6.03 (6.03–6.03) | 0.000001 (0.000001–0.000001) | 0.000000 (0.000000–0.000000) | 0.0004 (0.0004–0.0004) |
+| N | 0.00000 (0.00000–0.00000) | 6.18 (6.17–6.19) | 0.00000 (0.00000–0.00000) | 6.02 (6.02–6.03) | 0.000001 (0.000001–0.000001) | 0.000000 (0.000000–0.000000) | 0.0004 (0.0004–0.0004) |
+| H | 0.00000 (0.00000–0.00000) | 6.21 (6.20–6.21) | 0.00000 (0.00000–0.00000) | 6.03 (6.03–6.04) | 0.000001 (0.000001–0.000001) | 0.000000 (0.000000–0.000000) | 0.0004 (0.0004–0.0004) |
+
+The H median changed by -2.34% between the first and last five seconds.
+All 20 cells together recorded 14,452,459 sustained transactions
+and 200,000 measured short transactions.
+The 84 replay waits used 111 SQL polls,
+18.59 ms in SQL and
+3.91 ms of client thread CPU in total.
+
+### Open writer execution checks and limits
+
+The two full [driver comparisons](../../../test_runner/performance/README.md#holding-the-writer-across-both-streams)
+used separate private source trees and the same service, PG and
+standalone provider binaries. Runs were serial. The first driver
+rejected 219 invalid runs. The second rejected 221. Each suite also
+rejected 18 bad replay traces, seven clock or stream mutations and
+18 mixed fields per pure arm. Both include checks for deadlines and
+SQL errors. The older held writer, early release and combined prompt
+profiles retain their prior results. The new switch cannot be combined
+with early release.
+
+The nine v6 invocations produced 47 unique tenants and timelines.
+They completed 470,000 measured short transactions and 33,077,806
+sustained transactions. All 3,720 steady reports in the 31 mixed
+cells overlapped real transactions. The 1,800 H reports hit the
+pending image without refresh. All 217 waits reached their targets.
+The pinned XID and backend remained the same through both streams.
+Only the earlier committed marker was visible until the writer
+committed. Each post-commit check saw both markers with an advanced
+primary horizon and a resolved report. In both complete comparisons
+the last record LSN matched the ending flush LSN for every steady
+window. The fixture uses synchronous commit and disables fsync.
+
+The new ECS also passed 222 PG17 core tests, the pure TP case and a
+two-session exercise of the three [diagnostic queries](../../ltap.md#diagnosing-retained-versions).
+The x64 PG17 release workflow selects separate hot and ff30 smoke
+runs and permanent negative checks. Full comparisons use the manual
+driver. Hosted CI, other PG versions, unrelated LTAP suites and the
+publication experiments were not run for this change.
+
+Offline replay reproduced all nine v6 summaries, including the six
+hot failures, and the separate v5 smoke. The replay checks also reproduced
+17 earlier results including the original 30 failures and the rejection
+of an additional incomplete trial. The delivery checks covered Ruff,
+mypy, six guard tests, workflow selection and shell syntax, six invalid
+collection and JUnit variants, relative links, whitespace and patch
+round trips. Independent review checked both deployed harnesses, service
+and PG hashes, 701 archived input files, per-cell logs, raw transaction
+counts and timings, report overlaps, the two sets of 96 comparisons and
+the additional thresholds. The scratch workspace and run directories
+were removed after validating the archive.
+
+Use ff30 as a starting point for this four-client scale-one test only.
+The 224 MiB increase in primary shared buffers and 3.39 times the
+initial heap size relative to the original setting are real costs.
+The retained versions still accumulate. The primary avoids sustained
+account heap reads in this interval, while the replica keeps the same
+32 MiB shared buffers and 256 MiB LFC. A larger working set or a
+longer transaction can exceed the new budget. A migration of existing
+tables, an application transaction timeout, a safe retention bound and
+a production configuration are outside this qualification. The
+original small-buffer and L4 failures remain. No kernel, WAL, engine,
+wait policy, default setting or application transaction was changed.

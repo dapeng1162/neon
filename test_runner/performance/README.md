@@ -615,3 +615,74 @@ steady stream. All 120 scheduled reports must overlap transactions and
 finish inside the measured stream. In every arm the accounts update
 delta must equal the raw transaction count and the snapshot xmin must
 advance. The driver never ends an application transaction.
+
+### Holding the writer across both streams
+
+Use the [version 6 experiment](../../docs/rfcs/2026-12-22-ltap-held-writer.md)
+to measure the cost of retaining old tuple versions. Select one primary
+layout explicitly for all arms. Keep the dedicated replica installation,
+`--deferred --steady --prompt-retry` and the same layout for replay.
+Omit `--release-writer`. A and B still have no replica or extra writer.
+Replicas use 32 MiB shared buffers and a 256 MiB LFC in every layout.
+
+| `--held-layout` | Primary shared buffers | pgbench fillfactor | Purpose |
+| --- | ---: | ---: | --- |
+| `original` | 32 MiB | 100 | Retain the original pressure |
+| `buffers` | 256 MiB | 100 | Isolate the cost of primary page reads |
+| `hot` | 256 MiB | 10 | Reserve heap space for same-page updates |
+| `ff30` | 256 MiB | 30 | Reduce initial space while retaining room for updates |
+
+```bash
+flags=(--deferred --steady --prompt-retry)
+for layout in original buffers hot hot buffers original; do
+    smoke=$(mktemp -d)
+    TEST_OUTPUT="$smoke" ./scripts/ltap_engine_mix.py "${flags[@]}" --held-layout "$layout" --smoke
+    ./scripts/ltap_engine_mix.py "${flags[@]}" --held-layout "$layout" --smoke --replay "$smoke"/engine-mix-*
+done
+study=$(mktemp -d)
+TEST_OUTPUT="$study" ./scripts/ltap_engine_mix.py "${flags[@]}" --held-layout hot --fixed-bin "$fixed/target/release"
+./scripts/ltap_engine_mix.py "${flags[@]}" --held-layout hot --replay "$study"/engine-mix-*
+```
+
+Run the permanent negative checks on a separate hot smoke or after
+the comparisons. Keep `pgbench_*.stderr` as well as `pgbench_*.stdout`.
+PG17 writes the initialization command and completion evidence to the
+captured stderr file. Initialization, warmup and both measured streams
+must use the same executable and primary connection string.
+
+```bash
+smoke=$(mktemp -d)
+TEST_OUTPUT="$smoke" ./scripts/ltap_engine_mix.py "${flags[@]}" --held-layout hot --smoke
+poetry run python scripts/test_ltap_engine_mix.py "${flags[@]}" --held-layout hot "$smoke"/engine-mix-*
+```
+
+For the [additional space comparison](../../docs/features/ltap-arrow-duckdb/VERIFICATION.md#open-writer-on-the-primary),
+repeat the hot smoke, negative checks and four rotations in fresh output
+directories with `--held-layout ff30`. Use the same option for replay.
+Initialization must specify exactly `-F30` for ff30, `-F10` for hot and
+no fillfactor flag for the two default-fillfactor layouts. Check the
+actual relation options and compare initial size, final heap plus index
+bytes, HOT update fraction and WAL per commit across layouts.
+
+The `held` wait replaces the release wait between streams. In M, N and H,
+`release.before`, `release.held` and `release.after` record the same idle
+transaction and its pinned horizon. The monitor must see only `[-2]`
+before, between and after the writes. It checks again after the driver's
+own COMMIT and a fresh marker for `[-2, -1]`. H must use the pending
+image through all 120 steady reports and finish with a resolved hit.
+
+Inspect `primary_layout` for the initial account heap and index sizes
+before warmup. Compare the two `accounts` observations around steady
+writes for size growth, HOT updates, cross-page updates and dead tuple
+estimates. Divide `page_deltas` by the completion count in `long.json`.
+Heap and index block reads and hits are specific to pgbench_accounts.
+The first sample must account for all 11000 warmup and short updates.
+Each subsequent update must have at least one heap block access. Both
+observations must retain at least the initial allocation in whole pages.
+Neon getpage requests and wait times cover the entire primary, including
+other backends. A prefetch hit can contribute a zero-duration wait.
+
+The larger buffer pool requires memory headroom and a restart. Lower
+fillfactor increases initial heap space. Changing it on an existing table
+does not move old rows. The minute-long trial gives no bound for longer
+transactions. Roll back by selecting a previous profile on a fresh tenant.
