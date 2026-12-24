@@ -41,6 +41,50 @@ HISTORY = "SELECT count(*) FROM pgbench_history"
 JOINT_CHECKPOINT = 8 << 20
 
 
+def _anchor() -> tuple[int, int, int]:
+    return time.time_ns(), time.monotonic_ns(), time.time_ns()
+
+
+def _started(directory: Path, origin: int) -> tuple[tuple[int, int, int], str]:
+    """Wait for evidence that this pgbench process has sampled its epoch shift."""
+    while time.monotonic_ns() - origin < 1_000_000_000:
+        for path in directory.glob("txn.*"):
+            with path.open() as log:
+                first = log.readline()
+            if first.endswith("\n"):
+                return _anchor(), first
+        time.sleep(0.001)
+    raise TimeoutError("no completed pgbench transaction during startup")
+
+
+def _project(result: dict[str, Any]) -> None:
+    """Use one offset for all timestamps compared with PG17's transaction log."""
+    clock = result["clock"]
+    anchors = clock["anchors"]
+    lo = max(left - mono for left, mono, right in anchors)
+    hi = min(right - mono for left, mono, right in anchors)
+    assert lo <= hi, "wall clock stepped during pgbench startup"
+    offset = clock["offset_us"] = (lo + hi) // 2000
+
+    def project(record: dict[str, Any], *fields: str) -> None:
+        for field in fields:
+            key = field + "_us"
+            record["wall_" + key] = record[key]
+            record[key] = record[field + "_ns"] // 1000 + offset
+
+    project(result, "origin")
+    for event in result["events"]:
+        project(event, "ack")
+        if "attempts" in event:
+            project(event, "done")
+            for attempt in event["attempts"]:
+                project(attempt, "start", "commit")
+    if "reports" in result:
+        reports = result["reports"]
+        for sample in (reports["first"], reports["repeat"], *reports["samples"]):
+            project(sample, "start", "inner_start", "inner_end", "end")
+
+
 def _change(
     cur: cursor, index: int, due: int, publisher: Stream | None
 ) -> tuple[dict[str, Any], _EventCut | None]:
@@ -64,6 +108,8 @@ def _change(
         )
     ack = time.monotonic_ns()
     wall = time.time_ns() // 1000
+    if publisher and publisher.visibility:
+        publisher.visibility.commits.append((ack, keys, value * 240))
     delta = sorted(cur.fetchall())
     assert delta == [(key, value * 240) for key in keys]
     event = dict(
@@ -95,7 +141,9 @@ def test_ltap_coexist(
     monkeypatch.setenv("AWS_REQUEST_CHECKSUM_CALCULATION", "WHEN_REQUIRED")
     monkeypatch.setenv("AWS_RESPONSE_CHECKSUM_VALIDATION", "WHEN_REQUIRED")
     mode = os.environ["LTAP_COEXIST_MODE"]
-    joint = os.environ["LTAP_COEXIST_PROFILE"] == "joint"
+    profile = os.environ["LTAP_COEXIST_PROFILE"]
+    phase4 = profile == "phase4"
+    joint = phase4 or profile == "joint"
     assert mode in tuple("ABHIJ" if joint else "ABFPQRDLXY")
     seconds = 60 if joint else 42
     spacing = 8 if joint else 2
@@ -177,7 +225,7 @@ def test_ltap_coexist(
         reports = None
         if joint:
             if mode in ("H", "J"):
-                reports = Reports(stack, primary, result.setdefault("reports", {}))
+                reports = Reports(stack, primary, result.setdefault("reports", {}), phase4=phase4)
             # Pass bootstrap's next-XID rounding before the first measured read.
             source.execute("""DO $$ BEGIN FOR i IN 1..1025 LOOP
                 INSERT INTO warmup VALUES(i); COMMIT;
@@ -196,6 +244,7 @@ def test_ltap_coexist(
                 mock_s3_client,
                 monkeypatch,
                 result.setdefault("publication", {}),
+                phase4=phase4,
             )
             result["bootstrap_ns"] = time.monotonic_ns() - begin
 
@@ -205,9 +254,15 @@ def test_ltap_coexist(
         before = ps.get_metrics_values(INGEST_COUNTERS)
         first_bytes = traffic()
         # Independent queues prevent a slow upload or retry from delaying the next source commit.
-        with ThreadPoolExecutor(1) as updates, ThreadPoolExecutor(2) as consumers:
-            origin = time.monotonic_ns()
-            result.update(origin_ns=origin, origin_us=time.time_ns() // 1000)
+        with ThreadPoolExecutor(1) as updates, ThreadPoolExecutor(3 if phase4 else 2) as consumers:
+            if phase4:
+                before_launch = _anchor()
+                origin = before_launch[1]
+                result.update(origin_ns=origin, origin_us=before_launch[2] // 1000)
+                started = consumers.submit(_started, test_output_dir, origin)
+            else:
+                origin = time.monotonic_ns()
+                result.update(origin_ns=origin, origin_us=time.time_ns() // 1000)
             changes = [
                 updates.submit(
                     _change,
@@ -221,9 +276,14 @@ def test_ltap_coexist(
 
             def publish() -> None:
                 if stream is not None:
-                    for i, change in enumerate(changes):
-                        event, target = change.result()
-                        stream.publish(event, target, inject=not joint and i == 1)
+                    try:
+                        for i, change in enumerate(changes):
+                            event, target = change.result()
+                            stream.publish(event, target, inject=not joint and i == 1)
+                    except Exception:
+                        if stream.visibility:
+                            stream.visibility.failed_ns = time.monotonic_ns()
+                        raise
 
             publication = consumers.submit(publish)
             report_job = consumers.submit(reports.run, origin) if reports else None
@@ -249,6 +309,10 @@ def test_ltap_coexist(
             if report_job:
                 report_job.result()
             result["events"] = [change.result()[0] for change in changes]
+            if phase4:
+                after_launch, first_line = started.result()
+                result["clock"] = dict(anchors=[before_launch, after_launch], first_line=first_line)
+                _project(result)
         if reports:
             reports.finish(source)
         if joint:

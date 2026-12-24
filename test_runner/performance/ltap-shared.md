@@ -51,3 +51,22 @@ Any regression over 20% returns a nonzero exit status after writing
 the summary. Keep failed runs. Use the independent functional suite
 `./scripts/ltap_phase3.py --suite shared --guard-prefix "$work/guard"` to check snapshot semantics,
 permissions and recovery.
+
+## Phase four benefit check
+
+Use the same workload and installation. Build A at `b3df668` and B at
+`d515443` as described in the [phase four setup](../README.md#ltap-phase-four).
+Version 2 records the new profile in the manifest and each cell.
+The full run keeps the twelve S comparisons and adds the eight P
+comparisons against A and B. It also fails unless both P and S have
+strictly lower warm medians than **each** native control. Run separately
+from the [joint stream](ltap-coexist.md#phase-four-joint-stream).
+
+```sh
+out=$(mktemp -d)
+TEST_OUTPUT="$out" ./scripts/ltap_shared.py --phase4 --smoke
+poetry run python scripts/test_ltap_shared_replay.py --phase4 "$out"/shared-*
+out=$(mktemp -d)
+TEST_OUTPUT="$out" ./scripts/ltap_shared.py --phase4 --fixed-bin "$fixed"
+./scripts/ltap_shared.py --phase4 --replay "$out"/shared-*
+```

@@ -15,7 +15,7 @@ from bisect import bisect_left
 from pathlib import Path
 from typing import Any
 
-from ltap_baseline import check_cases, check_report, run_cases
+from ltap_baseline import PHASE4_BASES, check_cases, check_report, run_cases
 from ltap_engine_mix import (
     DEFERRED_BINARIES,
     PROMPT_VERSION,
@@ -44,6 +44,62 @@ def require(condition: object, message: str) -> None:
 def _sha(path: Path) -> str:
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _clock(data: Data, first: tuple[int, int]) -> int:
+    """Check the two independent startup brackets and every PG17 log projection."""
+    clock = data["clock"]
+    before, after = clock["anchors"]
+    for left, mono, right in (before, after):
+        require(
+            all(type(t) is int and t > 0 for t in (left, mono, right))
+            and 0 <= right - left <= 50_000,
+            "invalid startup clock bracket",
+        )
+    lo = max(before[0] - before[1], after[0] - after[1])
+    hi = min(before[2] - before[1], after[2] - after[1])
+    offset = clock["offset_us"]
+    require(
+        lo <= hi
+        and type(offset) is int
+        and offset == (lo + hi) // 2000
+        and before[2] < after[0]
+        and before[1] == data["origin_ns"] < after[1] <= before[1] + 1_000_000_000
+        and data["wall_origin_us"] == before[2] // 1000
+        and before[1] // 1000 + (hi + 999) // 1000 < first[0]
+        and first[1] <= after[1] // 1000 + lo // 1000,
+        "unmatched pgbench startup clocks or first transaction",
+    )
+
+    def check(record: Data, *fields: str) -> None:
+        for field in fields:
+            ns, us = record[field + "_ns"], record[field + "_us"]
+            wall = record["wall_" + field + "_us"]
+            require(
+                all(type(t) is int and t > 0 for t in (ns, us, wall)) and us == ns // 1000 + offset,
+                "incorrect pgbench time projection",
+            )
+
+    check(data, "origin")
+    for event in data["events"]:
+        check(event, "ack")
+        if "attempts" in event:
+            check(event, "done")
+            for attempt in event["attempts"]:
+                check(attempt, "start", "commit")
+    if "reports" in data:
+        proof = data["reports"]
+        for sample in (proof["first"], proof["repeat"], *proof["samples"]):
+            check(sample, "start", "inner_start", "inner_end", "end")
+            require(
+                sample["start_ns"]
+                <= sample["inner_start_ns"]
+                < sample["inner_end_ns"]
+                <= sample["end_ns"],
+                "unordered report monotonic bounds",
+            )
+    # Allow for truncation of both clocks to microseconds, in either order.
+    return int(max(offset - lo // 1000, (hi + 999) // 1000 - offset)) + 1
 
 
 def transactions(directory: Path, data: Data) -> tuple[Data, list[tuple[int, int]]]:
@@ -127,6 +183,8 @@ def transactions(directory: Path, data: Data) -> tuple[Data, list[tuple[int, int
     ends = [0] * 4
     with raw.open() as file:
         for line in file:
+            if not periods and data["build"].get("profile") == "phase4":
+                require(line == data["clock"]["first_line"], "wrong startup transaction")
             client, seq, latency, script, sec, us = map(int, line.split())
             require(
                 0 <= client < 4
@@ -290,6 +348,7 @@ def _work(
     inventory: dict[str, int],
     slot: list[int],
     periods: list[tuple[int, int]],
+    margin: int = 0,
 ) -> Data:
     attempts = event["attempts"]
     require(
@@ -363,7 +422,7 @@ def _work(
             require(
                 attempt["start_ns"] < attempt["commit_ns"] < event["done_ns"]
                 and start < end < event["done_us"]
-                and any(max(lo, start) < min(hi, end) for lo, hi in periods),
+                and any(max(lo, start + margin) < min(hi, end - margin) for lo, hi in periods),
                 "publication did not overlap raw transactions",
             )
     live = state["live"]
@@ -463,8 +522,17 @@ def _boundaries(publication: Data, data: Data, cap: int) -> None:
     )
 
 
-def _event_cut(event: Data, previous: Data, history: str, deadline: int, next_start: int) -> None:
+def _event_cut(
+    event: Data,
+    previous: Data,
+    history: str,
+    deadline: int,
+    next_start: int,
+    *,
+    phase4: bool = False,
+) -> None:
     """Check the original source boundary and every renewal through the CAS."""
+    wall = "wall_" if phase4 else ""
     target = event["target"]
     cut = target["cut"]
     parent = previous["lsn"]
@@ -473,7 +541,7 @@ def _event_cut(event: Data, previous: Data, history: str, deadline: int, next_st
         and parent % 8 == cut % 8 == 0
         and 0 < parent < event["flush"] <= cut == target["last"]
         and event["ack_ns"] < target["checked_ns"] < min(deadline, next_start)
-        and event["ack_us"] <= target["checked_us"]
+        and event[wall + "ack_us"] <= target["checked_us"]
         and history,
         "late or invalid event capture",
     )
@@ -493,10 +561,10 @@ def _event_cut(event: Data, previous: Data, history: str, deadline: int, next_st
             < after["checked_ns"]
             < attempt[stop + "_ns"]
             and checks[-1]["checked_us"]
-            <= attempt["start_us"]
+            <= attempt[wall + "start_us"]
             <= before["checked_us"]
             <= after["checked_us"]
-            <= attempt[stop + "_us"],
+            <= attempt[wall + stop + "_us"],
             "changed retry cut, missing parent or mistimed revalidation",
         )
         checks.extend([before, after])
@@ -715,9 +783,54 @@ def _static_startup(data: Data, costs: list[Data]) -> None:
     require(len(endpoints) == 7, "incomplete joint startup evidence")
 
 
+def _visibility(data: Data) -> None:
+    """Independently reconstruct the completed probe from validated fresh reads."""
+    report = data["visibility"]
+    samples = []
+    for version, event in enumerate(data["events"], 1):
+        elapsed = event["done_ns"] - event["ack_ns"]
+        samples.append(
+            dict(
+                version=version,
+                acknowledged_ns=event["ack_ns"],
+                observed_ns=event["done_ns"],
+                covered_by=version,
+                latency_ns=elapsed,
+                breach=elapsed > 30_000_000_000,
+            )
+        )
+    latencies = sorted(item["latency_ns"] for item in samples)
+    require(
+        type(report["as_of_ns"]) is int
+        and report["as_of_ns"] >= max(item["observed_ns"] for item in samples)
+        and report
+        == dict(
+            table="items",
+            as_of_ns=report["as_of_ns"],
+            samples=samples,
+            total=6,
+            observed=6,
+            pending=0,
+            breaches=sum(item["breach"] for item in samples),
+            unavailable_intervals_ns=[],
+            max_ns=latencies[-1],
+            **{f"p{p}_ns": latencies[(6 * p - 1) // 100] for p in (50, 95, 99)},
+        ),
+        "missing or inconsistent external visibility evidence",
+    )
+
+
 def validate(
-    data: Data, mode: str, periods: list[tuple[int, int]], joint: bool = False
+    data: Data,
+    mode: str,
+    periods: list[tuple[int, int]],
+    joint: bool = False,
+    *,
+    phase4: bool = False,
 ) -> list[Data]:
+    method = "Y" if phase4 and mode in ("I", "J") else mode
+    archived = phase4 or not joint
+    margin = _clock(data, periods[0]) if phase4 else 0
     source, tp = data["source"], data["workload"]
     require(
         data["mode"] == mode
@@ -769,16 +882,16 @@ def validate(
     if enabled:
         pub = data["publication"]
         state = pub["bootstrap"]
-        cap = 1024 if mode in ("X", "Y") else 128
+        cap = 1024 if method in ("X", "Y") else 128
         require(type(pub["batch_rows"]) is int and pub["batch_rows"] == cap, "wrong writer profile")
-        if not joint:
+        if archived:
             _boundaries(pub, data, cap)
         snapshots = {state["snapshot"]}
         inventory = pub["objects"].copy()
         require(
             pub["source"][1] == source[1]
             and pub["source"][-2:] == source[2:4]
-            and pub["pages"] == PAGES.get(mode)
+            and pub["pages"] == PAGES.get(method)
             and pub["fresh"] == pub["pinned"] == pub["closed"] == _read(state, rows)
             and state["posts"] == 1
             and 0 < state["lsn"] <= data["flush"][0]
@@ -809,7 +922,7 @@ def validate(
                 for name in ("due_ns", "start_ns", "ack_ns", "ack_us")
             )
             and event["due_ns"] == due <= event["start_ns"] < event["ack_ns"] < due + spacing
-            and start < event["ack_us"] < end
+            and start + margin < event["ack_us"] < end - margin
             and (joint or end - event["ack_us"] >= 30_000_000)
             and previous_flush < event["flush"] <= data["flush"][1]
             and event["scenario"] == ("append", "sparse", "hot")[i % 3]
@@ -830,9 +943,9 @@ def validate(
                 next_start = (
                     data["events"][i + 1]["start_ns"] if i + 1 < len(data["events"]) else deadline
                 )
-                _event_cut(event, state, pub["history"], deadline, next_start)
-            costs.append(_work(mode, event, state, rows, inventory, slot, periods))
-            if not joint:
+                _event_cut(event, state, pub["history"], deadline, next_start, phase4=phase4)
+            costs.append(_work(method, event, state, rows, inventory, slot, periods, margin))
+            if archived:
                 uploaded = [
                     pub["footers"][name]
                     for attempt in attempts
@@ -855,12 +968,17 @@ def validate(
         _double_reads(data)
     if joint and enabled:
         _static_startup(data, costs)
+        if phase4:
+            _visibility(data)
     return costs
 
 
-def reports(data: Data, periods: list[tuple[int, int]]) -> tuple[Data, list[Data]]:
+def reports(
+    data: Data, periods: list[tuple[int, int]], *, phase4: bool = False
+) -> tuple[Data, list[Data]]:
     """Verify the executed report, its absolute slot and every three-way overlap."""
     proof = data["reports"]
+    margin = _clock(data, periods[0]) if phase4 else 0
     check_mappings(proof, False)
     check_barriers([proof["barrier"], proof["final"]], PROMPT_VERSION, _lsn(proof["flush"]))
     reader = proof["mappings"]["before_plan"]["reader"]["pid"]
@@ -1005,8 +1123,8 @@ def reports(data: Data, periods: list[tuple[int, int]]) -> tuple[Data, list[Data
         for i, event in enumerate(data["events"]):
             (attempt,) = event["attempts"]
             for slot, sample in enumerate(samples):
-                left = max(attempt["start_us"], sample["inner_start_us"])
-                right = min(attempt["commit_us"], sample["inner_end_us"])
+                left = max(attempt["start_us"], sample["inner_start_us"]) + margin
+                right = min(attempt["commit_us"], sample["inner_end_us"]) - margin
                 if left >= right or max(attempt["start_ns"], sample["start_ns"]) >= min(
                     attempt["commit_ns"], sample["end_ns"]
                 ):
@@ -1056,7 +1174,9 @@ SOURCES = (
 )
 
 
-def _blocks(smoke: bool, joint: bool) -> list[str]:
+def _blocks(smoke: bool, joint: bool, phase4: bool = False) -> list[str]:
+    if phase4 and smoke:
+        return ["BHIJ"]
     order = "ABHIJ" if joint else "ABFPQRDLXY"
     return ["J" if joint else "FPDLXY"] if smoke else [order[i:] + order[:i] for i in range(4)]
 
@@ -1068,6 +1188,7 @@ def _build(manifest: Data, key: str, block: int) -> Data:
         server=manifest["servers"]["A" if key == "A" else "B"],
         block=block,
         sources=manifest["sources"],
+        **({"profile": "phase4"} if manifest["version"] == 2 else {}),
     )
 
 
@@ -1082,7 +1203,10 @@ def read(root: Path, manifest: Data, key: str, block: int) -> tuple[Path, Data]:
     check_report(expected, run / "results.xml")
     data = json.loads((case / "coexist.json").read_text())
     require(data["build"] == _build(manifest, key, block), "mismatched cell build or block")
-    if key in "FPQRDLXY":
+    if manifest["version"] == 2 and key in ("I", "J"):
+        data["visibility"] = json.loads((case / "visibility.json").read_text())
+        _files(case, data["publication"]["footers"])
+    elif key in "FPQRDLXY":
         _files(case, data["publication"]["footers"])
     return case, data
 
@@ -1130,17 +1254,22 @@ def _batch_gates(summaries: Data, distributions: Data) -> tuple[Data, list[str]]
     ), failures
 
 
-def summarize(root: Path, smoke: bool, joint: bool = False, *, execute: bool = False) -> Data:
+def summarize(
+    root: Path, smoke: bool, joint: bool = False, *, phase4: bool = False, execute: bool = False
+) -> Data:
     manifest = json.loads((root / "manifest.json").read_text())
-    blocks = _blocks(smoke, joint)
+    joint = joint or phase4
+    blocks = _blocks(smoke, joint, phase4)
+    bases = PHASE4_BASES if phase4 else BASES
+    sources = (*SOURCES, "test_runner/fixtures/ltap.py") if phase4 else SOURCES
     binaries = {"postgres", "pgbench", "ltap_wal"}
     if joint:
         binaries.update(DEFERRED_BINARIES)
     require(
-        manifest["version"] == 1
+        manifest["version"] == (2 if phase4 else 1)
         and manifest["blocks"] == blocks
         and manifest["suffix"] in ("", "-std-fs")
-        and manifest["sources"].keys() == set(SOURCES)
+        and manifest["sources"].keys() == set(sources)
         and manifest["hashes"].keys() == binaries
         and manifest["servers"].keys() == ({"B"} if smoke else {"A", "B"}),
         "wrong campaign or build",
@@ -1148,7 +1277,7 @@ def summarize(root: Path, smoke: bool, joint: bool = False, *, execute: bool = F
     hashes = [*manifest["sources"].values(), *manifest["hashes"].values()]
     for key, server in manifest["servers"].items():
         for name in ("pageserver", "safekeeper"):
-            require(smoke or BASES[key] in server[name], "wrong service revision")
+            require(smoke or bases[key] in server[name], "wrong service revision")
             hashes.append(server[name + "_sha256"])
     require(all(re.fullmatch("[a-f0-9]{64}", h) for h in hashes), "invalid binary or source digest")
     tenants = set()
@@ -1168,7 +1297,7 @@ def summarize(root: Path, smoke: bool, joint: bool = False, *, execute: bool = F
                 require(
                     _hashes(pg, wal, joint) == build["hashes"]
                     and _identity(Path(server["path"]), None) == server
-                    and {s: _sha(Path(s)) for s in SOURCES} == build["sources"],
+                    and {s: _sha(Path(s)) for s in sources} == build["sources"],
                     "changed installation or sources",
                 )
                 os.environ.update(
@@ -1177,7 +1306,11 @@ def summarize(root: Path, smoke: bool, joint: bool = False, *, execute: bool = F
                     LTAP_WAL=str(wal),
                     LTAP_COEXIST="1",
                     LTAP_COEXIST_MODE=key,
-                    LTAP_COEXIST_PROFILE="joint" if joint else "publication",
+                    LTAP_COEXIST_PROFILE="phase4"
+                    if phase4
+                    else "joint"
+                    if joint
+                    else "publication",
                     LTAP_COEXIST_BUILD=json.dumps(build),
                     TEST_OUTPUT=str(root / cell),
                 )
@@ -1192,10 +1325,10 @@ def summarize(root: Path, smoke: bool, joint: bool = False, *, execute: bool = F
             tenants.add(data["tenant"])
             timelines.add(data["timeline"])
             metrics, periods = transactions(directory, data)
-            events = validate(data, key, periods, joint)
+            events = validate(data, key, periods, joint, phase4=phase4)
             witnesses: list[Data] = []
             if "reports" in data:
-                report_metrics, witnesses = reports(data, periods)
+                report_metrics, witnesses = reports(data, periods, phase4=phase4)
                 metrics.update(report_metrics)
             if events:
                 latencies = [e["visibility_ms"] for e in events]
@@ -1212,6 +1345,8 @@ def summarize(root: Path, smoke: bool, joint: bool = False, *, execute: bool = F
                         if name != "scenario":
                             costs.setdefault(name, {}).setdefault(key, []).append(value)
             cells[cell] = dict(metrics=metrics, events=events, witnesses=witnesses)
+            if phase4 and events:
+                cells[cell]["visibility"] = data["visibility"]
             print(cell, metrics, flush=True)
             for name, value in metrics.items():
                 runs.setdefault(name, {}).setdefault(key, []).append(value)
@@ -1227,7 +1362,7 @@ def summarize(root: Path, smoke: bool, joint: bool = False, *, execute: bool = F
         summaries[metric] = stats
         if not smoke and metric in HIGHER | LOWER:
             for key in blocks[0][2:]:
-                for base in BASES:
+                for base in bases:
                     label = f"{metric} {key}/{base}"
                     ratio = stats[key]["median"] / stats[base]["median"]
                     loss = (1 - ratio if metric in HIGHER else ratio - 1) * 100
@@ -1287,13 +1422,19 @@ def _hashes(pg: Path, wal: Path, joint: bool) -> dict[str, str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixed-bin", type=Path)
-    parser.add_argument(
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument(
         "--joint", action="store_true", help="use the C4 replica and publication matrix"
+    )
+    profiles.add_argument(
+        "--phase4",
+        action="store_true",
+        help="use the joint Y profile with archived Parquet evidence",
     )
     parser.add_argument(
         "--smoke",
         action="store_true",
-        help="all C2 methods or C4 J without performance qualification",
+        help="all C2 methods, C4 J or phase four BHIJ without performance qualification",
     )
     parser.add_argument(
         "--replay",
@@ -1301,9 +1442,12 @@ def main() -> None:
         help="verify the original evidence and summary without starting servers",
     )
     args = parser.parse_args()
+    joint = args.joint or args.phase4
+    bases = PHASE4_BASES if args.phase4 else BASES
+    sources = (*SOURCES, "test_runner/fixtures/ltap.py") if args.phase4 else SOURCES
     if args.replay:
         root = args.replay
-        result = summarize(root, args.smoke, args.joint)
+        result = summarize(root, args.smoke, joint, phase4=args.phase4)
         require(
             result == json.loads((root / "summary.json").read_text()), "summary differs from replay"
         )
@@ -1320,17 +1464,17 @@ def main() -> None:
         root = Path(tempfile.mkdtemp(prefix="coexist-", dir=parent))
         print(f"Coexistence evidence under {root}", flush=True)
         manifest = dict(
-            version=1,
-            blocks=_blocks(args.smoke, args.joint),
+            version=2 if args.phase4 else 1,
+            blocks=_blocks(args.smoke, joint, args.phase4),
             pg=str(pg),
             wal=str(wal),
-            hashes=_hashes(pg, wal, args.joint),
+            hashes=_hashes(pg, wal, joint),
             suffix="-std-fs" if os.getenv("PAGESERVER_VIRTUAL_FILE_IO_ENGINE") == "std-fs" else "",
-            servers={k: _identity(v, None if args.smoke else BASES[k]) for k, v in bins.items()},
-            sources={s: _sha(Path(s)) for s in SOURCES},
+            servers={k: _identity(v, None if args.smoke else bases[k]) for k, v in bins.items()},
+            sources={s: _sha(Path(s)) for s in sources},
         )
         (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        result = summarize(root, args.smoke, args.joint, execute=True)
+        result = summarize(root, args.smoke, joint, phase4=args.phase4, execute=True)
         (root / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
     print(root, flush=True)
     if result["failures"]:

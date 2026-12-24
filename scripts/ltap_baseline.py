@@ -14,6 +14,11 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+PHASE4_BASES = {
+    "A": "b3df668d9093a4daf601b6da6b990c0fa6ea3e7c",
+    "B": "d5154438e537a9604162502007d34a2e55be9079",
+}
+
 CASES = {
     "test_runner/regress/test_ltap_baseline.py": (
         "test_ltap_queries",

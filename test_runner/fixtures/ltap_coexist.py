@@ -18,6 +18,7 @@ from performance.test_ltap_publish import CHANGE, DECODE, _by_key, _export
 
 from fixtures import ltap_incremental as physical
 from fixtures.common_types import Lsn, TimelineId
+from fixtures.ltap import Rows, VisibilityProbe
 from fixtures.ltap_open import NAME
 from fixtures.ltap_open_catalog import test_catalog
 from fixtures.ltap_open_reader import native_reader
@@ -62,6 +63,33 @@ def _observed(
 
 class _Staged(Exception):
     """The last reversible point before the catalog transaction commits."""
+
+
+class VisibilityLog:
+    """The writer and the reader use separate lists and never wait on each other."""
+
+    def __init__(self) -> None:
+        self.commits: list[tuple[int, list[int], str]] = []
+        self.observations: list[tuple[int, Rows]] = []
+        self.failed_ns: int | None = None
+
+    def save(self, directory: Path, initial: dict[int, str]) -> None:
+        # Join the two workers first. Even a failed capture can be followed
+        # by more successful writes that never reach the consumer.
+        rows = initial.copy()
+        probe = VisibilityProbe("items", sorted(rows.items()))
+        actions: list[tuple[int, Callable[[], None]]] = []
+        for version, (ack, keys, value) in enumerate(self.commits, 1):
+            rows.update(dict.fromkeys(keys, value))
+            actions.append((ack, partial(probe.commit, version, sorted(rows.items()), ack)))
+        for version, (observed, actual) in enumerate(self.observations, 1):
+            actions.append((observed, partial(probe.observe, version, actual, observed)))
+        if self.failed_ns is not None:
+            actions.append((self.failed_ns, partial(probe.unavailable, self.failed_ns)))
+        for _, record in sorted(actions, key=lambda item: item[0]):
+            record()
+        report = probe.report(time.monotonic_ns())
+        (directory / "visibility.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
 class _Historical:
@@ -207,8 +235,12 @@ class Stream:
         client: S3Client,
         patch: pytest.MonkeyPatch,
         evidence: dict[str, Any],
+        *,
+        phase4: bool = False,
     ):
         self.mode = mode
+        self.visibility = VisibilityLog() if phase4 else None
+        method = "Y" if phase4 else mode
         self.stack = stack
         self.directory = directory
         self.primary = primary
@@ -220,17 +252,20 @@ class Stream:
         self.read = stack.enter_context(native_reader(self.catalog))
         self.pin = stack.enter_context(native_reader(self.catalog))
         uuid = self.catalog.client.load_table(NAME).metadata.table_uuid
-        self.reg = physical.register(self.env, primary, PAGES.get(mode, 8))
+        self.reg = physical.register(self.env, primary, PAGES.get(method, 8))
         self.writer = _TimedPublisher(
             self.catalog.client,
             uuid,
             self.reg.source,
             uuid4().hex,
-            batch_rows=1024 if mode in ("X", "Y") else 128,
+            batch_rows=1024 if method in ("X", "Y") else 128,
         )
         self.writer.attempt = {}
         self.evidence = evidence
         self.initial = dict.fromkeys(range(1, 6401), "x" * 240)
+        if self.visibility:
+            assert mode in ("I", "J")
+            stack.callback(self.visibility.save, directory, self.initial)
         self.expected = self.initial.copy()
         self.parent: _Historical | None = None
         candidate = None
@@ -299,7 +334,7 @@ class Stream:
             objects=self.objects,
             fresh=_observed(self.read("fresh"), self.state, self.initial),
             pinned=_observed(self.pin("open"), self.state, self.initial),
-            pages=PAGES.get(mode),
+            pages=self.reg.pages if mode in PAGES else None,
             source=self.reg.identity,
             bucket=self.bucket,
         )
@@ -509,6 +544,8 @@ class Stream:
                 # readings. For each publication attempt the order is reversed.
                 event.update(done_us=time.time_ns() // 1000, done_ns=time.monotonic_ns())
                 event["fresh"] = _observed(observation, self.state, self.expected)
+                if self.visibility:
+                    self.visibility.observations.append((event["done_ns"], observation[1]))
                 if candidate:
                     assert self.parent is not None
                     event["verified_ns"] = time.monotonic_ns()
@@ -557,5 +594,5 @@ class Stream:
             self.primary.safe_psql("SELECT pg_drop_replication_slot('ltap_control')")
             assert not self.primary.safe_psql(SLOT)
             self.evidence["slot_exhausted_and_dropped"] = True
-        if self.mode not in ("I", "J"):
+        if self.visibility or self.mode not in ("I", "J"):
             self.evidence["footers"] = self._footers()

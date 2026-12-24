@@ -42,7 +42,7 @@ def _native_snapshot(db: DuckDBPyConnection, previous: int | None) -> int:
     raise ValueError(f"ambiguous Iceberg read: {heads=}, {manifests=}")
 
 
-def _native(channel: Connection, db: DuckDBPyConnection, endpoint: str) -> None:
+def _native(channel: Connection, db: DuckDBPyConnection, endpoint: str, bags: bool) -> None:
     db.execute(f"""ATTACH 'test' AS lake (TYPE iceberg, ENDPOINT {_quote(endpoint)},
         AUTHORIZATION_TYPE 'none', ACCESS_DELEGATION_MODE 'none')""")
     db.execute("CALL enable_logging('HTTP')")
@@ -51,8 +51,18 @@ def _native(channel: Connection, db: DuckDBPyConnection, endpoint: str) -> None:
         if command in ("fresh", "open"):
             db.execute("CALL truncate_duckdb_logs()")
             db.execute("BEGIN")
-        rows = db.execute("SELECT * FROM lake.ltap.items ORDER BY id").fetchall()
-        if command != "fresh":
+        order = "ALL" if bags else "id"
+        rows = db.execute(f"SELECT * FROM lake.ltap.items ORDER BY {order}").fetchall()
+        if bags and command != "fresh":
+            # A keyless self-join can be quadratic. Limit each input independently
+            # while retaining all matches, including pairs of identical rows.
+            joined = db.execute("""
+                SELECT a.*, b.* FROM (SELECT * FROM lake.ltap.items ORDER BY ALL LIMIT 16) a
+                JOIN (SELECT * FROM lake.ltap.items ORDER BY ALL LIMIT 16) b USING(id)
+                ORDER BY ALL
+            """).fetchall()
+            assert joined == sorted(a + b for a in rows[:16] for b in rows[:16] if a[0] == b[0])
+        elif command != "fresh":
             joined = db.execute("""
                 SELECT a.*, b.* FROM lake.ltap.items a
                 JOIN lake.ltap.items b USING(id) ORDER BY a.id
@@ -64,7 +74,9 @@ def _native(channel: Connection, db: DuckDBPyConnection, endpoint: str) -> None:
         channel.send((previous, rows))
 
 
-def _run(channel: Connection, table_url: str, storage: Mapping[str, str], native: bool) -> None:
+def _run(
+    channel: Connection, table_url: str, storage: Mapping[str, str], native: bool, bags: bool
+) -> None:
     import duckdb
 
     with duckdb.connect(config={"threads": 2}) as db:
@@ -82,7 +94,7 @@ def _run(channel: Connection, table_url: str, storage: Mapping[str, str], native
             REGION {_quote(storage["s3.region"])}, USE_SSL false, URL_STYLE 'path')""")
 
         if native:
-            _native(channel, db, table_url.split("/v1/", 1)[0])
+            _native(channel, db, table_url.split("/v1/", 1)[0], bags)
             return
 
         while command := channel.recv():
@@ -116,12 +128,12 @@ def _run(channel: Connection, table_url: str, storage: Mapping[str, str], native
 
 @contextmanager
 def external_reader(
-    table_url: str, storage: Mapping[str, str], *, native: bool = False
+    table_url: str, storage: Mapping[str, str], *, native: bool = False, bags: bool = False
 ) -> Iterator[Callable[[str], tuple[int, Rows]]]:
     """Start a clean interpreter, with bounded IPC and teardown on errors."""
     ctx = get_context("spawn")
     parent, child = ctx.Pipe()
-    proc = ctx.Process(target=_run, args=(child, table_url, storage, native))
+    proc = ctx.Process(target=_run, args=(child, table_url, storage, native, bags))
     proc.start()
     child.close()
 
@@ -153,7 +165,9 @@ def external_reader(
 
 
 @contextmanager
-def native_reader(catalog: Catalog) -> Iterator[Callable[[str], tuple[int, Rows]]]:
+def native_reader(
+    catalog: Catalog, *, bags: bool = False
+) -> Iterator[Callable[[str], tuple[int, Rows]]]:
     """Use DuckDB's REST catalog in an isolated process and report snapshot IDs."""
-    with external_reader(catalog.table_url, catalog.storage, native=True) as read:
+    with external_reader(catalog.table_url, catalog.storage, native=True, bags=bags) as read:
         yield read

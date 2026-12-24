@@ -241,10 +241,76 @@ compact them either. Rehearse layout changes on a copy. For the scratch
 experiment, discard the tenant and omit the layout flag to return to
 the previous profiles.
 
+## Phase four qualification
+
+The [qualification suite](../test_runner/README.md#ltap-phase-four) runs
+only on disposable tenants. The [design](rfcs/2026-12-23-ltap-qualification.md)
+and [evidence](features/ltap-qualification/VERIFICATION.md) distinguish
+functional coverage, timed comparisons and outstanding deployment gates.
+Keep the normal PG installation separate from the replica prefix.
+No LTAP service starts in a default Neon deployment.
+
+### Engine and capacity matrix
+
+| Path | Tested components and data | Limits of the experiment |
+| --- | --- | --- |
+| [SQL on a replica](../test_runner/regress/ltap-replica-faults.md) | Neon PG17.5, standalone `ltap_replica`, `ltap_engine_v1`, DuckDB 2.0.1 from the pinned [build](../scripts/ltap_pg_duckdb.sh). Local RC, one guarded integer report with 65,536 facts and 1,024 weights in the timed workload. | Two execution slots, two engine threads per query, 256 MB engine setting, spill disabled. The joint run uses a private cache. Separate fault and SQL controls exercise eight shared Arrow groups. Neither cache bounds RSS. |
+| [Physical publication Y](../test_runner/regress/ltap-incremental.md) | One stable unsharded PG17.5 primary-key heap, leased static read point, 32 pages per group and at most 1,024 rows per Parquet row group. | The joint stream starts with 6,400 rows and six scheduled 100-row changes. Keep all ancestry, pending state and data files. No snapshot expiry or online resharding. |
+| [Expanded sources](../test_runner/regress/ltap-scale.md) | Two fixed shards, two range partitions, keyless duplicates and a controlled writer. One primary repeatable-read snapshot covers the progress row and the full export. | Tested at 100,000 rows with a 10,000-row move. Admission caps each image at 120,000 rows and 64 MiB of values. Only the documented constant-default addition has a rebuild path. No general DDL, uncoordinated writes or incremental publication for this layout. |
+| External reads for both publishers | Iceberg V2, PyIceberg 0.12.0, PyArrow 26.0.1, local REST with SQLite and mock S3. DuckDB 1.4.4 in a separate process with matching Iceberg, HTTPFS and Avro extensions. Use the [pinned wheels](../scripts/ltap-requirements.txt). | One snapshot per table per read transaction. No cross-table cut. No claim for other readers, type mappings, Iceberg V3, delete files, remote services or shared catalog failures. |
+
+The [joint comparison](../test_runner/performance/ltap-coexist.md#phase-four-joint-stream)
+uses distinct relations for TP, SQL reports and publication. It measures
+one minute per cell with four TP clients and no retained writer. Do not
+apply those numbers to full exports, shared images, other CPU or storage
+profiles, or the [open long-transaction case](#sustained-writes-with-a-long-transaction).
+Validate production durability, representative bursts and sustained
+resource use separately before enabling either path.
+
+### Monitoring and incident response
+
+* **Replica.** Record accelerated and native executions separately. Check
+  slot occupancy, memory errors, PG temporary file usage and recovery
+  conflicts. Compare replay progress with a known record on the same
+  timeline. Pause freshness-sensitive traffic if progress stalls.
+  A local RC result can be stale. A saturated reader can select native
+  execution before it starts. Propagate a cancellation, memory failure
+  or DDL conflict after execution begins. Check schema and privileges
+  before a new statement. Stop the old writer and verify disconnection
+  before a same-timeline replacement. Verify replay and a fresh result
+  before restoring service. Concurrent primaries and automatic failover
+  are outside this procedure.
+* **Publication.** Track each table's last verified snapshot, source
+  progress, oldest unobserved acknowledgement and outage intervals.
+  Inspect every sample in `visibility.json`, including pending commits,
+  plus P50, P95, P99 and maximum. Flag an open outage or missing result
+  immediately. Any commit over 30 seconds violates the limit, including
+  time spent retrying or rebuilding. Serve an older verified head only
+  to readers that accept stale data. Continue independent tables.
+* **Recovery.** Stop Y on lost history, lease, coverage or identity.
+  Preserve the old generation. Re-register and fully verify a new UUID
+  before switching readers. For full copies, reconcile an ambiguous
+  commit by its exact snapshot, attempt and inventory. An unchanged
+  head can still precede a delayed commit. Block writes and cleanup
+  until reconciliation, or abandon the destination and rebuild.
+* **Maintenance.** Monitor active pins, staged objects, unresolved
+  catalog requests, retained bytes and free space. Only the local
+  full-copy owner may expire history after all readers and writers
+  drain. Follow the [collection procedure](../test_runner/regress/ltap-scale.md#recovery-maintenance-and-rollback).
+  If ownership is lost, disable cleanup permanently for that prefix.
+  Keep REST and object storage available for independent readback.
+  An expired snapshot cannot be recovered by reverting code.
+
+For rollback stop admitting new work, drain readers and publishers,
+retain verified generations and disable all maintenance. Route new PG
+sessions to a standard replica after checking its replay position.
+Discard the private installation only after its processes exit.
+No PG data conversion or WAL migration is required.
+
 ## Qualification boundary
 
 The [initial architecture](rfcs/2026-12-18-ltap-baseline.md) defines the
 online experiment. The prototypes do not implement a primary freshness
-contract, general SQL routing, automatic failover, object reclamation
+contract, general SQL routing, automatic failover, distributed object reclamation
 or a production availability guarantee. See the [baseline evidence](features/ltap-baseline/VERIFICATION.md)
 for the original controls.

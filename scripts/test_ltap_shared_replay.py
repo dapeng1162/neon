@@ -8,11 +8,29 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from ltap_shared import read, summarize, values
+from ltap_shared import _compare, read, summarize, values
 
 
-def check(root: Path) -> None:
-    if summarize(root, True) != json.loads((root / "summary.json").read_text()):
+def check(root: Path, phase4: bool = False) -> None:
+    if phase4:
+        metrics = {
+            metric: {arm: {"median": 100} for arm in "ABPS"}
+            for metric in ("first_ms", "independent_ms", "warm_ms", "changed_ms")
+        }
+        metrics["warm_ms"]["P"]["median"] = 99
+        metrics["warm_ms"]["S"]["median"] = 98
+        metrics["first_ms"]["P"]["median"] = 120
+        if _compare(metrics, False, True)[1]:
+            raise ValueError("Rejected the inclusive regression limit")
+        metrics["first_ms"]["P"]["median"] = 121
+        metrics["warm_ms"]["S"]["median"] = 100
+        failures = _compare(metrics, False, True)[1]
+        if len(failures) != 4 or not all(
+            any(label in msg for msg in failures)
+            for label in ("first_ms P/A", "first_ms P/B", "warm_ms S/A", "warm_ms S/B")
+        ):
+            raise ValueError("Accepted degradation or no benefit")
+    if summarize(root, True, phase4=phase4) != json.loads((root / "summary.json").read_text()):
         raise ValueError("Smoke replay differs")
     manifest = json.loads((root / "manifest.json").read_text())
     samples = {key: read(root, manifest, key, 1) for key in "BPS"}
@@ -73,4 +91,6 @@ def check(root: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    check(parser.parse_args().root)
+    parser.add_argument("--phase4", action="store_true")
+    args = parser.parse_args()
+    check(args.root, args.phase4)

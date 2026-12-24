@@ -141,6 +141,53 @@ the [performance protocol](performance/README.md#ltap-phase-three) for
 campaigns outside the functional gate. Stop the isolated endpoints before
 removing the private prefix.
 
+### LTAP phase four
+
+Follow the [baseline](#ltap-baseline) and [prototype](#ltap-prototypes)
+prerequisites. Use Linux, PG17.5, Python 3.11 and an unprivileged account
+on an isolated host without cloud credentials. Ensure that local HTTP
+connections, including 0.0.0.0, bypass proxies. In a container use an
+init process to reap orphaned service processes. Use a new directory for
+each installation and retain all test artifacts until replay finishes.
+
+```sh
+work=$(mktemp -d)
+export NEON_BIN="$PWD/target/release"
+export POSTGRES_DISTRIB_DIR="$PWD/pg_install"
+poetry run python -m pip install --only-binary=:all: --no-deps \
+  --target "$work/python" -r scripts/ltap-requirements.txt
+PYTHONPATH="$work/python" ./scripts/ltap_phase4.py --suite scale
+PYTHONPATH="$work/python" ./scripts/ltap_phase4.py --suite physical
+./scripts/ltap_pg_duckdb.sh "$work/replica" --replica
+export POSTGRES_DISTRIB_DIR="$work/replica"
+./scripts/ltap_phase4.py --suite replica
+```
+
+The [driver](../scripts/ltap_phase4.py) checks the eight required cases
+by exact PG17 collection and JUnit results. See the [replica faults](regress/ltap-replica-faults.md)
+and [expanded tables](regress/ltap-scale.md) guides. The
+[physical case](regress/test_ltap_candidate.py) requires the testing
+build's `ltap_wal`. It checks a real 1024-row Parquet group and its tail,
+a staged failure, retry against the original catalog, rejection of a
+stale parent, a primary restart after upload and rebuild on a new UUID.
+Keep both generations until readers drain. Each of three source changes
+is timed until an independent DuckDB read matches the snapshot ID,
+the expected rows and the static PG oracle. Inspect `visibility.json`
+even after a failure. See the [operating boundaries](../docs/ltap.md#phase-four-qualification).
+
+For the full performance gates, use separate checkouts of `b3df668` and
+`d515443` with their pinned submodules. Run the release testing build
+commands from [the baseline](#ltap-baseline) in each checkout, using
+the same compiler and flags. Keep the candidate drivers in the current
+checkout. Set `fixed` and `NEON_BIN` to the absolute `target/release`
+directories of the first and second checkout respectively. Use the
+second checkout's `ltap_wal` and a single private PG17 replica prefix
+for the entire comparison. Run the [SQL benefit](performance/ltap-shared.md#phase-four-benefit-check)
+and [joint](performance/ltap-coexist.md#phase-four-joint-stream) campaigns
+serially on an idle host. The PG17 x64 release CI step runs the functional
+cases and both smoke profiles with negative replay. Only full campaigns
+exercise the dual-baseline performance gates.
+
 ### Test Organization
 
 Regression tests are in the 'regress' directory. They can be run in

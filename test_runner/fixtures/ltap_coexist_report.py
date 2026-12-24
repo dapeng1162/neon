@@ -58,8 +58,11 @@ def maintenance(primary: Endpoint) -> dict[str, Any]:
 
 
 class Reports:
-    def __init__(self, stack: ExitStack, primary: Endpoint, evidence: dict[str, Any]):
+    def __init__(
+        self, stack: ExitStack, primary: Endpoint, evidence: dict[str, Any], *, phase4: bool = False
+    ):
         self.evidence = evidence
+        self.phase4 = phase4
         env = primary.env
         guard = replica_settings(env)
         guard[guard.index("shared_preload_libraries='neon,pg_duckdb'")] = (
@@ -125,8 +128,12 @@ class Reports:
         start_us = time.time_ns() // 1000
         start_ns = time.monotonic_ns()
         inner_start_us = time.time_ns() // 1000
+        if self.phase4:
+            inner_start_ns = time.monotonic_ns()
         cur.execute(REPORT)
         rows = cur.fetchall()
+        if self.phase4:
+            inner_end_ns = time.monotonic_ns()
         inner_end_us = time.time_ns() // 1000
         end_ns = time.monotonic_ns()
         end_us = time.time_ns() // 1000
@@ -136,7 +143,7 @@ class Reports:
         assert not any("LTAP shared" in n or "LTAP reference" in n for n in notices)
         instance = instance_trace(cur)
         assert 0 < instance["init_ns"] <= end_ns - start_ns
-        return dict(
+        sample = dict(
             notices=notices,
             instance=instance,
             inner_start_us=inner_start_us,
@@ -151,6 +158,9 @@ class Reports:
             pid=cur.connection.get_backend_pid(),
             rows=rows,
         )
+        if self.phase4:
+            sample.update(inner_start_ns=inner_start_ns, inner_end_ns=inner_end_ns)
+        return sample
 
     def run(self, origin_ns: int) -> None:
         samples: list[dict[str, Any]] = []

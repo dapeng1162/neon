@@ -37,6 +37,8 @@ def _bad_streams(path: Path, data: dict[str, Any]) -> int:
         dict(transaction_log=data["transaction_log"] + ".1"),
         dict(flush_lsn=[data["flush_lsn"][0], data["flush_lsn"][0]]),
     ]
+    if "clock" in data:
+        corruptions.append(dict(clock=dict(data["clock"], first_line="unrelated")))
     for changes in corruptions:
         try:
             transactions(path, {**data, **changes})
@@ -98,11 +100,53 @@ def check_static_startup(data: dict[str, Any]) -> int:
     return len(changes)
 
 
-def check_joint(root: Path) -> None:
+def check_partial_visibility() -> None:
+    """A capture failure must leave the acknowledged write in the final report."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "test_runner"))
+    try:
+        from fixtures.ltap_coexist import VisibilityLog
+        from performance.test_ltap_coexist import _change
+    finally:
+        sys.path.pop(0)
+
+    log = VisibilityLog()
+    publisher = Mock(visibility=log)
+    publisher.capture.side_effect = TimeoutError("capture")
+    source = Mock()
+    source.fetchall.return_value = [(key, "a" * 240) for key in range(6401, 6501)]
+    with (
+        patch("performance.test_ltap_coexist.query_scalar", return_value="0/100"),
+        patch("time.monotonic_ns", return_value=1),
+    ):
+        try:
+            _change(source, 0, 0, publisher)
+        except TimeoutError:
+            log.failed_ns = 2
+        else:
+            raise ValueError("capture unexpectedly succeeded")
+
+    with TemporaryDirectory() as tmp:
+        for age in (30_000_000_000, 30_000_000_001):
+            with patch("time.monotonic_ns", return_value=1 + age):
+                log.save(Path(tmp), {})
+            report = json.loads((Path(tmp) / "visibility.json").read_text())
+            require(
+                report["total"] == report["pending"] == 1
+                and report["observed"] == 0
+                and report["samples"][0]["acknowledged_ns"] == 1
+                and report["samples"][0]["observed_ns"] is None
+                and report["unavailable_intervals_ns"] == [[2, None]]
+                and report["breaches"] == int(age > 30_000_000_000),
+                "lost pending commit or wrong deadline",
+            )
+
+
+def check_joint(root: Path, *, phase4: bool = False) -> None:
     manifest = json.loads((root / "manifest.json").read_text())
     original = json.loads((root / "summary.json").read_text())
     require(
-        not original["failures"] and summarize(root, True, True) == original, "joint replay differs"
+        not original["failures"] and summarize(root, True, True, phase4=phase4) == original,
+        "joint replay differs",
     )
     path, data = read(root, manifest, "J", 1)
     _, periods = transactions(path, data)
@@ -169,6 +213,64 @@ def check_joint(root: Path) -> None:
         # Remove report overlap without touching the successful fresh read.
         (["events", 0, "attempts", 0, "commit_us"], first["start_us"] + 1),
     ]
+    if phase4:
+        check_partial_visibility()
+        before, after = data["clock"]["anchors"]
+        early = [stamp - after[1] + before[1] + 1 for stamp in after]
+        stepped = deepcopy(data)
+        for sample in stepped["reports"]["samples"][6:]:
+            for clock_field in ("start", "inner_start", "inner_end", "end"):
+                sample[f"wall_{clock_field}_us"] -= 1_678
+        require(
+            reports(stepped, periods, phase4=True) == reports(data, periods, phase4=True),
+            "a later wall-clock step changed the monotonic workload",
+        )
+        changed_manifest = deepcopy(manifest)
+        changed_manifest["hashes"]["postgres"] = "0" * 64
+        try:
+            read(root, changed_manifest, "J", 1)
+        except ValueError as exc:
+            require("mismatched cell build" in str(exc), "unexpected build rejection")
+            rejected += 1
+        else:
+            raise ValueError("accepted mismatched phase four build")
+        footers = deepcopy(data["publication"]["footers"])
+        file = next(name for name, proof in footers.items() if proof["rows"] > 128)
+        n = footers[file]["rows"]
+        footers[file]["row_groups"] = [min(128, n - i) for i in range(0, n, 128)]
+        try:
+            _files(path, footers)
+        except ValueError:
+            rejected += 1
+        else:
+            raise ValueError("accepted relabeled Parquet archive")
+        changes.extend(
+            [
+                (["clock", "offset_us"], data["clock"]["offset_us"] + 1),
+                (["clock", "anchors"], [after, before]),
+                (["clock", "anchors", 1], early),
+                (["clock", "anchors", 1], [after[0] + 1_400_000, after[1], after[2] + 1_400_000]),
+                (["clock", "anchors", 0, 2], before[0] + 50_001),
+                (["reports", "first", "start_us"], data["reports"]["first"]["start_us"] + 1),
+                (["reports", "samples", 4, "end_us"], samples[4]["end_us"] + 1),
+                (["events", 0, "ack_us"], source["ack_us"] + 1),
+                (["events", 0, "wall_ack_us"], source["target"]["checked_us"] + 1),
+                (["events", 0, "attempts", 0, "start_us"], first["start_us"] + 1),
+                (
+                    ["events", 0, "attempts", 0, "wall_commit_us"],
+                    first["checks"][1]["checked_us"] - 1,
+                ),
+                (["publication", "pages"], 8),
+                (["publication", "batch_rows"], 128),
+                (["publication", "footers"], footers),
+                (["visibility", "pending"], 1),
+                (["visibility", "breaches"], 1),
+                (["visibility", "p99_ns"], 0),
+                (["visibility", "samples"], data["visibility"]["samples"][:-1]),
+                (["visibility", "samples", 0, "acknowledged_ns"], 0),
+                (["visibility", "unavailable_intervals_ns"], [[1, None]]),
+            ]
+        )
     for fields, value in changes:
         altered = deepcopy(data)
         at: Any = altered
@@ -176,8 +278,8 @@ def check_joint(root: Path) -> None:
             at = at[field]
         at[fields[-1]] = value
         try:
-            validate(altered, "J", periods, True)
-            reports(altered, periods)
+            validate(altered, "J", periods, True, phase4=phase4)
+            reports(altered, periods, phase4=phase4)
         except ValueError:
             continue
         raise ValueError(f"J accepted invalid {fields}")
@@ -191,7 +293,7 @@ def check_joint(root: Path) -> None:
         commit_ns=samples[2]["start_ns"],
     )
     try:
-        reports(gap, periods)
+        reports(gap, periods, phase4=phase4)
     except ValueError as error:
         require("No report and transaction" in str(error), "wrong overlap rejection")
         rejected += 1
@@ -585,6 +687,11 @@ def check(root: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("--joint", action="store_true")
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--joint", action="store_true")
+    profiles.add_argument("--phase4", action="store_true")
     args = parser.parse_args()
-    (check_joint if args.joint else check)(args.root)
+    if args.joint or args.phase4:
+        check_joint(args.root, phase4=args.phase4)
+    else:
+        check(args.root)

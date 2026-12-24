@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ltap_baseline import check_cases, check_report, run_cases
+from ltap_baseline import PHASE4_BASES, check_cases, check_report, run_cases
 from ltap_engine_mix import DEFERRED_BINARIES, check_mappings, provider_installation
 from ltap_guard_mix import BASES, _identity, _lsn
 from ltap_scan import SMALL, _expected
@@ -298,6 +298,7 @@ def _build(manifest: Data, key: str, number: int) -> Data:
         pg=manifest["pg"],
         sources=manifest["sources"],
         server=manifest["servers"]["A" if key == "A" else "B"],
+        **({"profile": "phase4"} if manifest["version"] == 2 else {}),
     )
 
 
@@ -316,12 +317,34 @@ def read(root: Path, manifest: Data, key: str, number: int) -> Data:
     return data
 
 
-def summarize(root: Path, smoke: bool, *, execute: bool = False) -> Data:
+def _compare(metrics: Data, smoke: bool, phase4: bool) -> tuple[dict[str, float], list[str]]:
+    comparisons: dict[str, float] = {}
+    failures: list[str] = []
+    if smoke:
+        return comparisons, failures
+    for metric, stats in metrics.items():
+        for arm in "SP" if phase4 else "S":
+            for base in "ABP" if arm == "S" else "AB":
+                candidate, reference = stats[arm]["median"], stats[base]["median"]
+                loss = (candidate / reference - 1) * 100
+                label = f"{metric} {arm}/{base}"
+                comparisons[label] = loss
+                if loss > 20:
+                    failures.append(f"{label} degraded {loss:.3f}%")
+                if phase4 and metric == "warm_ms" and base in "AB" and candidate >= reference:
+                    failures.append(f"{label} no acceleration")
+    if len(comparisons) != (20 if phase4 else 12):
+        raise ValueError("Missing shared-cache comparison")
+    return comparisons, failures
+
+
+def summarize(root: Path, smoke: bool, *, phase4: bool = False, execute: bool = False) -> Data:
+    bases = PHASE4_BASES if phase4 else BASES
     manifest = json.loads((root / "manifest.json").read_text())
     blocks = ["BPS"] if smoke else BLOCKS
     pg = manifest["pg"]
     if (
-        manifest["version"] != 1
+        manifest["version"] != (2 if phase4 else 1)
         or manifest["blocks"] != blocks
         or manifest["suffix"] not in ("", "-std-fs")
         or manifest["servers"].keys() != ({"B"} if smoke else {"A", "B"})
@@ -332,7 +355,7 @@ def summarize(root: Path, smoke: bool, *, execute: bool = False) -> Data:
     hashes = [*manifest["sources"].values(), *(pg[name] for name in DEFERRED_BINARIES)]
     for key, server in manifest["servers"].items():
         for binary in ("pageserver", "safekeeper"):
-            if not smoke and BASES[key] not in server[binary]:
+            if not smoke and bases[key] not in server[binary]:
                 raise ValueError("Incorrect reference binary")
             hashes.append(server[binary + "_sha256"])
     if any(not re.fullmatch("[a-f0-9]{64}", h) for h in hashes):
@@ -377,8 +400,6 @@ def summarize(root: Path, smoke: bool, *, execute: bool = False) -> Data:
     ):
         raise ValueError("Different SQL or extra cells")
     metrics = {}
-    comparisons = {}
-    failures = []
     for metric in ("first_ms", "independent_ms", "warm_ms", "changed_ms"):
         stats = {}
         for key in blocks[0]:
@@ -390,15 +411,7 @@ def summarize(root: Path, smoke: bool, *, execute: bool = False) -> Data:
                 maximum=max(samples),
             )
         metrics[metric] = stats
-        if not smoke:
-            for base in "ABP":
-                loss = (stats["S"]["median"] / stats[base]["median"] - 1) * 100
-                label = f"{metric} S/{base}"
-                comparisons[label] = loss
-                if loss > 20:
-                    failures.append(f"{label} degraded {loss:.3f}%")
-    if len(comparisons) != (0 if smoke else 12):
-        raise ValueError("Missing shared-cache comparison")
+    comparisons, failures = _compare(metrics, smoke, phase4)
     return dict(
         smoke=smoke,
         blocks=blocks,
@@ -414,10 +427,12 @@ def main() -> None:
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--fixed-bin", type=Path)
     parser.add_argument("--replay", type=Path)
+    parser.add_argument("--phase4", action="store_true", help="qualify both caches against A and B")
     args = parser.parse_args()
+    bases = PHASE4_BASES if args.phase4 else BASES
     if args.replay:
         root = args.replay
-        result = summarize(root, args.smoke)
+        result = summarize(root, args.smoke, phase4=args.phase4)
         if result != json.loads((root / "summary.json").read_text()):
             raise ValueError("Summary differs from replay")
     else:
@@ -432,18 +447,18 @@ def main() -> None:
         root = Path(tempfile.mkdtemp(prefix="shared-", dir=parent))
         print(f"Shared Arrow results under {root}", flush=True)
         manifest = dict(
-            version=1,
+            version=2 if args.phase4 else 1,
             blocks=["BPS"] if args.smoke else BLOCKS,
             suffix="-std-fs" if os.getenv("PAGESERVER_VIRTUAL_FILE_IO_ENGINE") == "std-fs" else "",
             pg=pg,
             sources=_sources(),
             servers={
-                key: _identity(folder, None if args.smoke else BASES[key])
+                key: _identity(folder, None if args.smoke else bases[key])
                 for key, folder in bins.items()
             },
         )
         (root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-        result = summarize(root, args.smoke, execute=True)
+        result = summarize(root, args.smoke, phase4=args.phase4, execute=True)
         (root / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
     print(root, flush=True)
     if result["failures"]:

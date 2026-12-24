@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -21,8 +22,10 @@ from fixtures.pageserver.http import PageserverApiException
 from fixtures.utils import wait_until
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
+    from fixtures.ltap_incremental import Registration
     from fixtures.ltap_open_catalog import Catalog
     from fixtures.ltap_publish import Publisher
     from fixtures.neon_fixtures import Endpoint, NeonEnv, NeonEnvBuilder
@@ -37,7 +40,8 @@ pytestmark = pytest.mark.skipif(
 target = incremental.target
 
 
-def _rebuild(
+@contextmanager
+def _fresh_generation(
     env: NeonEnv,
     primary: Endpoint,
     previous: Publisher,
@@ -45,7 +49,9 @@ def _rebuild(
     mock_s3_client: S3Client,
     directory: Path,
     branch: str = "main",
-) -> None:
+    *,
+    pages: int = 8,
+) -> Iterator[tuple[Catalog, Registration, Publisher]]:
     from fixtures.ltap_open import NAME
     from fixtures.ltap_open_catalog import test_catalog
 
@@ -55,10 +61,25 @@ def _rebuild(
     with test_catalog(directory, mock_s3_server, bucket) as new_catalog:
         uuid = new_catalog.client.load_table(NAME).metadata.table_uuid
         assert uuid != previous.table_uuid
-        reg = register(env, primary, branch=branch)
+        reg = register(env, primary, pages=pages, branch=branch)
         assert reg.source != previous.source
         rebuilt = replace(previous, catalog=new_catalog.client, table_uuid=uuid, source=reg.source)
         assert rebuilt.load() is None
+        yield new_catalog, reg, rebuilt
+
+
+def _rebuild(
+    env: NeonEnv,
+    primary: Endpoint,
+    previous: Publisher,
+    mock_s3_server: MockS3Server,
+    mock_s3_client: S3Client,
+    directory: Path,
+    branch: str = "main",
+) -> None:
+    with _fresh_generation(
+        env, primary, previous, mock_s3_server, mock_s3_client, directory, branch
+    ) as (new_catalog, reg, rebuilt):
         initial = advance(env, reg, rebuilt, verify=True, branch=branch)
         assert initial and initial.oracle == primary.safe_psql("SELECT * FROM items ORDER BY id")
         with native_reader(new_catalog) as reader:

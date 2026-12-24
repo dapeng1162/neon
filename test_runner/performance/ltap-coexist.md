@@ -210,3 +210,73 @@ CI runs J once and checks negative samples. The complete matrix has
 against H and J visibility against I. Those use medians within each
 cell followed by medians across the four blocks. A 30-second breach
 on an individual update remains a failure regardless of medians.
+
+## Phase four joint stream
+
+Use the same private replica prefix, optional wheels and current
+`LTAP_WAL` as in the joint stream. Set `NEON_BIN` to services built at
+`d515443` and `fixed` to those at `b3df668` for a full comparison. The
+[phase four gates](../../docs/features/ltap-qualification/VERIFICATION.md#performance-protocol)
+apply to these two revisions. The smoke run uses the current testing
+build and exercises B (TP), H (TP and reports), I (TP and publication)
+and J (all three), once each. It verifies functionality only.
+
+```sh
+export POSTGRES_DISTRIB_DIR="$work/replica"
+out=$(mktemp -d)
+PYTHONPATH="$work/python" TEST_OUTPUT="$out" poetry run python scripts/ltap_coexist.py --phase4 --smoke
+PYTHONPATH="$work/python" poetry run python scripts/test_ltap_coexist.py --phase4 "$out"/coexist-*
+out=$(mktemp -d)
+PYTHONPATH="$work/python" TEST_OUTPUT="$out" poetry run python scripts/ltap_coexist.py --phase4 --fixed-bin "$fixed"
+PYTHONPATH="$work/python" poetry run python scripts/ltap_coexist.py --phase4 --replay "$out"/coexist-*
+```
+
+The version 2 manifest separates this run from C4. The full run retains
+the four ABHIJ rotations, 38 comparisons, absolute schedules and three-way
+overlap checks. I and J use Y's 32-page physical groups and 1024-row
+Parquet cap. Keep their `parquet/` directories for offline replay.
+Replay checks the actual archived boundaries, recorded cap and file
+membership against the source changes. Some groups contain fewer than
+1024 rows. The cap is an upper bound.
+
+For every I and J cell, `visibility.json` records each source
+acknowledgement through a verified native DuckDB read, nearest-rank
+P50/P95/P99, maximum, breaches, pending observations and unavailable
+intervals. A capture or publication exception stops consumption.
+Normal exception cleanup joins both workers and saves all acknowledged
+changes, including later commits without a read. The open interval
+starts when the consumer detects the failure. A killed test runner can
+lose the file and invalidates the run. Only complete reports consistent
+with the six verified event timestamps can be replayed. A sample over
+30 seconds fails even if the campaign medians pass. Run the
+[SQL comparison](ltap-shared.md) separately. These timings cover the
+private deferred replica and the single-shard physical publisher.
+
+### Phase four transaction clock
+
+On Linux, PG17 [takes a single epoch shift at startup](../../vendor/postgres-v17/src/bin/pgbench/pgbench.c#L6734)
+and [adds it to monotonic microseconds for each log entry](../../vendor/postgres-v17/src/bin/pgbench/pgbench.c#L4552).
+The local driver estimates this shift once per arm. It samples
+wall time on both sides of a monotonic reading at the stream origin
+and again after observing a complete line in the new transaction log.
+The second sample must finish within the first second of measurement.
+Replay checks that the line matches the first logged transaction,
+the samples bracket that transaction, each bracket spans at most 50 µs
+and their wall-minus-monotonic intervals intersect. Ambiguity at startup
+invalidates the cell.
+
+For TP comparisons, add the midpoint of this intersection truncated
+to microseconds to each monotonic timestamp truncated to microseconds.
+Apply this projection to the warmup reports as well. Replay recomputes
+every projected timestamp. For the three-way overlap, narrow both ends
+of the candidate intersection by the uncertainty in the estimated shift
+plus one microsecond for clock truncation. A wall-clock adjustment after
+startup cannot move a report into a logged transaction.
+
+Keep the original monotonic readings and `wall_*_us` diagnostics.
+Only projected microseconds enter log comparisons. Physical source
+checks and lease deadlines still use the original wall readings.
+This check assumes both processes use the same host clock. It cannot
+exclude an unobserved step that reverses between the two samples or
+a descheduled pgbench process between its two startup clock reads.
+The C4 profile retains its original clock checks.

@@ -550,6 +550,37 @@ jobs:
             poetry run python scripts/ltap_coexist.py --joint --smoke
           poetry run python scripts/test_ltap_coexist.py --joint "$joint"/coexist-*
 
+      - name: Qualify LTAP replica recovery, sharded exports and joint workload
+        if: |
+          inputs.arch == 'x64' && inputs.build-type == 'release' &&
+          matrix.pg_version == 'v17' && matrix.lfc_state == 'without-lfc' &&
+          inputs.sanitizers == 'disabled' && inputs.test-selection == ''
+        timeout-minutes: 20
+        env:
+          NEON_BIN: /tmp/neon/bin
+          POSTGRES_DISTRIB_DIR: /tmp/neon/pg_install
+          PAGESERVER_VIRTUAL_FILE_IO_ENGINE: tokio-epoll-uring
+          TEST_OUTPUT: /tmp/test_output
+        run: |
+          set -euo pipefail
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION AWS_DEFAULT_REGION
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          poetry run python -m pip install --only-binary=:all: --no-deps \
+            --target "$work/python" -r scripts/ltap-requirements.txt
+          PYTHONPATH="$work/python" ./scripts/ltap_phase4.py --suite scale
+          PYTHONPATH="$work/python" ./scripts/ltap_phase4.py --suite physical
+          ./scripts/ltap_pg_duckdb.sh "$work/replica" --replica
+          export POSTGRES_DISTRIB_DIR="$work/replica"
+          ./scripts/ltap_phase4.py --suite replica
+          shared=$(mktemp -d "$TEST_OUTPUT"/ltap4-shared.XXXXXXXX)
+          TEST_OUTPUT="$shared" ./scripts/ltap_shared.py --phase4 --smoke
+          poetry run python scripts/test_ltap_shared_replay.py --phase4 "$shared"/shared-*
+          joint=$(mktemp -d "$TEST_OUTPUT"/ltap4-joint.XXXXXXXX)
+          export PYTHONPATH="$work/python"
+          TEST_OUTPUT="$joint" poetry run python scripts/ltap_coexist.py --phase4 --smoke
+          poetry run python scripts/test_ltap_coexist.py --phase4 "$joint"/coexist-*
+
       # Temporary disable this step until we figure out why it's so flaky
       # Ref https://github.com/neondatabase/neon/issues/4540
       - name: Merge and upload coverage data

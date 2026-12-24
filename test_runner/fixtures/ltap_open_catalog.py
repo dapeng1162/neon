@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    from pyiceberg.schema import Schema
     from pyiceberg.table import Table
 
     from fixtures.remote_storage import MockS3Server
@@ -87,11 +88,12 @@ class Catalog:
     storage: dict[str, str] = field(repr=False)
     posts: list[list[dict[str, str | int | None]]] = field(default_factory=list)
     lose_response: bool = False
+    unavailable: bool = False
 
 
 @contextmanager
 def test_catalog(
-    directory: Path, s3: MockS3Server, bucket: str, *, reopen: bool = False
+    directory: Path, s3: MockS3Server, bucket: str, *, reopen: bool = False, schema: Schema = SCHEMA
 ) -> Iterator[Catalog]:
     storage = {
         "s3.endpoint": s3.endpoint(),
@@ -100,13 +102,13 @@ def test_catalog(
         "s3.session-token": s3.session_token(),
         "s3.region": s3.region(),
     }
-    with catalog_service(directory, storage, bucket, reopen=reopen) as catalog:
+    with catalog_service(directory, storage, bucket, reopen=reopen, schema=schema) as catalog:
         yield catalog
 
 
 @contextmanager
 def catalog_service(
-    directory: Path, storage: dict[str, str], bucket: str, *, reopen: bool
+    directory: Path, storage: dict[str, str], bucket: str, *, reopen: bool, schema: Schema = SCHEMA
 ) -> Iterator[Catalog]:
     backend = SqlCatalog(
         "test", uri=f"sqlite:///{directory}/catalog.db", warehouse=f"s3://{bucket}", **storage
@@ -118,10 +120,17 @@ def catalog_service(
     else:
         backend.create_namespace(NAME[0])
         backend.create_table(
-            NAME, SCHEMA, properties={"format-version": "2", "commit.retry.num-retries": "0"}
+            NAME, schema, properties={"format-version": "2", "commit.retry.num-retries": "0"}
         )
 
     class Requests(BaseHTTPRequestHandler):
+        def outage(self) -> bool:
+            if not state.unavailable:
+                return False
+            error = {"type": "ServiceUnavailableException", "message": "offline", "code": 503}
+            self.respond(json.dumps({"error": error}), 503)
+            return True
+
         def respond(self, payload: str, status: int = 200, snapshot_id: int | None = None) -> None:
             body = payload.encode()
             self.send_response(status)
@@ -141,6 +150,8 @@ def catalog_service(
             elif path == f"/v1/namespaces/{NAME[0]}":
                 self.respond(json.dumps({"namespace": [NAME[0]], "properties": {}}))
             elif path == PATH:
+                if self.outage():
+                    return
                 table = backend.load_table(NAME)
                 self.respond(
                     json.dumps(
@@ -155,6 +166,8 @@ def catalog_service(
                 self.send_error(404)
 
         def do_POST(self) -> None:
+            if self.outage():
+                return
             if self.path != PATH:
                 self.send_error(404)
                 return
