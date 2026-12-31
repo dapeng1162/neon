@@ -180,3 +180,13 @@ checks do not replace human PR review. Final review accepted S1–S5
 and remote service integration within v1. See shutdown.log for the
 stopped remote services. The separate dependency download also exited
 successfully.
+
+## Resident service
+
+Run the publication and handoff tests with the [service instructions](../../../test_runner/regress/ltap-service.md).
+
+Run off/SQLite/service, SQLite/service/off and service/off/SQLite serially. Each ten-second cell follows two seconds of client warmup. Require all ten ticks to finish within their one-second budgets. Compare median TPS and median per-cell nearest-rank P99 with each control. Fail for a regression over 20% on either metric.
+
+## Review fixes
+
+Check pin handoff during collection, catalog and publisher disconnects, and S3 lock boundaries.

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from multiprocessing.connection import Connection
     from pathlib import Path
 
+    from fixtures.ltap_service import Service
     from fixtures.neon_fixtures import Endpoint, NeonEnvBuilder
 
 pytestmark = pytest.mark.skipif(os.getenv("LTAP_STORAGE_TP") != "1", reason="storage TP comparison")
@@ -45,16 +46,20 @@ def _client(dsn: str, ready: Connection) -> tuple[int, list[int]]:
         return total, samples
 
 
-def _cell(primary: Endpoint, path: Path, enabled: bool) -> dict[str, Any]:
+def _cell(
+    primary: Endpoint, path: Path, enabled: bool, publisher: Service | None = None
+) -> dict[str, Any]:
     from fixtures.ltap_catalog import Catalog
     from fixtures.ltap_direct import Direct, seed
 
-    seed(primary)
+    if publisher is None:
+        seed(primary)
     primary.safe_psql("CREATE TABLE tp(v bigint NOT NULL); INSERT INTO tp VALUES (0)")
-    worker = Direct(primary)
-    catalog = Catalog(path, worker.source)
-    epoch = catalog.claim()
-    catalog.refresh(worker, epoch)
+    if publisher is None:
+        worker = Direct(primary)
+        catalog = Catalog(path, worker.source)
+        epoch = catalog.claim()
+        catalog.refresh(worker, epoch)
     costs = []
 
     def advance(start: float) -> None:
@@ -63,7 +68,18 @@ def _cell(primary: Endpoint, path: Path, enabled: bool) -> dict[str, Any]:
                 time.sleep(max(0, start + tick - time.monotonic()))
                 writer.execute("UPDATE items SET value=%s WHERE id=0", (str(tick),))
                 if enabled:
-                    image, writes = catalog.refresh(worker, epoch)
+                    if publisher is None:
+                        image, writes = catalog.refresh(worker, epoch)
+                        metrics: dict[str, Any] = dict(puts=writes.objects, put_bytes=writes.size)
+                    else:
+                        store = publisher.catalog
+                        store.calls.clear()
+                        image = publisher.refresh()
+                        removed, freed = store.collect()
+                        assert removed == 1 and freed >= 1 and store.calls["DELETE"] == freed
+                        assert store.calls["PUT"] == 2 and store.calls["GET"] > 0
+                        assert image.stats["wal_scans"] == 1 and image.stats["reread_bytes"] == 0
+                        metrics = dict(requests=dict(store.calls), freed=freed)
                     assert (0, str(tick)) in image.rows("items")
                     assert image.stats["pages"] == image.stats["modified"] == 1
                     writer.execute("SELECT pg_current_wal_flush_lsn()")
@@ -72,8 +88,7 @@ def _cell(primary: Endpoint, path: Path, enabled: bool) -> dict[str, Any]:
                     costs.append(
                         dict(
                             image.stats,
-                            puts=writes.objects,
-                            put_bytes=writes.size,
+                            **metrics,
                             published_backlog_bytes=gap,
                         )
                     )

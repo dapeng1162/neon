@@ -45,7 +45,7 @@ shrinking a heap to zero and growing it back to the old size before refresh.
   oracle enumerates every block at X and compares bytes with reconstructed
   Parquet. Layer visits and reconstruction records depend on the images
   available. Neither can prove that visibility stayed unchanged.
-* Batch mode uses a single physical WAL stream and decoder
+* The resident publisher uses a single physical WAL stream and decoder
   for all four leaves. The original reader scans once per leaf as a control.
   Combine each modified set with that leaf's previous pending set before
   resolving transactions across the registry.
@@ -63,7 +63,8 @@ shrinking a heap to zero and growing it back to the old size before refresh.
   Only visible rows enter the Arrow cache. Keep duplicate rows and emit
   an empty batch if the last visible version disappears.
 * Reuse untouched objects. Publish the complete two-table image with
-  its pending map through the [local catalog](../fixtures/ltap_catalog.py).
+  its pending map through the [local catalog](../fixtures/ltap_catalog.py)
+  or the [resident publisher](../fixtures/ltap_service.py).
   Internal images are trusted only after catalog integrity and source
   checks. Never expose them directly as a permission-checked query API.
 

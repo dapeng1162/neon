@@ -26,6 +26,7 @@ SCALE = {
 }
 SERVICE = {
     "test_runner/regress/test_ltap_batch.py": ("test_ltap_batch",),
+    "test_runner/regress/test_ltap_service.py": ("test_ltap_service",),
 }
 PHYSICAL = {
     "test_runner/regress/test_ltap_codec.py": ("test_ltap_codec", "test_ltap_summaries"),
@@ -58,14 +59,29 @@ def main() -> None:
             "physical",
             "storage-tp",
             "service",
+            "service-tp",
+            "site",
             "all",
         ),
         default="all",
     )
     args = parser.parse_args()
-    if args.suite == "service":
-        os.environ["LTAP_PHASE4"] = "1"
-        run_cases(SERVICE)
+    if args.suite == "site":
+        if not os.getenv("LTAP_SITE_DSN") or not os.getenv("LTAP_SITE_S3"):
+            parser.error("provide a new site database and a dedicated persistent object server")
+        os.environ["LTAP_SITE"] = "1"
+        run_cases({"test_runner/regress/test_ltap_site.py": ("test_ltap_site",)})
+        return
+    if args.suite in ("service", "service-tp"):
+        if not os.getenv("LTAP_WEED"):
+            parser.error("pass LTAP_WEED pointing at the pinned object server")
+        os.environ.update(LTAP_PHASE4="1", LTAP_SERVICE="1")
+        if args.suite == "service":
+            run_cases(SERVICE)
+        else:
+            slug = args.suite.replace("-", "_")
+            os.environ["LTAP_" + slug.upper()] = "1"
+            run_cases({f"test_runner/performance/test_ltap_{slug}.py": (f"test_ltap_{slug}",)})
         return
     if args.suite == "storage-tp":
         os.environ["LTAP_STORAGE_TP"] = "1"

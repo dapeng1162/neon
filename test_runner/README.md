@@ -165,7 +165,7 @@ export POSTGRES_DISTRIB_DIR="$work/replica"
 ./scripts/ltap_phase4.py --suite replica
 ```
 
-The [driver](../scripts/ltap_phase4.py) checks 15 physical, one service, four scale and three replica cases
+The [driver](../scripts/ltap_phase4.py) checks 15 physical, two service, four scale and three replica cases
 by exact PG17 collection and JUnit results. See the [replica faults](regress/ltap-replica-faults.md)
 and [expanded tables](regress/ltap-scale.md) guides. The
 [physical case](regress/test_ltap_candidate.py) requires the testing
