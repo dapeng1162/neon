@@ -27,6 +27,7 @@ SCALE = {
 SERVICE = {
     "test_runner/regress/test_ltap_batch.py": ("test_ltap_batch",),
     "test_runner/regress/test_ltap_service.py": ("test_ltap_service",),
+    "test_runner/regress/test_ltap_restore.py": ("test_ltap_restore",),
 }
 PHYSICAL = {
     "test_runner/regress/test_ltap_codec.py": ("test_ltap_codec", "test_ltap_summaries"),

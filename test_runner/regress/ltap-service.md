@@ -95,6 +95,36 @@ The [regression](test_ltap_service.py) kills a writer, restarts the catalog,
 disconnects a collector during LIST, exercises retry, corruption and a
 pin covering an update, and checks the exact set of reclaimable bytes.
 
+## Restoring a historical cut
+
+The [restore helper](../fixtures/ltap_restore.py) accepts a single
+unsharded owner and four single-segment PG17 heaps. The testing
+Pageserver fullbackup command needs both X and the previous complete
+record boundary for a writable historical import. Require matching
+neon.signal and zenith.signal. Keep the private inventory, remainder tar
+and physical objects from the same pin together. Protect the inventory
+and archive as trusted backup material. Never extract untrusted tar
+files or substitute an arbitrary predecessor.
+
+Use a private directory on a filesystem that supports hard links.
+The helper stages the native backup, stripped remainder and inventory
+in a temporary subdirectory. It removes the native archive before
+publishing the remainder and links the inventory last. Reconstruction
+publishes only a closed, complete tar. Existing destinations are never
+replaced. On a normal exception the staging area and newly linked
+incomplete output are removed. After process death inspect the private
+directory, discard incomplete sets and protect any raw backup fragments.
+An inventory by itself cannot certify the integrity of the remainder.
+
+The [test](test_ltap_restore.py) checks the final record independently,
+changes the source after X, removes the native main files and rebuilds
+them from Parquet alone. Other forks, indexes and cluster state stay
+native. Verify size, identity, inventory and digests before importing a
+new tenant and timeline. Discard any failed import and its partial output.
+The test waits for upload, compares both tables, writes the new timeline
+and restarts the compute. This path exercises the debugging import
+interface. Keep native backups and WAL for normal recovery and PITR.
+
 ## Two-host gate
 
 Use a new database and the dedicated, empty ltap-restart bucket on a
