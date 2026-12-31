@@ -36,6 +36,7 @@ PHYSICAL = {
         "test_ltap_direct",
         "test_ltap_direct_failures",
         "test_ltap_direct_sessions",
+        "test_ltap_direct_identity",
     ),
     "test_runner/regress/test_ltap_tp_history.py": ("test_ltap_tp_history",),
     "test_runner/regress/test_ltap_catalog.py": (

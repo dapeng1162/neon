@@ -127,8 +127,10 @@ class Catalog:
     def refresh(self, worker: Direct, epoch: int) -> tuple[Image, Writes]:
         # A failed head read or commit also ends the writer's session scope.
         with worker.request():
-            image = worker.refresh(self.head())
-            return image, self.publish(image, epoch, worker.check)
+            previous = self.head()
+            with worker.catalog_reader(previous) as reader:
+                image = reader.refresh(previous)
+                return image, self.publish(image, epoch, reader.check)
 
     @contextmanager
     def pin(self, cut: int, ttl_ns: int = 30_000_000_000) -> Iterator[str]:

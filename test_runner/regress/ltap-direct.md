@@ -38,6 +38,60 @@ marker only after the marker is durable and ingested.
 No second registration message is emitted. The test covers VACUUM
 shrinking a heap to zero and growing it back to the old size before refresh.
 
+## Checking the registration
+
+Each identity check reads both partition trees and their catalog
+attributes in one statement under the tree locks. PostgreSQL estimates
+1,000 rows per tree. The lateral subqueries keep the class and attribute
+lookups parameterized by relation OID. The worker checks the source
+settings, heap properties, exact column layout, partition key and
+bounds before returning the original nine fields per relation in root,
+level and OID order. An unsupported extra partition invalidates the
+entire tree. See the [boundary design](../../docs/rfcs/2026-12-31-ltap-boundaries.md).
+
+Each incremental cold SQLite refresh opens six fresh backends inside
+the request, at most three at a time. Four perform independent checks
+of the parent, source, resulting image and publication respectively.
+The other two handle the fence and backlog. To overlap catalog reads
+with other work, the reader prepares three of the validation backends
+with a five-second connection timeout in two phases.
+
+1. While the caller checks the parent, a second connection takes the
+   same shared advisory and tree locks and runs plain `EXPLAIN` on the
+   identity statement. It discards the plan output and rolls back to
+   idle. After both operations succeed, the second connection checks
+   the source in a fresh transaction and holds the locks through the
+   fence, lease acquisition and scan.
+2. During the scan two more connections each acquire the same shared
+   advisory and tree locks in order, execute the identity `SELECT`,
+   discard the rows and roll back to idle. The scanner waits for both
+   before releasing its own locks. Each connection then takes fresh
+   locks in a new transaction and repeats the query for its own check.
+
+This cold path runs six identity queries and one plain `EXPLAIN`
+under seven separate acquisitions of the tree locks. Only the four
+validation queries contribute evidence. The two additional queries
+warm backend caches and increase catalog traffic. The reader still
+scans WAL once for each of the four heaps.
+
+Bootstrap, direct calls and pooled sessions skip this preparation.
+An active cold reader cannot open another reader scope or switch to
+pooled sessions. An extra validation after the planned connections
+are exhausted fails without reconnecting. A failed preparation closes
+its connection immediately, releasing any advisory locks acquired
+before a conflict. The request closes its remaining connections after
+the concurrent work finishes. A failure during the scan can leave a
+fence and leases that expire normally.
+Retry in a new request against the durable head.
+
+The physical suite's `test_ltap_direct_identity` compares the serialized
+registration with the original SQL projection, verifies lock acquisition
+per backend in both phases, interrupts preparation and disconnects an
+idle backend. It checks that DDL before source validation prevents
+fencing and that enabling row security after the scan prevents
+publication. Simultaneous scan and warmup failures must preserve
+the scan error and leave the published head unchanged.
+
 ## Serial source sessions
 
 By default Direct opens fresh source connections. A serial SQLite

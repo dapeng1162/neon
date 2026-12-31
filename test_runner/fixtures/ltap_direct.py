@@ -7,7 +7,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import pyarrow as pa
+from psycopg2.extensions import TRANSACTION_STATUS_IDLE
 
 from fixtures import ltap_codec as codec
 from fixtures import ltap_incremental as wal
@@ -31,12 +32,44 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
     from contextlib import AbstractContextManager
 
-    from psycopg2.extensions import cursor
+    from psycopg2.extensions import connection, cursor
 
     from fixtures.neon_fixtures import Endpoint
 
 ROOTS = ("items", "peer")
 SCHEMA = pa.schema([("id", pa.int32()), ("value", pa.string())])
+
+
+LOCK_OPTIONS = "-cstatement_timeout=5s"
+IDENTITY_SQL = """
+    SELECT t.root,d.oid,c.oid,c.relfilenode,c.relkind,c.relowner,c.reltoastrelid,
+           pg_get_expr(c.relpartbound,c.oid),pg_get_partkeydef(c.oid),
+           t.level,t.isleaf,c.relispartition,c.relam,
+           (SELECT oid FROM pg_am WHERE amname='heap'),
+           d.dattablespace,(SELECT system_identifier FROM pg_control_system()),
+           current_setting('neon.tenant_id'),current_setting('neon.timeline_id'),
+           pg_is_in_recovery(),current_setting('synchronous_commit'),
+           current_setting('server_encoding'),current_setting('server_version_num'),
+           c.relpersistence,c.relrowsecurity,c.relhasrules,c.relhastriggers,
+           c.reltablespace,c.relnatts,
+           a.attnum,a.attname,a.atttypid,a.attnotnull,a.attisdropped,
+           a.atthasmissing,a.atthasdef,a.attgenerated,a.attidentity
+    FROM (
+        SELECT 'items' AS root, * FROM pg_partition_tree('public.items')
+        UNION ALL
+        SELECT 'peer', * FROM pg_partition_tree('public.peer')
+    ) t
+    -- pg_partition_tree estimates 1000 rows per root. Keep each
+    -- lookup parameterized by OID instead of scanning the catalogs.
+    LEFT JOIN LATERAL (
+        SELECT * FROM pg_class WHERE oid=t.relid OFFSET 0
+    ) c ON true
+    LEFT JOIN LATERAL (
+        SELECT * FROM pg_attribute WHERE attrelid=t.relid AND attnum>0 OFFSET 0
+    ) a ON true
+    CROSS JOIN pg_database d
+    WHERE d.datname=current_database()
+"""
 
 
 def seed(primary: Endpoint, count: int = 16) -> None:
@@ -129,6 +162,8 @@ class Direct:
     ):
         self.primary = primary
         self._pg: PgProtocol = primary
+        self._planning: ExitStack | None = None
+        self._planned: list[connection] | None = None
         self.branch = branch
         self.env = env = primary.env
         self.timeline = wal._timeline(env, branch)
@@ -201,9 +236,14 @@ class Direct:
         if resume is not None and self.source != resume:
             raise ValueError("registration identity changed")
 
+    def _require_unplanned(self) -> None:
+        if self._planning is not None or self._planned is not None:
+            raise RuntimeError("catalog reader already scoped")
+
     @contextmanager
     def sessions(self) -> Iterator[Direct]:
         """Share only internal PG sessions for serial work on this registration."""
+        self._require_unplanned()
         if isinstance(self._pg, SourceSessions):
             raise RuntimeError("source already scoped")
         with closing(SourceSessions(self.primary.connstr(), "direct")) as sessions:
@@ -216,48 +256,130 @@ class Direct:
             return self._pg.request()
         return nullcontext()
 
+    def _plan_identity(self, resources: ExitStack, *, tail: bool = False) -> connection:
+        db = resources.enter_context(
+            closing(self._pg.connect(autocommit=False, options=LOCK_OPTIONS, connect_timeout=5))
+        )
+        try:
+            with db.cursor() as cur:
+                self._lock_tree(cur)
+                # Discard the output on both paths. Tail readers warm execution
+                # caches, then repeat the query under new locks for validation.
+                cur.execute(IDENTITY_SQL if tail else "EXPLAIN " + IDENTITY_SQL)
+            db.rollback()
+            if db.closed or db.get_transaction_status() != TRANSACTION_STATUS_IDLE:
+                raise RuntimeError("identity connection did not return to idle")
+            return db
+        except BaseException:
+            # A failed try-lock can leave earlier locks held while the scan
+            # continues. Close now and keep the outer stack as a fallback.
+            with suppress(Exception):
+                db.close()
+            raise
+
+    @contextmanager
+    def catalog_reader(self, previous: Image | None) -> Iterator[Direct]:
+        self._require_unplanned()
+        if previous is None or isinstance(self._pg, SourceSessions):
+            yield self
+            return
+        with ExitStack() as resources:
+            worker = copy(self)
+            worker._planning = resources
+            yield worker
+
+    def _check_parent(self, previous: Image) -> None:
+        if self._planning is None:
+            self.check(previous)
+            return
+        # Prepare only the next check alongside the parent, matching its
+        # lock order. Both must succeed before proceeding to the fence.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            plan = pool.submit(self._plan_identity, self._planning.enter_context(ExitStack()))
+            self.check(previous)
+        self._planned = [plan.result()]
+
+    @contextmanager
+    def _plan_tail(self) -> Iterator[None]:
+        # The caller holds the tree locks through the scan and the join.
+        # A scan exception still joins both tasks without masking the error.
+        assert self._planning is not None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            plans = [
+                pool.submit(
+                    self._plan_identity, self._planning.enter_context(ExitStack()), tail=True
+                )
+                for _ in range(2)
+            ]
+            yield
+        self._planned = [job.result() for job in plans]
+
+    @staticmethod
+    def _lock_tree(cur: cursor, *, register: bool = False) -> None:
+        for n in range(2):
+            cur.execute("SELECT pg_try_advisory_xact_lock_shared(331105,%s)", (n,))
+            if cur.fetchall() != [(True,)]:
+                raise RuntimeError("tree busy")
+        mode = "SHARE" if register else "ACCESS SHARE"
+        cur.execute(f"LOCK public.items, public.peer IN {mode} MODE NOWAIT")
+
     @contextmanager
     def _locked(self, *, register: bool = False) -> Iterator[cursor]:
-        with self._pg.cursor(autocommit=False, options="-cstatement_timeout=5s") as cur:
-            for n in range(2):
-                cur.execute("SELECT pg_try_advisory_xact_lock_shared(331105,%s)", (n,))
-                if cur.fetchall() != [(True,)]:
-                    raise RuntimeError("tree busy")
-            mode = "SHARE" if register else "ACCESS SHARE"
-            cur.execute(f"LOCK public.items, public.peer IN {mode} MODE NOWAIT")
+        with ExitStack() as resources:
+            if self._planned is None:
+                cur = resources.enter_context(
+                    self._pg.cursor(autocommit=False, options=LOCK_OPTIONS)
+                )
+            else:
+                # Each fresh backend runs exactly one check, with new locks
+                # and a new transaction. Never reconnect after a lost plan.
+                if not self._planned:
+                    raise RuntimeError("no planned identity connection")
+                db = resources.enter_context(closing(self._planned.pop()))
+                cur = resources.enter_context(db.cursor())
+            self._lock_tree(cur, register=register)
             yield cur
 
     def _identity(
         self, cur: cursor
     ) -> list[tuple[str, int, int, int, str, int, int, str | None, str | None]]:
-        cur.execute(
-            """
-            SELECT name,d.oid,c.oid,c.relfilenode,c.relkind,c.relowner,c.reltoastrelid,
-                   pg_get_expr(c.relpartbound,c.oid),pg_get_partkeydef(c.oid)
-            FROM (VALUES ('items'),('peer')) names(name)
-            CROSS JOIN LATERAL pg_partition_tree(('public.'||name)::regclass) t
-            JOIN pg_class c ON c.oid=t.relid
-            CROSS JOIN pg_database d
-            WHERE d.datname=current_database() AND d.dattablespace=1663
-              AND (SELECT system_identifier FROM pg_control_system())=%s
-              AND current_setting('neon.tenant_id')=%s AND current_setting('neon.timeline_id')=%s
-              AND NOT pg_is_in_recovery() AND current_setting('synchronous_commit')='on'
-              AND current_setting('server_encoding')='UTF8' AND current_setting('server_version_num')='170005'
-              AND 3=(SELECT count(*) FROM pg_partition_tree(('public.'||name)::regclass))
-              AND c.relpersistence='p' AND NOT c.relrowsecurity AND NOT c.relhasrules
-              AND NOT c.relhastriggers AND c.reltablespace=0 AND c.relnatts=2
-              AND ((t.level=0 AND c.relkind='p' AND NOT c.relispartition) OR
-                   (t.level=1 AND c.relispartition AND c.relkind='r' AND t.isleaf
-                    AND c.relam=(SELECT oid FROM pg_am WHERE amname='heap')))
-              AND 2=(SELECT count(*) FROM pg_attribute a WHERE a.attrelid=c.oid
-                     AND a.attnotnull AND NOT a.attisdropped AND NOT a.atthasmissing
-                     AND NOT a.atthasdef AND a.attgenerated='' AND a.attidentity=''
-                     AND (a.attnum,a.attname,a.atttypid) IN ((1,'id',23),(2,'value',25)))
-            ORDER BY name,t.level,c.oid
-        """,
-            (self.system, str(self.env.initial_tenant), str(self.timeline)),
+        # Read the complete trees in one snapshot. Keep unsupported members
+        # visible so a third partition cannot disappear behind a filter.
+        cur.execute(IDENTITY_SQL)
+        expected = (
+            1663,
+            self.system,
+            str(self.env.initial_tenant),
+            str(self.timeline),
+            False,
+            "on",
+            "UTF8",
+            "170005",
+            "p",
+            False,
+            False,
+            False,
+            0,
+            2,
         )
-        rows = cur.fetchall()
+        attributes: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {}
+        for row in cur.fetchall():
+            level, leaf, partition, am, heap = row[9:14]
+            if row[14:28] != expected or not (
+                (level == 0 and row[4] == "p" and not partition)
+                or (level == 1 and row[4] == "r" and partition and leaf and am == heap)
+            ):
+                raise ValueError("unsupported source or partition identity")
+            columns = attributes.setdefault(row[:9], [])
+            if row[28] is not None:
+                columns.append(row[28:])
+        for columns in attributes.values():
+            if sorted(columns) != [
+                (1, "id", 23, True, False, False, False, "", ""),
+                (2, "value", 25, True, False, False, False, "", ""),
+            ]:
+                raise ValueError("unsupported source or partition identity")
+        rows = sorted(attributes, key=lambda r: (r[0], r[4] != "p", r[2]))
         for name in ROOTS:
             tree = [r for r in rows if r[0] == name]
             if (
@@ -400,13 +522,15 @@ class Direct:
         batch: bool = False,
     ) -> Image:
         if previous:
-            self.check(previous)
+            self._check_parent(previous)
         parent = previous.cut if previous else 0
         with self._locked() as cur, ExitStack() as stack:
             if self._identity(cur) != self.identity:
                 raise ValueError("heap identity changed")
             cut, expires, anchor = self._pin(parent)
             started = time.monotonic_ns()
+            if self._planning is not None:
+                stack.enter_context(self._plan_tail())
             ports = [
                 stack.enter_context(
                     wire.connect(p.service_port.pg, self.env.initial_tenant, self.timeline, cut)

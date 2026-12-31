@@ -1084,7 +1084,7 @@ Scheduling lateness was 0.08 ms. Heap fetch and size checks took
 1.18 ms and conversion took 1.38 ms. The six connections, four WAL
 scans and SQLite work do not explain the growth across cells.
 
-1. [Direct.refresh](../../../test_runner/fixtures/ltap_direct.py#L395)
+1. [Direct.refresh](../../../test_runner/fixtures/ltap_direct.py#L517)
    validates the parent, resolves the source under lock and checks
    the new image. [Catalog.publish](../../../test_runner/fixtures/ltap_catalog.py#L74)
    validates again. Each call executes the partition and catalog
@@ -1104,7 +1104,7 @@ scans and SQLite work do not explain the growth across cells.
 
 2. [WAL ingestion](../../../pageserver/src/walingest.rs#L824)
    appends CLOG changes for transactions on the whole timeline.
-   [Direct](../../../test_runner/fixtures/ltap_direct.py#L469) deduplicates
+   [Direct](../../../test_runner/fixtures/ltap_direct.py#L592) deduplicates
    segment reads only within one refresh. The [Pageserver](../../../pageserver/src/pgdatadir_mapping.rs#L880)
    reconstructs every allocated page of the segment at the requested
    cut. The [open layer](../../../pageserver/src/tenant/storage_layer/inmemory_layer.rs#L409)
@@ -1403,3 +1403,45 @@ readback, teardown, the failed cold runs, all five completed rotations
 and the limits above. Recalculation matched the recorded results.
 The reviewer also checked the patch series against de8b218. This
 review did not rerun the remote workloads or hosted CI.
+
+### Boundary matrix
+
+Use 020ee86, the existing release testing build and PG17.5 on the
+replacement x86-64 host. Keep the original project Off path, de8b218
+scanner, frozen pre-review publisher and 020ee86 as stage control.
+No change to the default tenant, client or timing protocol.
+
+* C1. Run physical including a differential identity and rejection test.
+  Compare the prior representation, invalid partitions, columns and
+  settings. Verify four distinct identity backends per cold incremental
+  refresh. Reproduce the original deadline failure with unchanged input.
+* C2. Run service including local process takeover and a mismatched
+  registration rejection before claim. Repeat across two hosts with
+  different machine architectures. Require live scan and conversion,
+  epoch, exact row sets for both roots, stale writer rejection, pins,
+  GC and missing object status. Keep the existing site entry separate.
+* C3. After functional checks run the original service-tp and
+  LTAP_TP_PRIOR=1 service-tp on fresh clusters serially. Pair stage
+  and candidate runs, alternating the order. Use three rotations per arm, one timeline per
+  run, 2 s warmup, 10 s sampling, 10 scheduled ticks per cell, strict
+  one second each. Recompute nearest-rank P99, TPS and median changes
+  against every control with the original 20% limits. Compare matching
+  completed prefixes with the stage for process CPU, write bytes and
+  client metrics. Missing cells invalidate full comparisons. Report
+  SQLite separately as a control, with storage-tp for standalone
+  eligibility. No promotion based on a partial run.
+* C4. Check the actual hosted x64 PG17 job and original test host
+  shutdown when reachable. Separate local or self-managed reruns,
+  collection/selection checks and configuration inspection from CI.
+* Integration. Check Python formatting, lint, types, full delta and
+  teardown. Independent review must cover both changes and evidence.
+
+#### Revision 2 checks
+
+C1 requires four fresh backend PIDs matching the planned connections,
+six new connections for a cold incremental request, all closed on exit,
+unchanged pooled behavior, and a preparation failure that leaves the
+previous head and no sessions behind. DDL between planning and actual
+use must invalidate publication. A disconnected backend must fail the
+operation without replacement. Retain the serial failures and include
+the concurrent planning time in each deadline. C2–C4 retain the original matrix.
