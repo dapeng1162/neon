@@ -362,6 +362,14 @@ registration after a history change. The existing integer provider and
 the standard compute and storage paths are unchanged. See the
 [service design](rfcs/2026-12-30-ltap-service.md).
 
+The [local writer](../test_runner/regress/ltap-direct.md#serial-source-sessions)
+can opt into the same idle source session management in a serial
+scope. A fresh transaction and live source validation are required
+on every check. The [history comparisons](../test_runner/regress/ltap-service.md#source-sessions-and-history)
+exercise isolated branches and a disposable tenant with native image
+creation. The ordinary server configuration and the complete segment
+read at X are unchanged.
+
 ## Qualification boundary
 
 The [initial architecture](rfcs/2026-12-18-ltap-baseline.md) defines the

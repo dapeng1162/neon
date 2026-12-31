@@ -165,7 +165,7 @@ export POSTGRES_DISTRIB_DIR="$work/replica"
 ./scripts/ltap_phase4.py --suite replica
 ```
 
-The [driver](../scripts/ltap_phase4.py) checks 16 physical, four service, four scale and three replica cases
+The [driver](../scripts/ltap_phase4.py) checks 17 physical, four service, four scale and three replica cases
 by exact PG17 collection and JUnit results. See the [replica faults](regress/ltap-replica-faults.md)
 and [expanded tables](regress/ltap-scale.md) guides. The
 [physical case](regress/test_ltap_candidate.py) requires the testing
@@ -191,8 +191,9 @@ GC, writable Neon import and [replica SQL](regress/ltap-statement.md).
 Select it separately from the original all suite. The two-host and timing
 gates require dedicated environments.
 
-Eight physical cases cover [batch reads and source sessions](regress/ltap-direct.md),
-[heap recovery and summaries](regress/ltap-codec.md) and the
+Nine physical cases cover [batch reads and source sessions](regress/ltap-direct.md),
+[heap recovery and summaries](regress/ltap-codec.md),
+[historical CLOG reads and TP checks](regress/test_ltap_tp_history.py) and the
 [shared catalog and readers](regress/ltap-catalog.md). Run the
 separate [TP control](performance/test_ltap_storage.py) in isolation
 with the standard PG prefix and the same optional Python dependencies.

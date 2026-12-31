@@ -25,7 +25,7 @@ Each refresh still launches a decoder and reads the complete parent.
 The [SQL coordinator](ltap-statement.md) obtains its own fresh cut and
 establishes a replica snapshot before releasing the primary barrier.
 
-Only the serial worker reuses source PG sessions, an S3 HTTP client
+The serial worker reuses private source PG sessions, an S3 HTTP client
 and one HTTP session per Pageserver, Safekeeper and storage controller
 across requests. Each request still checks placement, source history
 and leases. Pageserver HTTP clients retain their default 503 and connect
@@ -178,3 +178,66 @@ new objects. DELETE includes collection in every enabled service tick.
 The startup probe is excluded. Backlog is WAL flush distance from X,
 including writes on an unrelated table. Use service-tp.json to recompute
 per-cell TPS and nearest-rank P99 and statement.json for SQL timing.
+
+### Source sessions and history
+
+Run each [TP comparison](../performance/test_ltap_service_tp.py) on a
+fresh disposable cluster. Keep complete results from each invocation
+separate. The original `service-tp` uses four independent WAL scans
+and cold source connections for SQLite. The following additional
+experiments keep the same scanners, checks and deadlines.
+
+```sh
+./scripts/ltap_phase4.py --suite service-tp-reuse
+./scripts/ltap_phase4.py --suite service-tp-isolated
+./scripts/ltap_phase4.py --suite service-tp-images
+```
+
+* `reuse` labels the four-scan control `pooled`. One private source
+  session scope spans bootstrap and all ten updates of that cell.
+  The two idle backend PIDs must match before and after measurement.
+* `isolated` branches each cell from the same main timeline cut after
+  setup. It checks the ancestor on both shards and the new timeline
+  on the endpoint. Each of three rounds includes Off, cold SQLite,
+  Service and pooled SQLite. Compare Service to all three controls
+  and pooled SQLite to cold SQLite. This comparison isolates history
+  accumulated by prior cells. Keep the shared timeline runs to show
+  cumulative pressure.
+* `images` uses cold SQLite on one shared timeline. The opt-in native
+  checkpoint and compaction settings cover all cells of the tenant.
+  The [history check](../performance/ltap_tp_history.py) verifies the
+  effective settings on each shard. Before each cell it takes the layer
+  map on shard zero. A qualifying CLOG image covers block zero of segment
+  zero and has to be newer than the first measured snapshot and no later
+  than the read. This demonstrates availability. The server can choose
+  any legal reconstruction path. The test rechecks the first segment
+  byte for byte at its original leased cut after the rotation.
+  See the [repair matrix](../../docs/features/ltap-storage/VERIFICATION.md#refresh-repair-matrix)
+  for eligibility checks and costs.
+
+For the extra pre-review arm, use a separate working copy and place the
+frozen pre-review `ltap_service.py` in `test_runner/fixtures/pre_review.py`.
+Supply the source with SHA-256
+`df1ee8b79bf91a90ed55ddf5b7cb76c14d674a7bed68f513e7897a8a75ca165e`.
+The driver checks the digest before importing it. Both the parent and
+spawned publisher must be able to import this module. For example, use
+`LTAP_TP_PRIOR=1 ./scripts/ltap_phase4.py --suite service-tp-reuse`
+for the twelve-cell rotation. The same switch works for the cold and
+image profiles. The isolated rotation already uses four arms and
+rejects the switch.
+
+Inspect each cell's profile, mode, timeline and `direct_backends` in
+`service-tp.json`. Each `scheduled_us` sample runs from the scheduled
+tick start through the final checks, including any scheduling delay.
+The driver checks a strict one-second deadline before the next tick.
+For enabled cells the costs also record cut, XID anchor and original
+lease expiry. A partial rotation cannot qualify a complete comparison.
+
+The shared-timeline profiles report Pageserver process CPU seconds
+and Linux write bytes since the preceding sample across both shards,
+including cell setup, teardown and background work. Image bytes refer
+to the shard-zero image inventory before the cell. These counters do
+not measure device amplification or total cluster cost. The physical
+suite separately [forces an image](test_ltap_tp_history.py) in a test
+tenant and verifies both sides of its boundary. Performance runs rely
+on background maintenance alone.

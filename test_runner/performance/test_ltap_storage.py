@@ -8,6 +8,7 @@ import os
 import statistics
 import time
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
 from multiprocessing import get_context
 from typing import TYPE_CHECKING, Any
 
@@ -47,7 +48,13 @@ def _client(dsn: str, ready: Connection) -> tuple[int, list[int]]:
 
 
 def _cell(
-    primary: Endpoint, path: Path, enabled: bool, publisher: Service | None = None
+    primary: Endpoint,
+    path: Path,
+    enabled: bool,
+    publisher: Service | None = None,
+    *,
+    branch: str = "main",
+    pooled: bool = False,
 ) -> dict[str, Any]:
     from fixtures.ltap_catalog import Catalog
     from fixtures.ltap_direct import Direct, seed
@@ -55,12 +62,19 @@ def _cell(
     if publisher is None:
         seed(primary)
     primary.safe_psql("CREATE TABLE tp(v bigint NOT NULL); INSERT INTO tp VALUES (0)")
-    if publisher is None:
-        worker = Direct(primary)
-        catalog = Catalog(path, worker.source)
-        epoch = catalog.claim()
-        catalog.refresh(worker, epoch)
-    costs = []
+    costs: list[dict[str, Any]] = []
+    scheduled_us: list[int] = []
+    backends: list[int] = []
+
+    def sessions() -> list[int]:
+        return [
+            pid
+            for (pid,) in primary.safe_psql(f"""
+            SELECT pid FROM pg_stat_activity
+            WHERE application_name='ltap-direct-{os.getpid()}' AND state='idle'
+              AND xact_start IS NULL ORDER BY pid
+        """)
+        ]
 
     def advance(start: float) -> None:
         with primary.cursor() as writer:
@@ -70,6 +84,7 @@ def _cell(
                 if enabled:
                     if publisher is None:
                         image, writes = catalog.refresh(worker, epoch)
+                        assert image.stats["wal_scans"] == 4
                         metrics: dict[str, Any] = dict(puts=writes.objects, put_bytes=writes.size)
                     else:
                         store = publisher.catalog
@@ -89,26 +104,53 @@ def _cell(
                         dict(
                             image.stats,
                             **metrics,
+                            cut=image.cut,
+                            anchor=image.anchor,
+                            expires_us=image.expires_us,
                             published_backlog_bytes=gap,
                         )
                     )
-                assert time.monotonic() < start + tick + 1, "missed refresh deadline"
+                # Include scheduling delay, validation, publication, and final checks.
+                elapsed = time.monotonic() - (start + tick)
+                scheduled_us.append(int(elapsed * 1e6))
+                if enabled:
+                    costs[-1]["scheduled_us"] = scheduled_us[-1]
+                assert time.monotonic() < start + tick + 1, (
+                    f"missed refresh deadline at tick {tick}, scheduled_us={scheduled_us}, "
+                    f"last={costs[-1:]}"
+                )
 
     ctx = get_context("spawn")
-    receive, send = ctx.Pipe(duplex=False)
-    with receive, send, ProcessPoolExecutor(max_workers=1, mp_context=ctx) as pool:
-        job = pool.submit(_client, primary.connstr(), send)
-        assert receive.poll(15)
-        advance(receive.recv())
-        total, samples = job.result(timeout=15)
+    with ExitStack() as resources:
+        if publisher is None:
+            worker = Direct(primary, branch)
+            if pooled:
+                worker = resources.enter_context(worker.sessions())
+            catalog = Catalog(path, worker.source)
+            epoch = catalog.claim()
+            catalog.refresh(worker, epoch)
+            if pooled:
+                backends = sessions()
+                assert len(backends) == 2
+        receive, send = ctx.Pipe(duplex=False)
+        with receive, send, ProcessPoolExecutor(max_workers=1, mp_context=ctx) as pool:
+            job = pool.submit(_client, primary.connstr(), send)
+            assert receive.poll(15)
+            advance(receive.recv())
+            total, samples = job.result(timeout=15)
+        if pooled:
+            assert sessions() == backends
     assert primary.safe_psql_scalar("SELECT v FROM tp") == total
     primary.safe_psql("DROP TABLE tp,items,peer")
     assert len(costs) == (10 if enabled else 0) and samples
+    assert len(scheduled_us) == 10 and max(scheduled_us) < 1_000_000
     return dict(
         enabled=enabled,
         tps=len(samples) / 10,
         p99_us=sorted(samples)[math.ceil(0.99 * len(samples)) - 1],
         samples_us=samples,
+        scheduled_us=scheduled_us,
+        direct_backends=backends,
         costs=costs,
     )
 

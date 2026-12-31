@@ -37,6 +37,7 @@ PHYSICAL = {
         "test_ltap_direct_failures",
         "test_ltap_direct_sessions",
     ),
+    "test_runner/regress/test_ltap_tp_history.py": ("test_ltap_tp_history",),
     "test_runner/regress/test_ltap_catalog.py": (
         "test_ltap_catalog",
         "test_ltap_consumers",
@@ -66,6 +67,9 @@ def main() -> None:
             "storage-tp",
             "service",
             "service-tp",
+            "service-tp-reuse",
+            "service-tp-isolated",
+            "service-tp-images",
             "site",
             "statement-perf",
             "all",
@@ -73,6 +77,9 @@ def main() -> None:
         default="all",
     )
     args = parser.parse_args()
+    if args.suite.startswith("service-tp"):
+        os.environ["LTAP_TP_PROFILE"] = args.suite.partition("service-tp-")[2] or "cold"
+        args.suite = "service-tp"
     if args.suite == "site":
         if not os.getenv("LTAP_SITE_DSN") or not os.getenv("LTAP_SITE_S3"):
             parser.error("provide a new site database and a dedicated persistent object server")

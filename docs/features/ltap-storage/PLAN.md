@@ -112,3 +112,25 @@ discarding validation, changing the controls or reading a different
 snapshot. Repeat both protocols with the same gates.
 Keep the earlier host's cleanup status separate. No new product
 changes, commits or pushes are part of this validation.
+
+## Refresh deadline repair
+
+USER LOCKED. Design, implement and test the repair on the replacement
+host. Exclude P2. Preserve local edits and do not commit or push.
+Baseline de8b218 plus the reviewed tree in the December 31 verification
+record. [Refresh design](../../rfcs/2026-12-31-ltap-refresh.md) ACCEPTED after independent review.
+Reassess if reuse changes validation, history, fencing or recovery.
+
+| Work | Owner | State |
+| --- | --- | --- |
+| R1 Shared source sessions, Direct and CI failure regression | Session worker | DONE |
+| R2 Paired and shared history comparisons using R1 | TP worker | DONE |
+| R3 Native image policy experiment | Lead and TP worker | DONE |
+| R4 Remote integration and independent review | Lead and verifier | DONE (scoped checks) |
+
+[Refresh results](VERIFICATION.md#refresh-repair-results-on-the-replacement-host)
+cover the explicit profiles. B5 and H4 still require the original
+cold comparison. Neither the one-second deadline nor the 20% limits
+were relaxed. The default cold runs still time out and the image
+policy adds substantial background writes. Keep both optimizations
+opt-in. Hosted CI and converter migration remain unverified.

@@ -587,6 +587,16 @@ class Service:
         self._closed = True
 
 
+# Only the opt-in TP history experiment changes the disposable tenant.
+IMAGE_SETTINGS = {
+    "checkpoint_distance": 2 * 1024 * 1024,
+    "compaction_threshold": 2,
+    "compaction_period": "1s",
+    "image_creation_threshold": 1,
+    "image_layer_creation_check_threshold": 0,
+}
+
+
 @contextmanager
 def service_env(
     builder: NeonEnvBuilder,
@@ -596,13 +606,14 @@ def service_env(
     *,
     count: int = 16,
     unsharded: bool = False,
+    images: bool = False,
 ) -> Iterator[tuple[Endpoint, Service]]:
     builder.num_pageservers = 1 if unsharded else 2
     builder.safekeepers_enable_fsync = True
     env = builder.init_start(
         initial_tenant_shard_count=None if unsharded else 2,
         initial_tenant_shard_stripe_size=None if unsharded else 1,
-        initial_tenant_conf={"lsn_lease_length": "5m"},
+        initial_tenant_conf={"lsn_lease_length": "5m", **(IMAGE_SETTINGS if images else {})},
     )
     primary = env.endpoints.create_start("main", config_lines=["fsync=on", "synchronous_commit=on"])
     seed(primary, count)

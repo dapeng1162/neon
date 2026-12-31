@@ -1084,7 +1084,7 @@ Scheduling lateness was 0.08 ms. Heap fetch and size checks took
 1.18 ms and conversion took 1.38 ms. The six connections, four WAL
 scans and SQLite work do not explain the growth across cells.
 
-1. [Direct.refresh](../../../test_runner/fixtures/ltap_direct.py#L372)
+1. [Direct.refresh](../../../test_runner/fixtures/ltap_direct.py#L395)
    validates the parent, resolves the source under lock and checks
    the new image. [Catalog.publish](../../../test_runner/fixtures/ltap_catalog.py#L74)
    validates again. Each call executes the partition and catalog
@@ -1093,7 +1093,7 @@ scans and SQLite work do not explain the growth across cells.
    104.68 ms on this same query. The two Pageservers counted 77, 77
    and 73 page requests during those intervals. These counters are
    server-wide. The first query on a
-   [reusable session](../../../test_runner/fixtures/ltap_service.py#L393)
+   [reusable session](../../../test_runner/fixtures/ltap_sessions.py#L21)
    cost 99.38 ms with 73 reads. Repeating the same locks and query
    in two new transactions on that backend took 1.23 and 1.00 ms
    with zero page reads. All six results matched the registration.
@@ -1104,7 +1104,7 @@ scans and SQLite work do not explain the growth across cells.
 
 2. [WAL ingestion](../../../pageserver/src/walingest.rs#L824)
    appends CLOG changes for transactions on the whole timeline.
-   [Direct](../../../test_runner/fixtures/ltap_direct.py#L429) deduplicates
+   [Direct](../../../test_runner/fixtures/ltap_direct.py#L469) deduplicates
    segment reads only within one refresh. The [Pageserver](../../../pageserver/src/pgdatadir_mapping.rs#L880)
    reconstructs every allocated page of the segment at the requested
    cut. The [open layer](../../../pageserver/src/tenant/storage_layer/inmemory_layer.rs#L409)
@@ -1180,3 +1180,226 @@ Independent review recomputed the original timing windows, both
 instrumented runs and the paired controls from the saved evidence.
 The reviewer checked the driver and probe digests and the shutdown
 record. The TP acceptance decision remains unchanged.
+
+### Refresh repair matrix
+
+Before implementation, freeze the reviewed 54-file overlay aa2f23ba,
+the prior control 725564dd, scanner pair and public binaries above.
+Use the same host and release configuration. Keep the earlier failures.
+All profiles require the original one-second deadlines, ten refreshes
+per enabled cell and the original 20% median TPS and P99 limits.
+
+* R1. Include the new source session test in the mandatory physical
+  suite. Check stable idle backend identities, nested independence,
+  unchanged validations, loss of a connection, unchanged head on
+  failure, resume and DDL rejection. Run the resident service suite too.
+* R2. Keep the original cold run and separately label the pooled
+  four-scan comparison. Run the original nine and extended twelve
+  cell orders with the repaired writer, plus three rotating rounds on
+  independent branches with both SQLite variants. Verify per-cell
+  cut, scan counts, deadlines, TPS and nearest-rank P99 from samples.
+* R3. Run the cold writer with opt-in native image settings under
+  the same shared history. Start with 2 MiB checkpoint distance,
+  compaction threshold 2, period 1 s, image creation threshold 1 and
+  image check threshold 0. Require a new image covering the CLOG key
+  before a measured read, record layer size, CPU, writes and latency.
+  Compare to the unchanged default configuration separately. Exercise
+  a leased historical cut across image creation. Do not infer a cost
+  bound for a long-lived tenant from these short experiments.
+* R4. Check collection, JUnit, exits, manifests, teardown, Python
+  checks, documentation and independent review. CI runs the functional
+  cases with the existing physical and service gates. Performance
+  requires an idle machine and both scanner builds.
+
+### Refresh repair results on the replacement host
+
+Use the [refresh design](../../rfcs/2026-12-31-ltap-refresh.md) and
+[driver instructions](../../../test_runner/regress/ltap-service.md#source-sessions-and-history).
+Keep the release binaries, scanner pair and 54-file input listed in
+[the build record](#on-host-build-and-selection). Apply the nine-file
+repair overlay (manifest SHA-256
+`40439402ea79a44c8d204604a3e0802bff054a717ef549d1f7ce7e0ad3463f6e`).
+The final overlay
+`2dd7117f63f6173b6f644d26cf72ad93fbefd2e1c92c8a49a705f385ae87058c`
+adds the physical history test and registers it in the physical suite.
+The measurement code is identical between the two overlays. Use the
+frozen pre-review publisher only in the extended shared comparisons.
+Keep every run separate and serialize test processes on the host.
+
+#### Reproduction
+
+* With only the new test added to the old reader, r31red failed on
+  missing Direct.sessions. The identical node passed in r31green
+  (7.570 s). This checks the new API. The load runs test the deadline.
+* Unmodified service-tp (r31cold, ltap-t1jv5ak4) exited 1 after
+  163.216 s. Only eight cells and 148,316 client samples were complete.
+  Tick 2 of the last cold SQLite cell missed its deadline by 267.47 ms.
+* Final service-tp with counters and default tenant settings
+  (r31metrics9, ltap-uscznyyi) also exited 1 in 164.232 s. Eight
+  cells and 148,015 samples completed. In cell nine, tick 0 took
+  1,003,837 µs before the deadline assertion. Keep the original
+  comparison open even when an opt-in profile passes.
+* The extended cold comparison on the final tree (r31metrics12,
+  ltap-vlx4w6pn, 210.320 s, exit 1) retained 202,688 samples across
+  eleven complete cells. Tick 0 of the last SQLite cell took 1,183,749 µs.
+  Neither partial comparison qualifies for the median gate.
+
+#### Completed TP comparisons
+
+Each row below is a separate fresh cluster and one passing JUnit case
+with exit 0. Run IDs are the keys in the evidence archive. The two
+pool runs use the repaired four-scan writer on the default tenant.
+The two image runs retain cold SQLite and change the disposable
+tenant policy. The isolated run uses twelve distinct timelines from
+the same main cut 22353544, checked on both shards. Every enabled cell
+completed all ten ticks within one second each, including all checks.
+
+| Run | Test directory | Seconds | Cells | Client samples |
+| --- | --- | ---: | ---: | ---: |
+| r31pool9 | ltap-_gfsuvbz | 163.227 | 9 | 162,914 |
+| r31pool12 | ltap-l0ihi1pp | 209.270 | 12 | 223,132 |
+| r31iso | ltap-mfpy4j05 | 201.272 | 12 | 212,918 |
+| r31im9 | ltap-ytvcv083 | 160.298 | 9 | 162,536 |
+| r31im12 | ltap-_ly37ryk | 200.273 | 12 | 217,330 |
+
+For each cell use sample count divided by ten seconds and nearest
+rank P99 of client latencies. Report the three-cell median and range.
+Tick columns show median and maximum elapsed time from scheduled start
+through final validation over 30 ticks per enabled arm. Inspect
+`service-tp.json` in each run for the original order, raw samples,
+cuts and counters. Pooled and cold SQLite both perform four scans.
+Service and prior use one with zero reread bytes and collect garbage
+on every tick.
+
+| Run | Arm | TPS | P99 µs | Tick ms |
+| --- | --- | ---: | ---: | ---: |
+| r31pool9 | off | 1843.3 (1830.5–1877.0) | 1131 (1108–1154) | — |
+| r31pool9 | pooled | 1750.8 (1749.3–1845.9) | 1392 (1265–1405) | 233.17 / 449.50 |
+| r31pool9 | service | 1782.0 (1780.5–1832.1) | 1209 (1174–1369) | 290.69 / 433.44 |
+| r31pool12 | off | 1884.1 (1835.5–1980.5) | 1076 (1043–1184) | — |
+| r31pool12 | pooled | 1827.9 (1765.8–1900.2) | 1316 (1182–1418) | 256.81 / 547.90 |
+| r31pool12 | service | 1853.5 (1818.3–1904.1) | 1120 (1113–1216) | 355.92 / 505.16 |
+| r31pool12 | prior | 1870.0 (1794.0–1879.3) | 1103 (1099–1268) | 335.62 / 557.23 |
+| r31iso | off | 1837.6 (1747.4–1837.9) | 1173 (1139–1319) | — |
+| r31iso | sqlite | 1711.9 (1671.6–1784.3) | 1526 (1314–1565) | 371.70 / 402.36 |
+| r31iso | service | 1793.1 (1776.2–1832.8) | 1258 (1151–1304) | 136.45 / 209.55 |
+| r31iso | pooled | 1764.9 (1756.3–1777.8) | 1407 (1329–1434) | 117.07 / 134.31 |
+| r31im9 | off | 1832.6 (1812.9–1911.4) | 1141 (1116–1141) | — |
+| r31im9 | sqlite | 1809.1 (1749.8–1815.0) | 1315 (1313–1320) | 408.19 / 506.96 |
+| r31im9 | service | 1776.0 (1752.4–1794.4) | 1229 (1222–1343) | 150.06 / 250.52 |
+| r31im12 | off | 1848.3 (1814.9–1873.8) | 1134 (1126–1210) | — |
+| r31im12 | sqlite | 1760.6 (1730.9–1766.3) | 1342 (1331–1374) | 436.10 / 529.28 |
+| r31im12 | service | 1799.3 (1792.0–1856.6) | 1198 (1130–1263) | 149.61 / 272.97 |
+| r31im12 | prior | 1822.4 (1811.1–1856.8) | 1184 (1154–1187) | 149.38 / 160.83 |
+
+Percentage changes below compare Service to each control. Positive
+TPS and negative P99 indicate improvement. Every required median
+comparison passed the original 20% bound.
+
+| Run | Off TPS / P99 | Four scans TPS / P99 | Prior TPS / P99 |
+| --- | ---: | ---: | ---: |
+| r31pool9 | −3.33 / +6.90 | +1.78 / −13.15 | — |
+| r31pool12 | −1.62 / +4.09 | +1.40 / −14.89 | −0.88 / +1.54 |
+| r31iso | −2.42 / +7.25 | +4.74 / −17.56 cold, +1.60 / −10.59 pooled | — |
+| r31im9 | −3.09 / +7.71 | −1.83 / −6.54 | — |
+| r31im12 | −2.65 / +5.64 | +2.20 / −10.73 | −1.27 / +1.18 |
+
+On the isolated branches, pooled versus cold SQLite improved TPS
+by 3.10% and P99 by 7.80%. Median scheduled refresh time fell 68.50%
+and maximum time fell 66.62%. Both idle source PIDs survived each
+pooled cell. This supports backend reuse with identical validations.
+The rise from 160.28 to 547.90 ms in pooled cell maxima between
+the first and last SQLite cells of r31pool12 also shows that history
+still matters. These short runs establish no steady-state bound.
+
+SQLite remains a control. Its P99 relative to Off was +23.08% and
++22.30% for shared pooled runs, +30.09% cold and +19.95% pooled on
+isolated branches. The pooled writer alone therefore cannot claim a
+20% P99 bound against Off across these workloads. The experiments
+separate repeated catalog access from accumulated history. They do
+not isolate each source of client latency variation.
+
+#### Image coverage and costs
+
+A new image covered the segment-zero block-zero key before 40 of
+60 measured refreshes in r31im9 and 70 of 90 in r31im12. Each run
+re-read the original segment at the same leased cut and checked all
+bytes. The server's exact choice of layer per request is unknown.
+The independent physical regression also verified rejection of a
+missing image and compared both snapshots with static PostgreSQL.
+Only that functional regression forced maintenance.
+
+Use only the common complete prefix of each cold rotation to compare
+resources. These diagnostics include both Pageserver processes,
+cell setup, teardown and background work between samples. The layer
+inventory covers shard zero before each included cell. Differences
+in TPS change the number of transactions. Process write bytes are
+Linux counters, not device write amplification.
+
+| Pair and cells | CPU seconds, default → images | Write bytes, default → images | Peak image bytes, default → images |
+| --- | ---: | ---: | ---: |
+| r31metrics9 / r31im9, 1–8 | 44.95 → 42.69 (−5.03%) | 25,124,864 → 177,307,648 (+605.71%) | 0 → 7,684,096 |
+| r31metrics12 / r31im12, 1–11 | 62.94 → 58.41 (−7.20%) | 34,553,856 → 234,954,752 (+579.97%) | 0 → 11,558,912 |
+
+The tenant settings move work into checkpointing, layer creation
+and background compaction. Write volume rose far beyond 20%.
+This rules out promoting this policy as a general repair. CPU time
+and image availability alone do not establish the net cost of a
+production policy. Default tenant settings remain unchanged.
+
+#### Functional checks and disposition
+
+Use `./scripts/ltap_phase4.py --suite physical` and
+`./scripts/ltap_phase4.py --suite service`. All collected cases
+matched JUnit with no failures, skips or retries. Both new tests
+ran through the mandatory physical entry point. The release Linux
+x64 CI job uses these same entry points. Hosted CI remains unverified.
+
+| Platform | Suite | Run | Passed | JUnit seconds |
+| --- | --- | --- | ---: | ---: |
+| x86-64 | physical | ltap-12p49grb | 17/17 | 146.891 |
+| x86-64 | service | ltap-r95gbws3 | 4/4 | 156.765 |
+| ARM64 | physical | ltap-a_vhq6jc | 17/17 | 145.614 |
+| ARM64 | service | ltap-qdxo_4pv | 4/4 | 144.006 |
+
+ARM64 service ran before the additional physical node was registered.
+The earlier ARM64 physical run (16/16) and the direct invocations of
+the two new cases count separately. No test totals combine runs.
+
+`poetry run ruff format --check .` and `poetry run ruff check .`
+passed. In the development tree `poetry run mypy .` stopped on
+duplicate csn_horizon modules in pre-existing ignored test outputs.
+The same check passed on a clean inventory of the source files
+(375 checked), as did targeted checking of the nine modified Python
+modules in the initial repair overlay.
+
+The final split-host site run ltap-546p4qwe passed 1/1 in 33.610 s.
+The first SSH control socket failed before launch. After relocating
+the socket, the S3 preflight PUT failed with HTTP 500 during volume
+allocation. That cluster stopped before pytest. A fresh cluster passed
+the PUT, GET, DELETE and 404 preflight. The ARM64 driver and the peer
+using the replacement x86-64 host exited 0. The peer pinned cut
+22290632, verified eight groups and released the pin. At epoch 3 the
+head was 22291304. Only one manifest survived, with zero pins.
+The peer and an additional GET confirmed HTTP 404 for the retired key.
+Both converters remained on ARM64. The test establishes no converter
+migration guarantee.
+
+After shutdown the SSH tunnel ports were closed. The replacement host
+had no test listeners or processes. The 54-file base overlay, both
+repair manifests, frozen publisher and scanner digests, and public
+server binary digests matched the inputs. The earlier host's shutdown
+remains unverified. The patch series applied and reversed on de8b218
+and matched all 55 scoped files. No commits or production configuration
+changes were made.
+
+Accept the scoped session repair and the two opt-in experiments.
+Keep the original default cold gate open. P2 was excluded. None of
+these results qualify the service for production.
+
+Independent review of the scoped implementation and downloaded
+evidence confirmed the mandatory sets on both architectures, site
+readback, teardown, the failed cold runs, all five completed rotations
+and the limits above. Recalculation matched the recorded results.
+The reviewer also checked the patch series against de8b218. This
+review did not rerun the remote workloads or hosted CI.
