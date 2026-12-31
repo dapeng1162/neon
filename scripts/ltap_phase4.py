@@ -24,13 +24,37 @@ SCALE = {
         "test_ltap_scale_maintenance",
     )
 }
-PHYSICAL = {"test_runner/regress/test_ltap_candidate.py": ("test_ltap_candidate_recovery",)}
+PHYSICAL = {
+    "test_runner/regress/test_ltap_codec.py": ("test_ltap_codec", "test_ltap_summaries"),
+    "test_runner/regress/test_ltap_direct.py": ("test_ltap_direct", "test_ltap_direct_failures"),
+    "test_runner/regress/test_ltap_catalog.py": (
+        "test_ltap_catalog",
+        "test_ltap_consumers",
+        "test_ltap_branch",
+    ),
+    "test_runner/regress/test_ltap_candidate.py": ("test_ltap_candidate_recovery",),
+    "test_runner/regress/test_ltap_cut.py": ("test_ltap_cut",),
+    "test_runner/regress/test_ltap_fusion.py": (
+        "test_ltap_fusion_ab",
+        "test_ltap_fusion_ba",
+        "test_ltap_fusion_changes",
+        "test_ltap_fusion_lag",
+        "test_ltap_fusion_failures",
+    ),
+    "test_runner/regress/test_ltap_mvcc.py": ("test_ltap_mvcc",),
+}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("replica", "scale", "physical", "all"), default="all")
+    parser.add_argument(
+        "--suite", choices=("replica", "scale", "physical", "storage-tp", "all"), default="all"
+    )
     args = parser.parse_args()
+    if args.suite == "storage-tp":
+        os.environ["LTAP_STORAGE_TP"] = "1"
+        run_cases({"test_runner/performance/test_ltap_storage.py": ("test_ltap_storage_tp",)})
+        return
     root = Path(os.getenv("TEST_OUTPUT", "test_output")).resolve()
     replica = args.suite in ("replica", "all")
     if replica:

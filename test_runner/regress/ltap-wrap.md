@@ -37,7 +37,8 @@ can round up to the next 1024 boundary in the same epoch. The three
 3. The earlier writer committing without another heap change. The old page
    must still be selected and the pending set must become empty.
 
-At each cut the test checks the static PG full scan against expected rows,
+At each cut the test checks the [raw tuple selection](ltap-mvcc.md)
+and static PG full scan against expected rows,
 reloads publication state and opens a fresh native DuckDB client to verify
 the exact snapshot and ordered rows. The publication stays inside the
 existing unambiguous registration window. A successful crossing supplies

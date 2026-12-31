@@ -163,7 +163,7 @@ export POSTGRES_DISTRIB_DIR="$work/replica"
 ./scripts/ltap_phase4.py --suite replica
 ```
 
-The [driver](../scripts/ltap_phase4.py) checks the eight required cases
+The [driver](../scripts/ltap_phase4.py) checks 15 physical, four scale and three replica cases
 by exact PG17 collection and JUnit results. See the [replica faults](regress/ltap-replica-faults.md)
 and [expanded tables](regress/ltap-scale.md) guides. The
 [physical case](regress/test_ltap_candidate.py) requires the testing
@@ -174,6 +174,28 @@ Keep both generations until readers drain. Each of three source changes
 is timed until an independent DuckDB read matches the snapshot ID,
 the expected rows and the static PG oracle. Inspect `visibility.json`
 even after a failure. See the [operating boundaries](../docs/ltap.md#phase-four-qualification).
+
+The physical suite also runs the [two-shard read barrier](regress/test_ltap_cut.py),
+[five two-table reads](regress/ltap-fusion.md) and the
+[Static visibility comparison](regress/ltap-mvcc.md). Run its separate
+epoch-crossing control with the [wrap prefix](regress/ltap-wrap.md).
+The [consistency matrix](../docs/features/ltap-consistency/VERIFICATION.md)
+lists the mandatory results.
+
+Seven physical cases cover [batch reads](regress/ltap-direct.md),
+[heap recovery and summaries](regress/ltap-codec.md) and the
+[shared catalog and readers](regress/ltap-catalog.md). Run the
+separate [TP control](performance/test_ltap_storage.py) in isolation
+with the standard PG prefix and the same optional Python dependencies.
+
+```sh
+POSTGRES_DISTRIB_DIR="$PWD/pg_install" PYTHONPATH="$work/python" \
+  ./scripts/ltap_phase4.py --suite storage-tp
+```
+
+Keep `storage-tp.json` under the test output directory. The
+[protocol and results](../docs/features/ltap-storage/VERIFICATION.md)
+define the comparison and its limits.
 
 For the full performance gates, use separate checkouts of `b3df668` and
 `d515443` with their pinned submodules. Run the release testing build

@@ -307,6 +307,43 @@ sessions to a standard replica after checking its replay position.
 Discard the private installation only after its processes exit.
 No PG data conversion or WAL migration is required.
 
+## Consistency experiments
+
+The [two-table reader](../test_runner/regress/ltap-fusion.md) holds the
+published files fixed and uses one exact Static read point for both heaps.
+It checks whether a synchronous primary fence, physical WAL and pending
+groups can cover commits missing from ordinary Iceberg snapshots. The
+[shard test](../test_runner/regress/test_ltap_cut.py) separately pauses
+one of two Pageservers before a commit. It rejects a read while that
+shard is behind the acknowledged flush position, then leases the minimum
+complete position on both shards and verifies the transfer on Static PG.
+Fusion remains limited to a single shard.
+
+The [visibility probe](../test_runner/regress/ltap-mvcc.md) independently
+selects physical versions on immutable images. It still uses PG for
+MultiXact members, TOAST and catalog access. These opt-in tests leave the
+replica SQL path and ordinary Iceberg reads unchanged.
+See the [design](rfcs/2026-12-30-ltap-consistency.md) and
+[verification matrix](features/ltap-consistency/VERIFICATION.md).
+
+## Storage experiments
+
+The [direct reader](../test_runner/regress/ltap-direct.md) fences two
+partitioned tables on a PG17 writer, reads the sharded heap and CLOG
+through pagestream v3 and converts changed and pending blocks in parallel.
+It uses [physical Parquet](../test_runner/regress/ltap-codec.md) for a
+reversible representation and Arrow for the selected visible versions.
+The [local catalog](../test_runner/regress/ltap-catalog.md) publishes
+both tables atomically and protects readers during collection. One
+explicit report and one independent analysis share a fresh cut.
+
+The initial clients are isolated. Static PG supplies differential results,
+and two offline PG clones test reconstruction and WAL replay. Native
+storage remains required. No standard Pageserver, replica hook or Iceberg
+reader consumes this private catalog. See the
+[design](rfcs/2026-12-30-ltap-storage.md) and
+[acceptance matrix](features/ltap-storage/VERIFICATION.md).
+
 ## Qualification boundary
 
 The [initial architecture](rfcs/2026-12-18-ltap-baseline.md) defines the

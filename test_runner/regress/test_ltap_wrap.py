@@ -10,6 +10,7 @@ import pytest
 from fixtures import ltap_source as incremental
 from fixtures.log_helper import log
 from fixtures.ltap_incremental import Publication, advance, register
+from fixtures.ltap_mvcc import compare_at
 from fixtures.ltap_open_reader import native_reader
 from fixtures.utils import query_scalar, wait_until
 
@@ -61,7 +62,9 @@ def _approach_wrap(cur: cursor) -> None:
 
 
 def test_ltap_wrap(neon_env_builder: NeonEnvBuilder, target: tuple[Catalog, Publisher]) -> None:
-    env = neon_env_builder.init_start(initial_tenant_conf={"lsn_lease_length": "5m"})
+    env = neon_env_builder.init_start(
+        initial_tenant_conf={"lsn_lease_length": "5m", "lazy_slru_download": False}
+    )
     primary = env.endpoints.create_start(
         "main",
         config_lines=[
@@ -76,6 +79,7 @@ def test_ltap_wrap(neon_env_builder: NeonEnvBuilder, target: tuple[Catalog, Publ
     catalog, unbound = target
     with primary.cursor() as cur, primary.cursor(autocommit=False) as slow:
         _approach_wrap(cur)
+        cur.execute("CREATE EXTENSION pageinspect")
         cur.execute("""CREATE TABLE public.items (id integer PRIMARY KEY, value text NOT NULL)
             WITH (fillfactor=65,autovacuum_enabled=false);
             INSERT INTO public.items SELECT g,repeat('x',150) FROM generate_series(1,1500) g""")
@@ -91,11 +95,16 @@ def test_ltap_wrap(neon_env_builder: NeonEnvBuilder, target: tuple[Catalog, Publ
         writer = replace(unbound, source=reg.source)
         rows = [(i, "x" * 150) for i in range(1, 1501)]
 
-        def check() -> Publication:
+        def check(*, committed: bool = False) -> Publication:
             incremental._wait(env, primary)
             result = advance(env, reg, replace(writer), verify=True)
             assert result and result.oracle == rows
             assert writer.load() == result.state
+            probe = compare_at(env, result.state.lsn, rows)
+            assert probe.anchor == result.state.anchor
+            assert probe.statuses[int(low)] == int(committed)
+            if probe.anchor > WRAP:
+                assert probe.statuses[int(high) % WRAP] == 1
             log.info(
                 "Static cut %s, anchor %s, changes %s",
                 result.state.lsn,
@@ -134,7 +143,7 @@ def test_ltap_wrap(neon_env_builder: NeonEnvBuilder, target: tuple[Catalog, Publ
 
         slow.connection.commit()
         rows[0] = (1, "prior")
-        final = check()
+        final = check(committed=True)
         assert final.state.anchor >= second.state.anchor and not final.state.pending
         assert first.state.lsn < second.state.lsn < final.state.lsn
         assert (

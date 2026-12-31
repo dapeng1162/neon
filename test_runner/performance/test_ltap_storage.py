@@ -1,0 +1,123 @@
+"""Serial on/off TP control with one sharded hot-page refresh per second."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import statistics
+import time
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from fixtures.common_types import Lsn
+from fixtures.log_helper import log
+
+if TYPE_CHECKING:
+    from multiprocessing.connection import Connection
+    from pathlib import Path
+
+    from fixtures.neon_fixtures import Endpoint, NeonEnvBuilder
+
+pytestmark = pytest.mark.skipif(os.getenv("LTAP_STORAGE_TP") != "1", reason="storage TP comparison")
+
+
+def _client(dsn: str, ready: Connection) -> tuple[int, list[int]]:
+    # Keep measurement independent of Arrow conversion and Python's GIL.
+    from contextlib import closing
+
+    import psycopg2
+
+    with closing(psycopg2.connect(dsn)) as db, db.cursor() as client:
+        db.autocommit = True
+        start = time.monotonic() + 2
+        ready.send(start)
+        samples = []
+        total = 0
+        while (begin := time.monotonic()) < start + 10:
+            client.execute("UPDATE tp SET v=v+1")
+            end = time.monotonic()
+            total += 1
+            if begin >= start:
+                samples.append(round((end - begin) * 1e6))
+        return total, samples
+
+
+def _cell(primary: Endpoint, path: Path, enabled: bool) -> dict[str, Any]:
+    from fixtures.ltap_catalog import Catalog
+    from fixtures.ltap_direct import Direct, seed
+
+    seed(primary)
+    primary.safe_psql("CREATE TABLE tp(v bigint NOT NULL); INSERT INTO tp VALUES (0)")
+    worker = Direct(primary)
+    catalog = Catalog(path, worker.source)
+    epoch = catalog.claim()
+    catalog.refresh(worker, epoch)
+    costs = []
+
+    def advance(start: float) -> None:
+        with primary.cursor() as writer:
+            for tick in range(10):
+                time.sleep(max(0, start + tick - time.monotonic()))
+                writer.execute("UPDATE items SET value=%s WHERE id=0", (str(tick),))
+                if enabled:
+                    image, writes = catalog.refresh(worker, epoch)
+                    assert (0, str(tick)) in image.rows("items")
+                    assert image.stats["pages"] == image.stats["modified"] == 1
+                    writer.execute("SELECT pg_current_wal_flush_lsn()")
+                    gap = int(Lsn(writer.fetchall()[0][0])) - image.cut
+                    assert gap >= image.stats["backlog_bytes"] >= 0
+                    costs.append(
+                        dict(
+                            image.stats,
+                            puts=writes.objects,
+                            put_bytes=writes.size,
+                            published_backlog_bytes=gap,
+                        )
+                    )
+                assert time.monotonic() < start + tick + 1, "missed refresh deadline"
+
+    ctx = get_context("spawn")
+    receive, send = ctx.Pipe(duplex=False)
+    with receive, send, ProcessPoolExecutor(max_workers=1, mp_context=ctx) as pool:
+        job = pool.submit(_client, primary.connstr(), send)
+        assert receive.poll(15)
+        advance(receive.recv())
+        total, samples = job.result(timeout=15)
+    assert primary.safe_psql_scalar("SELECT v FROM tp") == total
+    primary.safe_psql("DROP TABLE tp,items,peer")
+    assert len(costs) == (10 if enabled else 0) and samples
+    return dict(
+        enabled=enabled,
+        tps=len(samples) / 10,
+        p99_us=sorted(samples)[math.ceil(0.99 * len(samples)) - 1],
+        samples_us=samples,
+        costs=costs,
+    )
+
+
+def test_ltap_storage_tp(neon_env_builder: NeonEnvBuilder, test_output_dir: Path) -> None:
+    neon_env_builder.num_pageservers = 2
+    neon_env_builder.safekeepers_enable_fsync = True
+    env = neon_env_builder.init_start(
+        initial_tenant_shard_count=2,
+        initial_tenant_shard_stripe_size=1,
+        initial_tenant_conf={"lsn_lease_length": "5m"},
+    )
+    primary = env.endpoints.create_start("main", config_lines=["fsync=on", "synchronous_commit=on"])
+    cells = []
+    for i, enabled in enumerate((False, True, True, False, False, True)):
+        cell = _cell(primary, test_output_dir / f"{i}.db", enabled)
+        cells.append(cell)
+        (test_output_dir / "storage-tp.json").write_text(json.dumps(cells))
+        log.info("cell %s enabled=%s TPS=%s P99 us=%s", i, enabled, cell["tps"], cell["p99_us"])
+    for metric, sign in (("tps", -1), ("p99_us", 1)):
+        off, on = (
+            statistics.median(c[metric] for c in cells if c["enabled"] == mode)
+            for mode in (False, True)
+        )
+        change = sign * (on - off) / off
+        log.info("%s off=%s on=%s regression=%s", metric, off, on, change)
+        assert change <= 0.20

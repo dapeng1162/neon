@@ -1,0 +1,395 @@
+"""Incremental PG17 page conversion without a scan or a new compute on refresh."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING
+from uuid import uuid4
+
+import pyarrow as pa
+
+from fixtures import ltap_codec as codec
+from fixtures import ltap_incremental as wal
+from fixtures import ltap_mvcc as mvcc
+from fixtures import ltap_pagestream as wire
+from fixtures.common_types import Lsn
+from fixtures.log_helper import log
+from fixtures.ltap_publish import State
+from fixtures.ltap_scale_source import Source
+from fixtures.neon_fixtures import tenant_get_shards
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+    from psycopg2.extensions import cursor
+
+    from fixtures.neon_fixtures import Endpoint
+
+ROOTS = ("items", "peer")
+SCHEMA = pa.schema([("id", pa.int32()), ("value", pa.string())])
+
+
+def seed(primary: Endpoint, count: int = 16) -> None:
+    for name in ROOTS:
+        primary.safe_psql(f"""
+            CREATE TABLE {name}(id int NOT NULL, value text NOT NULL) PARTITION BY RANGE(id);
+            CREATE TABLE {name}_lo PARTITION OF {name} FOR VALUES FROM (MINVALUE) TO (25000)
+              WITH (fillfactor=50,autovacuum_enabled=false);
+            CREATE TABLE {name}_hi PARTITION OF {name} FOR VALUES FROM (25000) TO (MAXVALUE)
+              WITH (fillfactor=50,autovacuum_enabled=false);
+            INSERT INTO {name} SELECT i+b,'v'||(i+b)
+              FROM generate_series(0,{count - 1}) i, (VALUES(0),(25000)) s(b)
+        """)
+
+
+@dataclass(frozen=True)
+class Image:
+    source: str
+    parent: int
+    cut: int
+    expires_us: int
+    anchor: int
+    sizes: dict[str, int]
+    pending: dict[str, dict[str, list[int]]]
+    groups: dict[str, bytes]
+    stats: dict[str, int]
+
+    def arrow(self, name: str) -> pa.Table:
+        if name not in ROOTS:
+            raise ValueError("unsupported table")
+        batches = [
+            pa.ipc.read_record_batch(self.groups[f"{leaf}/{b}.arrow"], SCHEMA)
+            for leaf, size in self.sizes.items()
+            if leaf.startswith(name + "/")
+            for b in range(size)
+        ]
+        return pa.Table.from_batches(batches, schema=SCHEMA)
+
+    def rows(self, name: str) -> list[tuple[int, str]]:
+        data = self.arrow(name).to_pydict()
+        return list(zip(data["id"], data["value"], strict=True))
+
+
+def _convert(
+    source: str, leaf: str, block: int, page: bytes, anchor: int, clog: dict[int, bytes]
+) -> tuple[int, bytes, bytes]:
+    def committed(xid: int) -> bool:
+        segment, offset = divmod(xid // 4, 32 * 8192)
+        return mvcc.clog_status(xid, anchor, clog[segment][offset : offset + 1]) == 1
+
+    data = codec.encode(page, f"{source}/{leaf}", block)
+    restored = codec.decode(data, f"{source}/{leaf}", block)
+    if restored != page:
+        raise ValueError("lossy physical projection")
+    rows = []
+    for xmin, xmax, mask, _, key, value in codec.tuples(restored):
+        if mask & mvcc.FROZEN != mvcc.FROZEN and (mask & mvcc.XMIN_INVALID or not committed(xmin)):
+            continue
+        if not mask & (mvcc.XMAX_INVALID | mvcc.LOCK_ONLY):
+            if mask & mvcc.MULTI:
+                raise ValueError("unsupported MultiXact update")
+            if committed(xmax):
+                continue
+        rows.append({"id": key, "value": value})
+    batch = pa.RecordBatch.from_pylist(rows, schema=SCHEMA)
+    return threading.get_ident(), data, batch.serialize().to_pybytes()
+
+
+class Direct:
+    def __init__(self, primary: Endpoint, branch: str = "main"):
+        self.primary = primary
+        self.branch = branch
+        self.env = env = primary.env
+        self.timeline = wal._timeline(env, branch)
+        self.system = int(
+            primary.safe_psql_scalar("SELECT system_identifier FROM pg_control_system()")
+        )
+        self.placement = Source(primary, "items").placement()
+        self.shards = sorted(
+            tenant_get_shards(env, env.initial_tenant), key=lambda pair: pair[0].shard_number
+        )
+        if sorted((str(s), p.id) for s, p in self.shards) != [
+            (s, pid) for s, pid, _ in self.placement
+        ]:
+            raise ValueError("changing shard placement")
+        self.history, _ = wal._wal_history(env, self.system, self.timeline, self.placement)
+        self.start = self._bounds()[0]
+        with self._locked(register=True) as cur:
+            self.identity = self._identity(cur)
+            self.database = self.identity[0][1]
+            self.leaves = {f"{r[0]}/{r[3]}": r[3] for r in self.identity if r[4] == "r"}
+            cur.execute("SELECT pg_snapshot_xmin(pg_current_snapshot())::text")
+            self.oldest = int(cur.fetchall()[0][0])
+            nonce = uuid4().hex
+            cur.execute("SELECT pg_logical_emit_message(false,'ltap.init',%s,false)", (nonce,))
+            self.marker = int(Lsn(cur.fetchall()[0][0])), nonce
+            cur.connection.commit()
+        self.source = json.dumps(
+            [
+                1,
+                self.system,
+                str(env.initial_tenant),
+                str(self.timeline),
+                self.identity,
+                self.history,
+                self.start,
+                self.oldest,
+                self.marker,
+            ]
+        )
+
+    @contextmanager
+    def _locked(self, *, register: bool = False) -> Iterator[cursor]:
+        with self.primary.cursor(autocommit=False, options="-cstatement_timeout=5s") as cur:
+            for n in range(2):
+                cur.execute("SELECT pg_try_advisory_xact_lock_shared(331105,%s)", (n,))
+                if cur.fetchall() != [(True,)]:
+                    raise RuntimeError("tree busy")
+            mode = "SHARE" if register else "ACCESS SHARE"
+            cur.execute(f"LOCK public.items, public.peer IN {mode} MODE NOWAIT")
+            yield cur
+
+    def _identity(
+        self, cur: cursor
+    ) -> list[tuple[str, int, int, int, str, int, int, str | None, str | None]]:
+        cur.execute(
+            """
+            SELECT name,d.oid,c.oid,c.relfilenode,c.relkind,c.relowner,c.reltoastrelid,
+                   pg_get_expr(c.relpartbound,c.oid),pg_get_partkeydef(c.oid)
+            FROM (VALUES ('items'),('peer')) names(name)
+            CROSS JOIN LATERAL pg_partition_tree(('public.'||name)::regclass) t
+            JOIN pg_class c ON c.oid=t.relid
+            CROSS JOIN pg_database d
+            WHERE d.datname=current_database() AND d.dattablespace=1663
+              AND (SELECT system_identifier FROM pg_control_system())=%s
+              AND current_setting('neon.tenant_id')=%s AND current_setting('neon.timeline_id')=%s
+              AND NOT pg_is_in_recovery() AND current_setting('synchronous_commit')='on'
+              AND current_setting('server_encoding')='UTF8' AND current_setting('server_version_num')='170005'
+              AND 3=(SELECT count(*) FROM pg_partition_tree(('public.'||name)::regclass))
+              AND c.relpersistence='p' AND NOT c.relrowsecurity AND NOT c.relhasrules
+              AND NOT c.relhastriggers AND c.reltablespace=0 AND c.relnatts=2
+              AND ((t.level=0 AND c.relkind='p' AND NOT c.relispartition) OR
+                   (t.level=1 AND c.relispartition AND c.relkind='r' AND t.isleaf
+                    AND c.relam=(SELECT oid FROM pg_am WHERE amname='heap')))
+              AND 2=(SELECT count(*) FROM pg_attribute a WHERE a.attrelid=c.oid
+                     AND a.attnotnull AND NOT a.attisdropped AND NOT a.atthasmissing
+                     AND NOT a.atthasdef AND a.attgenerated='' AND a.attidentity=''
+                     AND (a.attnum,a.attname,a.atttypid) IN ((1,'id',23),(2,'value',25)))
+            ORDER BY name,t.level,c.oid
+        """,
+            (self.system, str(self.env.initial_tenant), str(self.timeline)),
+        )
+        rows = cur.fetchall()
+        for name in ROOTS:
+            tree = [r for r in rows if r[0] == name]
+            if (
+                len(tree) != 3
+                or tree[0][-1] != "RANGE (id)"
+                or {r[-2] for r in tree[1:]}
+                != {
+                    "FOR VALUES FROM (MINVALUE) TO (25000)",
+                    "FOR VALUES FROM (25000) TO (MAXVALUE)",
+                }
+            ):
+                raise ValueError("unsupported source or partition identity")
+        return rows
+
+    def _bounds(self) -> tuple[int, int, int]:
+        env = self.env
+        if wal._timeline(env, self.branch) != self.timeline:
+            raise ValueError("branch changed")
+        # Observe the candidate before the SK bound so continuous writers
+        # cannot keep moving the candidate ahead of the sampled watermark.
+        details = [
+            p.http_client().timeline_detail(s, self.timeline, timeout=3) for s, p in self.shards
+        ]
+        placement = Source(self.primary, "items").placement()
+        history, durable = wal._wal_history(env, self.system, self.timeline, placement)
+        if history != self.history:
+            raise ValueError("source history changed")
+        return (
+            min(int(Lsn(d["last_record_lsn"])) for d in details),
+            durable,
+            max(int(Lsn(d["applied_gc_cutoff_lsn"])) for d in details),
+        )
+
+    def _pin(self, parent: int) -> tuple[int, int, int]:
+        with self.primary.cursor() as fence:
+            fence.execute("""
+                SELECT system_identifier,oid,current_setting('neon.tenant_id'),current_setting('neon.timeline_id')
+                FROM pg_control_system(),pg_database WHERE datname=current_database()
+                AND NOT pg_is_in_recovery() AND current_setting('synchronous_commit')='on'
+            """)
+            if fence.fetchone() != (
+                self.system,
+                self.database,
+                str(self.env.initial_tenant),
+                str(self.timeline),
+            ):
+                raise ValueError("wrong synchronous fence source")
+            fence.execute("SELECT pg_logical_emit_message(true,'ltap','direct')")
+            fence.execute("SELECT pg_current_wal_flush_lsn()")
+            flush = int(Lsn(fence.fetchall()[0][0]))
+            deadline = time.monotonic() + 10
+            while True:
+                cut, durable, oldest = self._bounds()
+                if parent and wal._normalized(parent) < oldest:
+                    raise ValueError("expired parent history")
+                if parent < flush <= cut <= durable and oldest <= wal._normalized(cut):
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("no complete stable cut")
+                time.sleep(0.05)
+            expires = min(
+                datetime.fromisoformat(
+                    p.http_client().timeline_lsn_lease(s, self.timeline, Lsn(pos), timeout=5)[
+                        "valid_until"
+                    ]
+                ).timestamp()
+                for s, p in self.shards
+                for pos in (parent, cut)
+                if pos
+            )
+            # Snapshot xmax may still precede an in-flight XID at the cut.
+            fence.execute("SELECT pg_current_xact_id()::text")
+            return cut, int(expires * 1e6), int(fence.fetchall()[0][0])
+
+    def check(self, image: Image) -> None:
+        if (
+            image.source != self.source
+            or set(image.sizes) != self.leaves.keys()
+            or set(image.pending) != self.leaves.keys()
+        ):
+            raise ValueError("wrong registration or inventory")
+        if any(size < 0 for size in image.sizes.values()) or set(image.groups) != {
+            f"{leaf}/{b}.{ext}"
+            for leaf, size in image.sizes.items()
+            for b in range(size)
+            for ext in ("arrow", "parquet")
+        }:
+            raise ValueError("incomplete group inventory")
+        with self._locked() as cur:
+            if self._identity(cur) != self.identity:
+                raise ValueError("heap identity changed")
+            last, durable, oldest = self._bounds()
+            if (
+                not 0 <= image.parent < image.cut <= min(last, durable)
+                or wal._normalized(image.parent or image.cut) < oldest
+            ):
+                raise ValueError("missing or expired source history")
+            if time.time_ns() // 1000 >= image.expires_us:
+                raise ValueError("original read lease expired")
+
+    def refresh(
+        self, previous: Image | None = None, *, between: Callable[[], None] | None = None
+    ) -> Image:
+        if previous:
+            self.check(previous)
+        parent = previous.cut if previous else 0
+        with self._locked() as cur, ExitStack() as stack:
+            if self._identity(cur) != self.identity:
+                raise ValueError("heap identity changed")
+            cut, expires, anchor = self._pin(parent)
+            started = time.monotonic_ns()
+            ports = [
+                stack.enter_context(
+                    wire.connect(p.service_port.pg, self.env.initial_tenant, self.timeline, cut)
+                )
+                for _, p in self.shards
+            ]
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=4))
+            groups = dict(previous.groups) if previous else {}
+            sizes = {}
+            pending = {}
+            segments: dict[int, bytes] = {}
+            stats = dict(modified=0, wal_bytes=0, written_bytes=0, objects=0, records=0)
+            threads = set()
+            for idx, (leaf, rel) in enumerate(self.leaves.items()):
+                if idx == 2 and between:
+                    between()
+                reg = wal.Registration(
+                    (
+                        self.system,
+                        self.database,
+                        rel,
+                        str(self.env.initial_tenant),
+                        str(self.timeline),
+                    ),
+                    self.history,
+                    self.start,
+                    self.oldest,
+                    self.marker,
+                    1,
+                )
+                base = (
+                    State(0, "", parent, previous.anchor, previous.pending[leaf], {}, {})
+                    if previous
+                    else None
+                )
+                delta = wal._decode(self.env, reg, base, cut, anchor)
+                pending[leaf] = delta["pending"]
+                stats["modified"] += len(delta["modified"])
+                stats["wal_bytes"] += delta["wal_bytes"]
+                stats["records"] += delta["records"]
+                size = sizes[leaf] = ports[0].size(self.database, rel)
+                blocks = delta["candidates"] if previous else list(range(size))
+                if previous and (
+                    previous.sizes[leaf] > size
+                    or not set(range(previous.sizes[leaf], size)).issubset(blocks)
+                ):
+                    raise ValueError("uncovered file size change")
+                if any(b < 0 or b >= size for b in blocks):
+                    raise ValueError("candidate past EOF")
+                pages = {
+                    b: page
+                    for i, port in enumerate(ports)
+                    for b, page in port.fetch(
+                        self.database, rel, [b for b in blocks if wire.owner(rel, b) == i]
+                    ).items()
+                }
+                for page in pages.values():
+                    for xmin, xmax, mask, _, _, _ in codec.tuples(page):
+                        xids = []
+                        if mask & mvcc.FROZEN != mvcc.FROZEN and not mask & mvcc.XMIN_INVALID:
+                            xids.append(xmin)
+                        if not mask & (mvcc.MULTI | mvcc.XMAX_INVALID | mvcc.LOCK_ONLY):
+                            xids.append(xmax)
+                        for xid in xids:
+                            seg = xid // (4 * 32 * 8192)
+                            if seg not in segments:
+                                segments[seg] = ports[0].clog(seg)
+                futures = {
+                    b: pool.submit(_convert, self.source, leaf, b, page, anchor, segments)
+                    for b, page in pages.items()
+                }
+                for b, job in futures.items():
+                    thread, data, visible = job.result()
+                    threads.add(thread)
+                    groups[f"{leaf}/{b}.parquet"] = data
+                    groups[f"{leaf}/{b}.arrow"] = visible
+                    stats["written_bytes"] += len(data) + len(visible)
+                    stats["objects"] += 2
+            stats.update(
+                pages=sum(p.fetched for p in ports),
+                shards=sum(p.fetched > 0 for p in ports),
+                batch=max(p.batch_size for p in ports),
+                workers=len(threads),
+                segments=len(segments),
+                reread_bytes=stats["wal_bytes"] - delta["wal_bytes"],
+                elapsed_us=(time.monotonic_ns() - started) // 1000,
+            )
+        image = Image(self.source, parent, cut, expires, anchor, sizes, pending, groups, stats)
+        stats["backlog_bytes"] = (
+            int(Lsn(self.primary.safe_psql_scalar("SELECT pg_current_wal_flush_lsn()"))) - cut
+        )
+        self.check(image)
+        log.info(
+            "direct parent=%s cut=%s pending=%s stats=%s", Lsn(parent), Lsn(cut), pending, stats
+        )
+        return image

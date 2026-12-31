@@ -28,17 +28,19 @@ IDENTITY = """
 SELECT s.system_identifier, d.oid, pg_relation_filenode(c.oid), c.oid,
        c.reltoastrelid, i.indexrelid, c.relowner,
        current_setting('neon.tenant_id'), current_setting('neon.timeline_id')
-FROM pg_control_system() s, pg_database d, pg_class c, pg_index i
+FROM pg_control_system() s, pg_database d, pg_class c
+LEFT JOIN pg_index i ON i.indrelid=c.oid AND i.indisprimary
 WHERE d.datname=current_database() AND d.dattablespace=1663
   AND current_setting('server_encoding')='UTF8'
   AND current_setting('server_version_num')='170005'
-  AND c.oid='public.items'::regclass AND c.relkind='r' AND c.relpersistence='p'
+  AND c.oid=%s::regclass AND c.relkind='r' AND c.relpersistence='p'
   AND c.relam=(SELECT oid FROM pg_am WHERE amname='heap')
   AND c.reltablespace=0 AND NOT c.relrowsecurity AND NOT c.relispartition
   AND NOT c.relhassubclass AND NOT c.relhasrules AND NOT c.relhastriggers
   AND NOT EXISTS (SELECT FROM pg_inherits WHERE inhrelid=c.oid)
-  AND i.indrelid=c.oid AND i.indisprimary AND i.indisvalid AND i.indimmediate
-  AND i.indkey='1'::int2vector AND c.relnatts=2
+  AND CASE WHEN %s THEN i.indisvalid AND i.indimmediate AND i.indkey='1'::int2vector
+           ELSE NOT EXISTS (SELECT FROM pg_index WHERE indrelid=c.oid) END
+  AND c.relnatts=2
   AND 2=(SELECT count(*) FROM pg_attribute a WHERE a.attrelid=c.oid
           AND a.attnotnull AND NOT a.attisdropped AND NOT a.atthasdef
           AND NOT a.atthasmissing AND a.attgenerated='' AND a.attidentity=''
@@ -57,8 +59,17 @@ def _timeline(env: NeonEnv, branch: str) -> TimelineId:
     return TimelineId(matches[0])
 
 
-def _identity(cur: cursor, env: NeonEnv, timeline: TimelineId) -> tuple[Any, ...]:
-    cur.execute(IDENTITY)
+def _relation(name: str) -> str:
+    if name not in ("items", "account_a", "account_b"):
+        raise ValueError("unsupported source name")
+    return f"public.{name}"
+
+
+def _identity(
+    cur: cursor, env: NeonEnv, timeline: TimelineId, name: str = "items"
+) -> tuple[Any, ...]:
+    # Only the two fusion fixtures are keyless. Keep the original items PK check.
+    cur.execute(IDENTITY, (_relation(name), name == "items"))
     row = cur.fetchone()
     if not row or row[-2:] != (str(env.initial_tenant), str(timeline)):
         raise ValueError("unsupported heap or source")
@@ -85,6 +96,16 @@ def _source(env: NeonEnv, system_id: int, timeline: TimelineId) -> tuple[str, in
     detail = ps.timeline_detail(tenant, timeline)
     last = int(Lsn(detail["last_record_lsn"]))
     cutoff = int(Lsn(detail["applied_gc_cutoff_lsn"]))
+    history, durable = _wal_history(
+        env, system_id, timeline, [env.pageserver.id, loc["generation"]]
+    )
+    return history, last, durable, cutoff
+
+
+def _wal_history(
+    env: NeonEnv, system_id: int, timeline: TimelineId, placement: list[Any]
+) -> tuple[str, int]:
+    tenant = env.initial_tenant
     histories = set()
     durable: list[int] = []
     for sk in env.safekeepers:
@@ -108,13 +129,11 @@ def _source(env: NeonEnv, system_id: int, timeline: TimelineId) -> tuple[str, in
             or members != sorted((s.id, s.port.pg) for s in env.safekeepers)
         ):
             raise ValueError("inconsistent WAL source")
-        histories.add(
-            json.dumps([env.pageserver.id, loc["generation"], conf, term], sort_keys=True)
-        )
+        histories.add(json.dumps([*placement, conf, term], sort_keys=True))
         durable.extend(int(Lsn(status[key])) for key in ("commit_lsn", "flush_lsn"))
     if len(histories) != 1:
         raise ValueError("different WAL histories")
-    return histories.pop(), last, min(durable), cutoff
+    return histories.pop(), min(durable)
 
 
 @dataclass(frozen=True)
@@ -125,14 +144,18 @@ class Registration:
     oldest: int
     marker: tuple[int, str]
     pages: int
+    name: str = "items"
 
     @property
     def source(self) -> str:
-        return json.dumps(asdict(self), sort_keys=True)
+        data = asdict(self)
+        if self.name == "items":
+            del data["name"]  # Preserve the existing format-1 registration.
+        return json.dumps(data, sort_keys=True)
 
 
 def register(
-    env: NeonEnv, primary: Endpoint, pages: int = 8, *, branch: str = "main"
+    env: NeonEnv, primary: Endpoint, pages: int = 8, *, branch: str = "main", name: str = "items"
 ) -> Registration:
     if pages not in (8, 32, 128):
         raise ValueError("invalid page group size")
@@ -142,8 +165,8 @@ def register(
     history, start, _, _ = _source(env, system, timeline)
     with primary.cursor(autocommit=False) as cur:
         cur.execute("SET LOCAL statement_timeout='2s'")
-        cur.execute("LOCK TABLE public.items IN SHARE MODE NOWAIT")
-        identity = _identity(cur, env, timeline)
+        cur.execute(f"LOCK TABLE {_relation(name)} IN SHARE MODE NOWAIT")
+        identity = _identity(cur, env, timeline, name)
         if identity[0] != system:
             raise ValueError("source changed during registration")
         cur.execute("SELECT pg_snapshot_xmin(pg_current_snapshot())::text")
@@ -154,7 +177,7 @@ def register(
     # Flush a later record once, outside the SHARE lock. No marker or source
     # query is needed for subsequent advances, including after an idle commit.
     primary.safe_psql("SELECT pg_logical_emit_message(true,'ltap','registered')")
-    return Registration(identity, history, start, oldest, (marker, nonce), pages)
+    return Registration(identity, history, start, oldest, (marker, nonce), pages, name)
 
 
 def _normalized(cut: int) -> int:
@@ -374,17 +397,18 @@ def reference_rows(env: NeonEnv, pos: int, *, branch: str = "main") -> list[tupl
 
 
 def _read(
-    cur: cursor, pages: int, candidates: list[int] | None, plans: list[dict[str, Any]] | None
+    cur: cursor, reg: Registration, candidates: list[int] | None, plans: list[dict[str, Any]] | None
 ) -> Groups:
+    name, pages = _relation(reg.name), reg.pages
     groups: Groups = {}
     if candidates is None:
-        cur.execute("SELECT ctid,id,value FROM public.items")
+        cur.execute(f"SELECT ctid,id,value FROM {name}")
         for tid, key, value in cur:
             group = int(tid.split(",")[0][1:]) // pages
             groups.setdefault(group, []).append((key, value))
         return groups
     cur.execute("SET LOCAL enable_seqscan=off")
-    sql = "SELECT id,value FROM public.items WHERE ctid >= %s::tid AND ctid < %s::tid"
+    sql = f"SELECT id,value FROM {name} WHERE ctid >= %s::tid AND ctid < %s::tid"
     for group in sorted({b // pages for b in candidates}):
         bounds = (f"({group * pages},0)", f"({(group + 1) * pages},0)")
         if plans is not None:
@@ -453,15 +477,15 @@ def _advance(
         with ep.cursor(autocommit=False) as cur:
             cur.connection.set_session(isolation_level="REPEATABLE READ", readonly=True)
             anchor = _checkpoint(cur, cut)
-            if _identity(cur, env, timeline) != reg.identity:
+            if _identity(cur, env, timeline, reg.name) != reg.identity:
                 raise ValueError("heap identity changed")
             changes = _decode(env, reg, base, cut, anchor)
             groups = _read(
-                cur, reg.pages, changes["candidates"] if base else None, plans if verify else None
+                cur, reg, changes["candidates"] if base else None, plans if verify else None
             )
             if verify:
                 cur.execute("SET LOCAL enable_seqscan=on")
-                cur.execute("SELECT id,value FROM public.items ORDER BY id")
+                cur.execute(f"SELECT id,value FROM {_relation(reg.name)} ORDER BY id")
                 oracle = cur.fetchall()
     finally:
         ep.stop_and_destroy()
