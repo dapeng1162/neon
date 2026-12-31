@@ -7,7 +7,8 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -23,10 +24,12 @@ from fixtures.common_types import Lsn
 from fixtures.log_helper import log
 from fixtures.ltap_publish import State
 from fixtures.ltap_scale_source import Source
-from fixtures.neon_fixtures import tenant_get_shards
+from fixtures.ltap_sessions import SourceSessions
+from fixtures.neon_fixtures import PgProtocol, tenant_get_shards
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from contextlib import AbstractContextManager
 
     from psycopg2.extensions import cursor
 
@@ -125,6 +128,7 @@ class Direct:
         resume: str | None = None,
     ):
         self.primary = primary
+        self._pg: PgProtocol = primary
         self.branch = branch
         self.env = env = primary.env
         self.timeline = wal._timeline(env, branch)
@@ -198,8 +202,23 @@ class Direct:
             raise ValueError("registration identity changed")
 
     @contextmanager
+    def sessions(self) -> Iterator[Direct]:
+        """Share only internal PG sessions for serial work on this registration."""
+        if isinstance(self._pg, SourceSessions):
+            raise RuntimeError("source already scoped")
+        with closing(SourceSessions(self.primary.connstr(), "direct")) as sessions:
+            worker = copy(self)
+            worker._pg = sessions
+            yield worker
+
+    def request(self) -> AbstractContextManager[None]:
+        if isinstance(self._pg, SourceSessions):
+            return self._pg.request()
+        return nullcontext()
+
+    @contextmanager
     def _locked(self, *, register: bool = False) -> Iterator[cursor]:
-        with self.primary.cursor(autocommit=False, options="-cstatement_timeout=5s") as cur:
+        with self._pg.cursor(autocommit=False, options="-cstatement_timeout=5s") as cur:
             for n in range(2):
                 cur.execute("SELECT pg_try_advisory_xact_lock_shared(331105,%s)", (n,))
                 if cur.fetchall() != [(True,)]:
@@ -278,7 +297,7 @@ class Direct:
         )
 
     def _pin(self, parent: int) -> tuple[int, int, int]:
-        with self.primary.cursor() as fence:
+        with self._pg.cursor() as fence:
             fence.execute("""
                 SELECT system_identifier,oid,current_setting('neon.tenant_id'),current_setting('neon.timeline_id')
                 FROM pg_control_system(),pg_database WHERE datname=current_database()
@@ -319,6 +338,10 @@ class Direct:
             return cut, int(expires * 1e6), int(fence.fetchall()[0][0])
 
     def check(self, image: Image) -> None:
+        with self.request():
+            self._check(image)
+
+    def _check(self, image: Image) -> None:
         if (
             image.source != self.source
             or set(image.sizes) != self.leaves.keys()
@@ -466,7 +489,7 @@ class Direct:
             )
         image = Image(self.source, parent, cut, expires, anchor, sizes, pending, groups, stats)
         stats["backlog_bytes"] = (
-            int(Lsn(self.primary.safe_psql_scalar("SELECT pg_current_wal_flush_lsn()"))) - cut
+            int(Lsn(self._pg.safe_psql_scalar("SELECT pg_current_wal_flush_lsn()"))) - cut
         )
         self.check(image)
         log.info(

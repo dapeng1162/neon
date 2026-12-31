@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
@@ -19,12 +18,11 @@ import boto3
 import psycopg2
 import requests
 from botocore.config import Config
-from psycopg2.extensions import TRANSACTION_STATUS_IDLE, parse_dsn
 
 from fixtures.log_helper import log
 from fixtures.ltap_direct import Direct, Image, seed
 from fixtures.ltap_objects import BUCKET, objects
-from fixtures.neon_fixtures import PgProtocol
+from fixtures.ltap_sessions import SourceSessions
 from fixtures.pageserver.http import PageserverHttpClient
 from fixtures.safekeeper.http import SafekeeperHttpClient
 from fixtures.utils import wait_until
@@ -392,47 +390,6 @@ class _Controller:
         return self._query(f"/control/v1/tenant/{tenant}")
 
 
-class _Primary(PgProtocol):
-    """Private to the serial publisher. Only idle, fixed-purpose sessions may return."""
-
-    def __init__(self, dsn: str):
-        options = parse_dsn(dsn)
-        options["application_name"] = f"ltap-publisher-{os.getpid()}"
-        super().__init__(**options)
-        self.idle: dict[tuple[str, bool], list[connection]] = {}
-
-    @contextmanager
-    def cursor(self, autocommit: bool = True, **kwargs: Any) -> Iterator[cursor]:
-        # Include the resolved database, login and startup options. Pop before
-        # yielding so a nested source lock always uses an independent backend.
-        pool = self.idle.setdefault((self.connstr(**kwargs), autocommit), [])
-        db = pool.pop() if pool else self.connect(autocommit=autocommit, **kwargs)
-        try:
-            with db.cursor() as cur:
-                yield cur
-            if not autocommit:
-                db.rollback()
-            if db.closed or db.get_transaction_status() != TRANSACTION_STATUS_IDLE:
-                raise RuntimeError("source connection did not return to idle")
-        except BaseException:
-            db.close()
-            raise
-        pool.append(db)
-
-    def safe_psql_scalar(self, query: str, log_query: bool = True) -> Any:
-        with self.cursor() as cur:
-            if log_query:
-                log.info("Executing query: %s", query)
-            cur.execute(query)
-            return cur.fetchall()[0][0]
-
-    def close(self) -> None:
-        for pool in self.idle.values():
-            while pool:
-                pool.pop().close()
-        self.idle.clear()
-
-
 @dataclass
 class Connections:
     """Only the public test endpoints needed by the standalone worker."""
@@ -492,7 +449,7 @@ class Connections:
             for node, pg, http in self.members
         ]
         controller = _Controller(self.controller_api, bind("controller", requests.Session()))
-        primary = resources.enter_context(closing(_Primary(self.dsn)))
+        primary = resources.enter_context(closing(SourceSessions(self.dsn, "publisher")))
         endpoint = cast("Endpoint", primary)
         endpoint.env = cast(
             "NeonEnv",

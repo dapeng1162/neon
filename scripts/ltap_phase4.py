@@ -32,7 +32,11 @@ SERVICE = {
 }
 PHYSICAL = {
     "test_runner/regress/test_ltap_codec.py": ("test_ltap_codec", "test_ltap_summaries"),
-    "test_runner/regress/test_ltap_direct.py": ("test_ltap_direct", "test_ltap_direct_failures"),
+    "test_runner/regress/test_ltap_direct.py": (
+        "test_ltap_direct",
+        "test_ltap_direct_failures",
+        "test_ltap_direct_sessions",
+    ),
     "test_runner/regress/test_ltap_catalog.py": (
         "test_ltap_catalog",
         "test_ltap_consumers",

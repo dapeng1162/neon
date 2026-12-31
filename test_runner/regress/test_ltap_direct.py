@@ -12,6 +12,8 @@ from fixtures.log_helper import log
 from fixtures.ltap_incremental import _checkpoint
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from fixtures.ltap_direct import Direct, Image
     from fixtures.neon_fixtures import Endpoint, NeonEnvBuilder
 
@@ -194,3 +196,81 @@ def test_ltap_direct_failures(neon_env_builder: NeonEnvBuilder) -> None:
     primary.safe_psql("ALTER TABLE items ENABLE ROW LEVEL SECURITY")
     with pytest.raises(ValueError, match="partition identity"):
         reader.refresh(fourth)
+
+
+def test_ltap_direct_sessions(neon_env_builder: NeonEnvBuilder, test_output_dir: Path) -> None:
+    from unittest.mock import patch
+
+    import psycopg2
+    from fixtures.ltap_catalog import Catalog
+    from fixtures.ltap_direct import Direct, seed
+    from fixtures.utils import wait_until
+
+    primary = _start(neon_env_builder)
+    seed(primary)
+    reader = Direct(primary)
+    catalog = Catalog(test_output_dir / "catalog.db", reader.source)
+    epoch = catalog.claim()
+
+    def backends() -> set[int]:
+        rows = primary.safe_psql(f"""
+            SELECT pid, state, xact_start,
+                   EXISTS (SELECT FROM pg_locks l WHERE l.pid=a.pid AND l.granted)
+            FROM pg_stat_activity a WHERE application_name='ltap-direct-{os.getpid()}'
+        """)
+        assert all(row[1:] == ("idle", None, False) for row in rows), rows
+        return {row[0] for row in rows}
+
+    def drained() -> None:
+        assert not backends()
+
+    with reader.sessions() as pooled:
+        assert pooled.primary is primary and pooled.source == reader.source
+        first, _ = catalog.refresh(pooled, epoch)
+        original = backends()
+        assert len(original) == 2
+        primary.safe_psql("UPDATE items SET value='changed' WHERE id=0")
+        with (
+            patch.object(pooled, "_identity", wraps=pooled._identity) as identity,
+            patch.object(pooled, "_bounds", wraps=pooled._bounds) as bounds,
+        ):
+            second, _ = catalog.refresh(pooled, epoch)
+            assert identity.call_count == 4 and bounds.call_count >= 4
+        assert second.parent == first.cut and (0, "changed") in second.rows("items")
+        assert second.stats["wal_scans"] == 4 and backends() == original
+        with pooled._locked() as outer, pooled._locked() as inner:
+            assert outer.connection.get_backend_pid() != inner.connection.get_backend_pid()
+        assert len(backends()) == 3
+    wait_until(drained)
+    with pytest.raises(RuntimeError, match="closed"):
+        pooled.check(second)
+
+    with reader.sessions() as pooled:
+        pooled.check(second)
+        (pid,) = backends()
+        assert primary.safe_psql_scalar(f"SELECT pg_terminate_backend({pid},5000)")
+        with pytest.raises(psycopg2.Error):
+            catalog.refresh(pooled, epoch)
+        with pytest.raises(RuntimeError, match="closed"):
+            catalog.refresh(pooled, epoch)
+        assert catalog.head() == second
+        wait_until(drained)
+
+    with reader.sessions() as pooled:
+        with pytest.raises(ValueError, match="fenced writer"):
+            catalog.refresh(pooled, epoch + 1)
+        with pytest.raises(RuntimeError, match="closed"):
+            pooled.check(second)
+        assert catalog.head() == second
+        wait_until(drained)
+
+    with Direct(primary, resume=reader.source).sessions() as pooled:
+        third, _ = catalog.refresh(pooled, epoch)
+        assert third.parent == second.cut
+        primary.safe_psql("ALTER TABLE items ENABLE ROW LEVEL SECURITY")
+        with pytest.raises(ValueError, match="partition identity"):
+            catalog.refresh(pooled, epoch)
+        with pytest.raises(RuntimeError, match="closed"):
+            pooled.check(third)
+        assert catalog.head() == third
+        wait_until(drained)

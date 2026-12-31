@@ -125,8 +125,10 @@ class Catalog:
             return self._read(db, cut) if cut else None
 
     def refresh(self, worker: Direct, epoch: int) -> tuple[Image, Writes]:
-        image = worker.refresh(self.head())
-        return image, self.publish(image, epoch, worker.check)
+        # A failed head read or commit also ends the writer's session scope.
+        with worker.request():
+            image = worker.refresh(self.head())
+            return image, self.publish(image, epoch, worker.check)
 
     @contextmanager
     def pin(self, cut: int, ttl_ns: int = 30_000_000_000) -> Iterator[str]:

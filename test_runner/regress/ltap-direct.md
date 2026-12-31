@@ -38,6 +38,39 @@ marker only after the marker is durable and ingested.
 No second registration message is emitted. The test covers VACUUM
 shrinking a heap to zero and growing it back to the old size before refresh.
 
+## Serial source sessions
+
+By default Direct opens fresh source connections. A serial SQLite
+writer can reuse idle PostgreSQL backends within a bounded scope.
+
+```python
+with worker.sessions() as pooled:
+    image, writes = catalog.refresh(pooled, epoch)
+    next_image, next_writes = catalog.refresh(pooled, epoch)
+```
+
+The scoped reader retains the registration and the original endpoint
+for external callers. Only its internal source queries use the private
+[session pool](../fixtures/ltap_sessions.py) shared in implementation
+with the [resident publisher](ltap-service.md). Each pool belongs to
+one process and thread and is keyed by the resolved DSN and autocommit
+mode. Nested lock holders borrow separate backends. Each non-autocommit
+borrow ends with a rollback and only idle connections return to the pool.
+Each refresh still checks the live identity, placement, history and
+leases, including the final source validation before publication.
+
+A failed source check, disconnect or failed `catalog.refresh` closes
+the pool even if the caller catches the error. Exiting the scope also
+invalidates the scoped reader. Verify the durable head before retrying
+in a new scope on the original worker. On process restart, resume from
+the trusted registration as described above. Rebuild the registration
+on incompatible changes. Use the unscoped worker to revert to fresh
+connections. Neither mode changes the catalog format.
+
+The [session regression](test_ltap_direct.py) runs with the physical
+suite and checks PID reuse, idle state, lock release, fencing, backend
+termination, resume and live DDL rejection.
+
 ## Selecting and converting pages
 
 * The [summary control](ltap-codec.md#summary-control) records physical
