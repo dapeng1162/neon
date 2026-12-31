@@ -41,7 +41,7 @@ Reassess if snapshot fencing, durable publication or exact recovery fails.
 | B2 | Resident service, catalog, object and cross-host tests using B1 | DONE (local and two-host gate) |
 | B3 | Native import and recovery using B1 and B2 | DONE (local and x86-64) |
 | B4 | Explicit replica SQL and shared analysis using B2 | DONE (local and x86-64) |
-| B5 | Performance, CI, remote integration and independent review | BLOCKED (TP refresh deadline) |
+| B5 | Performance, CI, remote integration and independent review | BLOCKED (extended cold TP deadline) |
 
 Approved adjustments to v1 after reproducing failures in integration.
 
@@ -96,7 +96,7 @@ decisions separate from source review.
 | H1 Publication, GC, leases, service failure and peer | Service worker | DONE (local and x86-64) |
 | H2 Replica SQL, engine protocol and cancellation | Statement worker | DONE (local and x86-64) |
 | H3 Backup failure cleanup | Lead | DONE (local and x86-64) |
-| H4 Delivery isolation, verification, CI and evidence | Lead and verifier | BLOCKED (TP refresh deadline), hosted CI pending |
+| H4 Delivery isolation, verification, CI and evidence | Lead and verifier | BLOCKED (extended cold TP deadline), hosted CI pending |
 
 ## Replacement host on 2026-12-31
 
@@ -131,6 +131,49 @@ Reassess if reuse changes validation, history, fencing or recovery.
 [Refresh results](VERIFICATION.md#refresh-repair-results-on-the-replacement-host)
 cover the explicit profiles. B5 and H4 still require the original
 cold comparison. Neither the one-second deadline nor the 20% limits
-were relaxed. The default cold runs still time out and the image
-policy adds substantial background writes. Keep both optimizations
-opt-in. Hosted CI and converter migration remain unverified.
+were relaxed. The original cold runs timed out and the image policy added
+substantial background writes. Keep both optimizations opt-in.
+See the next section for the subsequent cold and migration tests.
+
+## Cold validation and converter relocation
+
+USER LOCKED. Continue the outstanding storage checks on the replacement
+host. P2 stays excluded. The preceding series was committed separately.
+Use 020ee86 as the stage baseline. Preserve unrelated edits, no further
+commit or push. [Boundary design](../../rfcs/2026-12-31-ltap-boundaries.md)
+revision 6 ACCEPTED after independent review. The serial projection
+still missed cell 9. Waiting for all four plans missed cell 12. Overlap
+one plan with the parent check and two prefetches with the scan.
+Use the original shared lock sequence within each cold request.
+Reassess any change to identity, locks, read point, workload or
+durable format. See the [matrix](VERIFICATION.md#boundary-matrix).
+
+| Work | Owner | Dependency | State |
+| --- | --- | --- | --- |
+| C1 Simplify fresh identity reads, physical regression and notes | Direct worker | original Direct | DONE (functional) |
+| C2 Reattach a converter across hosts, service regression and notes | Service worker | v2 catalog | DONE (local and cross-host) |
+| C3 Cold comparisons, remote integration and independent acceptance | Lead and verifier | C1 and C2 | BLOCKED (cell 12 deadline) |
+| C4 Hosted CI and original host checks | Lead | external access | BLOCKED (candidate unpublished, SSH timeout) |
+
+[Final cold controls](VERIFICATION.md#final-cold-controls) passed
+nine-cell service-tp and standalone storage-tp on the replacement host.
+Both passed again in [reverse order](VERIFICATION.md#reverse-order-controls).
+The extended LTAP_TP_PRIOR=1 rotation failed in its final SQLite cell.
+Its repeat met the deadline with SQLite P99 20.018% above Off.
+Keep the one-second limit and all original controls. Stop tuning the
+catalog operation order. The [manual handoff](VERIFICATION.md#final-cross-host-run)
+covered a fixed branch and surviving source, database and bucket.
+
+## Follow-up on the cold reader and relocation review
+
+Review the uncommitted revision 6 overlay on 020ee86. Preserve the
+[boundary design](../../rfcs/2026-12-31-ltap-boundaries.md), validation
+order and scope of the benchmarks. Leave P2 excluded. Limit this
+repair to cleanup on errors, scope misuse and migration inputs.
+See the [checks](VERIFICATION.md#review-hardening-matrix).
+
+| Work | Dependency | State |
+| --- | --- | --- |
+| D1 Close failed planning connections promptly and reject reader misuse | C1 | DONE |
+| D2 Make scanner selection consistent and validate the handoff early | C2 | DONE |
+| D3 Integration and independent review | D1 and D2 | DONE |

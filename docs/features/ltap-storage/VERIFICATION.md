@@ -1445,3 +1445,544 @@ previous head and no sessions behind. DDL between planning and actual
 use must invalidate publication. A disconnected backend must fail the
 operation without replacement. Retain the serial failures and include
 the concurrent planning time in each deadline. C2–C4 retain the original matrix.
+
+### Boundary runs on the replacement host
+
+The original tests used the same [replacement build](#replacement-host-on-2026-12-31)
+with release PG17.5 at 1e01fce, testing Neon fa504217 and the control
+and candidate scanners. The workspace gitlink matched. Its local PG17
+submodule was uninitialized. The installed postgres, extension and
+Neon binary hashes on x86-64 matched the previous campaign. Neither
+the PG sources nor the server binaries changed.
+
+Run the [original three-arm and extended four-arm controls](../../../test_runner/regress/ltap-service.md#source-sessions-and-history)
+with the standard filesystem engine and the same frozen publisher
+and scanners. The optional prior publisher imports the Direct version
+of its run. The separate stage rotations preserve the full 020ee86
+reader. Keep the one-second deadline and the same required medians
+against Off, SQLite and, when enabled, prior. This workload measures
+one TP writer on a different table. Off performs setup but has no
+timed conversion. SQLite executes four scans. Service and prior run
+one scan, publication and collection for every tick.
+
+#### Initial failures
+
+| Reader | Run | Last cell / tick | Elapsed µs | Completed cells |
+| --- | --- | --- | ---: | ---: |
+| 020ee86 | c31stage9 | 9 / 2 | 1,193,583 | 8 |
+| 020ee86 | c31stage12 | 12 / 0 | 1,162,142 | 11 |
+| Serial projection | c31a9 | 9 / 3 | 1,068,192 | 8 |
+| Serial projection | c31a12 | 12 / 0 | 1,113,965 | 11 |
+
+All four returned 1. The serial projection retained the original
+query schedule. Its median cold refresh fell from 545.27 to 479.84 ms
+(−12.00%) and from 614.00 to 520.15 ms (−15.28%) over the matching
+complete prefixes. The last SQLite cell still overran in each case.
+The ninth cell's failed tick included 318.34 ms in the scanner and
+converter, leaving 749.85 ms outside them. These failures triggered
+[revision 2](../../rfcs/2026-12-31-ltap-boundaries.md#revision-2-overlap-cold-catalog-planning).
+All elapsed times include planning and connection setup on the revised
+path. Each check runs on a separate fresh backend within that tick.
+EXPLAIN warms the backend's catalog caches. No backend survives the
+refresh. Peak validation connections rise to four.
+
+The new migration test on ARM64 against 020ee86 (c31before) failed at
+Connections.capture when the attached Pageserver lacked an HTTP port.
+This is a distinct failure from a network outage. The new code retains
+each storage node's HTTP and PG ports across attachment and spawn.
+
+#### Revision 3 checks
+
+Independent review accepted overlapping the first check with three
+plans. Require four distinct identity PIDs including the three planned
+backends, six connections, concurrent participation, idle handoff and
+no early fence. Cover parent and planning failures, a lost connection,
+DDL contention and a schema change before the next validation. Verify
+head stability, cleanup and retry. Repeat the C3 matrix unchanged.
+
+Revision 2 (c31b9) passed nine cells with a peak cold refresh of
+851,180 µs. Service TPS and P99 changes were −4.39% and +11.20%
+against Off and +2.17% and −11.25% against SQLite. SQLite P99 was
+25.30% above Off. The twelve-cell run c31b12 failed at cell 12 tick 2
+in 1,005,795 µs. Initial validation took about 100 ms longer than on
+the preceding tick. The scan and conversion took 455,979 µs. This
+motivated [revision 3](../../rfcs/2026-12-31-ltap-boundaries.md#revision-3-plan-while-validating-the-parent).
+The additional standalone and functional runs queued for revision 2
+were reassigned to revision 3 before launch. Both partial and complete
+revision 2 TP results are retained.
+
+#### CI and original machine
+
+The [PR workflow](../../../.github/workflows/build_and_test.yml)
+includes x64 release PG17 without LFC and has no path condition on
+this build job. Implementation, test and runner changes all reach
+the same matrix for eligible PRs. The [local build workflow](../../../.github/workflows/_build-and-test-locally.yml)
+enables testing and installs the binary targets from Cargo metadata,
+including the [testing scanner](../../../safekeeper/Cargo.toml).
+The unrestricted, unsanitized x64 release step uses tokio-epoll-uring.
+The [runner](../../../scripts/ltap_phase4.py) now requires 18 physical
+and five service cases. A static comparison matched the test functions
+and rejecting each individual omission worked for both suites and the
+manual migration selection. Manual migration requires a private handoff
+path. It stays separate from the local CI process test.
+
+The remote development branch still pointed to de8b218. The local
+series and this delta have no hosted result. No push or hosted job
+was initiated. Two read-only SSH attempts to check the original host
+timed out before login. Its isolated service state remains unknown.
+
+#### Revision 4 checks
+
+Run c31c12 failed on cell 12 tick 5 at 1,006,575 µs, including
+442,531 µs scanning and converting. The preceding five ticks took
+955–992 ms. Over the first eleven cells, the cold median improved
+36.10% against the stage. Process CPU changed −1.08% and write bytes
++1.53%. Initial validation still took about 400 ms on the failed
+tick. Independent review accepted the [split schedule](../../rfcs/2026-12-31-ltap-boundaries.md#revision-4-split-planning-into-two-phases).
+Verify both overlaps with barriers, the same checks, independent PIDs,
+idle transactions, failure before fencing, and failure after fencing
+without publication or leaked backends. Keep the C3 criteria unchanged.
+
+The corresponding c31c9 passed with peak cold time 985,439 µs.
+Service changes were −1.30% TPS and +8.50% P99 against Off and +2.06%
+and −12.28% against SQLite. SQLite P99 exceeded Off by 23.68%.
+Remaining standalone and functional runs in the x86-64 queue were
+moved to revision 4 before starting. ARM64 ran physical and service
+on revisions 2 and 3 with 18/18 and 5/5 on each.
+
+#### Cross-host converter relocation
+
+The [migration gate](../../../test_runner/regress/ltap-service.md#converter-migration)
+c31dmigrate (ltap-6iki1rii, 74.123 s) passed 1/1 with both commands
+exiting 0. The first peer launch selected the Poetry tool interpreter
+and failed on importing psycopg2 before making any connection. With
+the project interpreter, the peer connected within the original
+175-second wait. The new SSH tunnel closed after completion.
+
+The x86-64 driver published 22321120. On ARM64 the worker at epoch 2
+published 22321720 with one scan, 600 WAL bytes, zero rereads and two
+modified pages. Its scanner SHA-256 was
+`2b5208f2a7d92b3855a0f52cc4d9e27ad766547175b94bd91e98e802b14bd717`.
+The receipt matched the peer PID, digest and cut. The catalog manifest
+digest was `8499432c58d1cba860deeef3dd0e2cff907fee0ead5fecb65c750f030804d0fc`.
+The original writer was fenced and the pin survived GC. Epoch 3 on
+x86-64 advanced to 22322392. Exact rows from both roots matched the
+primary after each handoff. After release, GC removed two manifests
+and five distinct keys, each confirmed missing with HTTP 404. A
+second sweep removed nothing. This covers an immutable main mapping
+and a surviving source and catalog, with one peer at a time.
+
+#### Revision 5 checks
+
+Revision 4 c31d12 failed at cell 12 tick 5 with 1,095,145 µs,
+including 470,851 µs before closing the scan stack. Use scheduled_us
+for the deadline because elapsed_us excludes waiting for outstanding
+plans during stack teardown. Against c31stage12 the matching eleven
+cells used 0.45% less Pageserver CPU and 2.28% more write bytes.
+See [revision 5](../../rfcs/2026-12-31-ltap-boundaries.md#revision-5-use-the-same-planning-sequence-in-both-phases)
+for the observed timing windows and hypothesis. Independent review
+required all previous checks plus a per-PID check of lock acquisition
+for planning and actual validation. Keep the same deadline, retry
+interval, TPS, P99, sample count and write-cost checks.
+
+Run c31d9 passed nine cells with a cold maximum of 943,618 µs.
+Service TPS and P99 changes were +0.36% and −0.35% against Off
+and +2.49% and −7.91% against SQLite. SQLite P99 was +8.21%
+against Off. Physical and service passed 18/18 and 5/5 on ARM64.
+The first two-host migration above also used revision 4. The general
+Service path never enters the SQLite planning scope.
+
+#### Revision 6 checks
+
+Revision 5 failed tick 3 of the last cell in c31e12 at 1,162,732 µs.
+The matching eleven cells used 1.73% less Pageserver CPU and 0.02%
+fewer process write bytes than c31stage12. The matching SQLite
+median fell 40.18%. This does not qualify a full rotation.
+Independent review accepted one final [prefetch comparison](../../rfcs/2026-12-31-ltap-boundaries.md#revision-6-prefetch-the-two-final-catalog-reads).
+Keep all revision 5 checks and require the original four live checks
+and two discarded catalog SELECTs on six total connections per tick.
+Check a schema change after the prefetch. Preserve partial results
+and give the extended control its own verdict.
+
+The preceding c31e9 rotation passed with a peak cold refresh of
+803,023 µs. Service TPS and P99 changed −3.41% and +11.55% against
+Off, +3.70% and −11.64% against SQLite. The four-scan control P99
+was +26.24% against Off. On the separate standalone rotation
+c31e6 it was +15.42%, down from +29.37% on c31stage6. The Off
+median also moved from 1,069 to 1,174 µs (+9.82%). The raw SQLite
+P99 changed from 1,383 to 1,355 µs (−2.02%). Do not attribute the
+whole relative change to the reader. ARM64 revision 5 passed 18/18
+physical and 5/5 service. Only the final revision was selected for
+the full x86-64 functional suites.
+
+### Final cold controls
+
+Use the [same invocation and cold profile](../../../test_runner/regress/ltap-service.md#source-sessions-and-history).
+In c31f9 (ltap-90f1fby2), all nine cells completed with 164,068 TP
+samples. Each cell has ten scheduled ticks. All 30 SQLite and 30 Service
+refreshes met the deadline. The three-cell medians and ranges are below.
+TPS changes use signed differences, so a negative value is a loss.
+
+| Arm | TPS (range) | P99 µs (range) | Scheduled median / peak µs | TPS vs Off | P99 vs Off |
+| --- | --- | --- | --- | ---: | ---: |
+| Off | 1876.7 (1866.3–1877.6) | 1067 (1062–1152) | — | — | — |
+| SQLite | 1773.9 (1731.1–1818.8) | 1255 (1241–1400) | 356391.5 / 739331 | −5.48% | +17.62% |
+| Service | 1820.1 (1798.1–1844.2) | 1176 (1136–1219) | 286194 / 392195 | −3.02% | +10.22% |
+
+Service gained 2.60% TPS and reduced P99 by 6.29% relative to SQLite.
+The maximum SQLite cell P99 was 1,400 µs. The median test passes
+despite this variation. Compared with c31e9, the SQLite scheduled
+median decreased 8.00%, TPS rose 0.41% and P99 fell 5.14%. Service
+TPS and P99 moved −0.65% and +0.60%. Total Pageserver process CPU
+fell 1.50% and write bytes stayed at 28,119,040.
+
+The extended run c31f12 (ltap-r2qvdque) **failed**. In the final
+SQLite cell, scheduled times in µs were 833240, 779386, 790776, 765073,
+841037, 866980, 937349 and **1002000**. Tick 7 included 443907 µs
+in the scan and conversion, leaving 558093 µs outside that measurement.
+The first two attachment windows from the scheduled start took about
+406 and 88 ms, including work before each response. The two post-scan
+windows took about 11 and 7 ms. This tick read one CLOG segment and
+performed four WAL scans. It reread 784848 bytes. The slowest Service
+and prior ticks were 527841 and 576541 µs. No completed third SQLite
+cell or full comparison exists. Retain this failure regardless of the
+outcome of one additional identical twelve-cell run for variability.
+Stop changing the order of the catalog reads.
+
+Compare only matching completed cells of each stage and final pair.
+These figures cannot qualify the incomplete rotations.
+
+| Cells | Arm | TPS stage → final | P99 µs stage → final | Scheduled median ms stage → final |
+| --- | --- | --- | --- | --- |
+| 1–8 of 9 | Off | 1845.6 → 1876.7 (+1.69%) | 1156 → 1067 (−7.70%) | — |
+| | SQLite | 1785.95 → 1774.95 (−0.62%) | 1322.5 → 1320.5 (−0.15%) | 545.27 → 334.05 (−38.74%) |
+| | Service | 1860 → 1820.1 (−2.15%) | 1148 → 1176 (+2.44%) | 292.55 → 286.19 (−2.17%) |
+| 1–11 of 12 | Off | 1859 → 1853.4 (−0.30%) | 1119 → 1134 (+1.34%) | — |
+| | SQLite | 1784.8 → 1768.4 (−0.92%) | 1294 → 1316.5 (+1.74%) | 614.00 → 343.48 (−44.06%) |
+| | Service | 1810.8 → 1862.8 (+2.87%) | 1227 → 1136 (−7.42%) | 355.95 → 372.64 (+4.69%) |
+| | Prior | 1867.8 → 1859.3 (−0.46%) | 1133 → 1096 (−3.27%) | 330.45 → 327.15 (−1.00%) |
+
+The eight-cell CPU total moved from 42.39 to 41.46 s (−2.19%).
+Write bytes moved from 24,862,720 to 24,797,184 (−0.26%). For eleven
+cells, CPU moved from 64.00 to 63.37 s (−0.98%) with 34,365,440
+bytes in each run. Against the same eleven cells of c31e12, final
+CPU rose 0.76%, write bytes rose 0.02% and the SQLite scheduled
+median fell 6.48%. SQLite TPS fell 2.52% and P99 rose 4.44%.
+These process counters exclude the incomplete last cell. They cannot
+bound long-term compaction or total device writes.
+
+#### Standalone SQLite
+
+The original storage-tp suite c31f6 (ltap-bst1_48s) passed all six
+cells, 112,377 samples and 30 refreshes. SQLite TPS was 1820.3
+(1808.7–1882.5) versus 1894.4 (1884.6–1947.2) for Off, down 3.91%.
+P99 was 1252 µs (1166–1408) versus 1064 (1054–1067), up 17.67%.
+The scheduled median and maximum were 277836 and 491944 µs.
+
+Against c31stage6, SQLite TPS rose 3.82%, P99 fell 9.47% and the
+scheduled median fell 44.71%. Off TPS and P99 moved −0.44% and
+−0.47%. Against c31e6, SQLite TPS rose 1.78%, P99 fell 7.60% and the
+scheduled median fell 9.23%. Off TPS rose 2.51% and P99 fell 9.37%.
+The three-cell median passed the original 20% check. Individual
+cells still varied widely, including a 1408 µs P99. This short
+standalone run does not reproduce the history of a twelve-cell run.
+
+#### Integration checks
+
+The final code ran on ARM64 with the standard filesystem engine.
+Physical passed 18/18 in 131.419 s (ltap-wb1eivku) and service passed
+5/5 in 177.340 s (ltap-mr3j5v_4). The service suite uses a separate
+process for the second converter. The manual test follows below.
+
+The following root commands passed on the final Python delta.
+
+```sh
+poetry run ruff format --check .
+poetry run ruff check .
+```
+
+Running `poetry run mypy .` in the existing workspace stopped at two
+unrelated copies of csn_horizon in ignored test output. With tracked
+inputs and the two new Python modules in a clean directory and the
+project environment, the same command passed all 377 files. An early
+attempt with an extra runtime PyArrow path produced a no-any-return
+diagnostic in unchanged ltap_scale.py at line 178. The clean check used
+the project environment without that optional import path.
+
+On x86-64, the focused identity regression c31fdirect passed 1/1 in
+8.595 s. With the CI step's tokio-epoll-uring engine, c31fphysical
+(ltap-3fao8uzv) passed 18/18 in 153.340 s. The test compares the old
+nine fields, unsupported input rejection, backend counts and lock
+order, idle handoff, both concurrent phases, primary error retention,
+disconnection, publication refusal after DDL and a successful retry.
+
+On the same engine c31fservice (ltap-xl2dt_m1) passed 5/5 in
+190.825 s. The same-host converter took over in epoch 2, published
+22321664 and returned control for epoch 3 at 22322280. The other
+cases covered batch reads, publication and GC, restore and replica
+SQL. For both architectures, collection and JUnit names agreed
+exactly with no skips, retries or failures in either final suite.
+
+#### Final cross-host run
+
+The manual migration c31fmigrate (ltap-vbiun_xq) passed 1/1 in
+56.104 s. Both processes exited 0 on the first attempt. The final
+reader, service and migration code digests agreed across hosts.
+The x86-64 driver and ARM64 peer used their native scanners. The
+architecture, PID 585778, scanner digest, parent and cut in the
+peer output matched the driver. The initial, remote and returned
+cuts were 22321120, 22321720 and 22322336 in epochs 1, 2 and 3.
+The peer scanned 600 WAL bytes in one pass with zero rereads and
+two modified pages. The catalog manifest digest at epoch 2 was
+`6857732b4174f3b05c391cf198d4a181e3af443f2c89fd2b023a02009c44f89b`.
+The old writer failed, both roots matched the primary, GC preserved
+the pin, and after release two manifests and five unreachable objects
+were removed. Each GET returned HTTP 404. The next sweep was empty.
+The private transfer file on the driver disappeared and the loopback
+tunnel closed. The source, catalog, bucket and main mapping remained
+in place throughout.
+
+#### Reverse-order controls
+
+The first 020ee86 rotation for each protocol preceded the corresponding
+final run. They were separated by intermediate revisions. In chronological
+order, c31stage9 preceded the first serial nine-cell trial and c31stage12
+preceded the first serial twelve-cell trial. The six-cell baseline ran
+after revision 4. The first full x86-64 functional suites ran after
+the final performance runs. Each candidate first passed the focused
+test on that host. ARM64 functional checks ran independently.
+
+Reverse the order for the second comparison on the same host. For each
+protocol run the identical candidate first and the unmodified stage
+second, each on its own cluster, in order 12, 9, 6. Use the already
+planned single repeat for 12. Compare only the common completed cells
+of each pair. The three within-run rotations compare the arms. The two
+between-run orders measure reproducibility across versions. Do not
+pool samples across runs or replace a failure with a later success.
+
+The second final twelve-cell rotation c31repeat12 (ltap-s9athb_o)
+passed the Service runner with 220,956 samples. All 90 refreshes
+finished within one second. The slowest cold SQLite tick left
+27,763 µs of margin. Across the matching eleven cells of the two final
+runs, the SQLite scheduled median changed from 343478 to 326672 µs
+(−4.89%). CPU changed +1.01% and write bytes +0.75%.
+
+| Arm | TPS (range) | P99 µs (range) | Scheduled median / peak µs | Service TPS vs arm | Service P99 vs arm |
+| --- | --- | --- | --- | ---: | ---: |
+| Off | 1899 (1817.5–1907.3) | 1119 (1070–1181) | — | −1.62% | +1.25% |
+| SQLite | 1759.2 (1720.6–1839) | 1343 (1212–1378) | 408372.5 / 972237 | +6.20% | −15.64% |
+| Prior | 1857.2 (1825–1877) | 1138 (1134–1144) | 323205 / 542118 | +0.60% | −0.44% |
+| Service | 1868.3 (1855.2–1870.3) | 1133 (1117–1146) | 358011 / 521687 | — | — |
+
+SQLite lost 7.36% TPS against Off and increased P99 by **20.018%**
+(1343/1119 − 1). This exceeds the 20% limit for SQLite as a candidate
+on this longer workload. The service-tp runner tests Service against
+its controls. Its zero exit does not qualify SQLite independently,
+and the initial deadline miss still blocks the extended comparison.
+
+In cell 12 tick 7, the repeat took 968686 µs, including 481045 µs
+in the scan and 487641 µs outside. Compared with the failed tick
+the inner time rose 37138 µs and the remaining time fell 70452 µs.
+At the peak on tick 9 the split was 480199 and 492038 µs. The combined
+cost leaves little margin. A change to the final validation steps
+alone cannot guarantee the deadline. The timings do not isolate a
+single cause for run-to-run variation.
+
+Stage run c31back12 (ltap-rbd0rwn1) failed at tick 0 of cell 12 in
+1,177,040 µs. On the common first eleven cells, Pageserver CPU moved
+from 64.63 to 64.01 s (−0.96%) and write bytes from 34,496,512 to
+34,623,488 (+0.37%). The SQLite scheduled median decreased from
+591331.5 to 326672 µs (−44.76%). The stage to final changes were
+as follows.
+
+| Arm | TPS | P99 µs | Scheduled median µs |
+| --- | --- | --- | --- |
+| Off | 1895.2 → 1899 (+0.20%) | 1086 → 1119 (+3.04%) | — |
+| SQLite | 1802.4 → 1779.8 (−1.25%) | 1237.5 → 1295 (+4.65%) | 591331.5 → 326672 (−44.76%) |
+| Service | 1824.7 → 1868.3 (+2.39%) | 1131 → 1133 (+0.18%) | 362400.5 → 358011 (−1.21%) |
+| Prior | 1854.1 → 1857.2 (+0.17%) | 1108 → 1138 (+2.71%) | 330875.5 → 323205 (−2.32%) |
+
+The second nine-cell rotation c31repeat9 (ltap-co1s3vbx) passed
+with 166,901 samples and all 60 refreshes on time.
+
+| Arm | TPS (range) | P99 µs (range) | Scheduled median / peak µs | TPS vs Off | P99 vs Off |
+| --- | --- | --- | --- | ---: | ---: |
+| Off | 1894.8 (1885.6–1926.5) | 1045 (1033–1068) | — | — | — |
+| SQLite | 1781.4 (1774.3–1833.1) | 1247 (1220–1345) | 354286 / 694528 | −5.98% | +19.33% |
+| Service | 1875.8 (1840.2–1878.4) | 1080 (1063–1123) | 280913.5 / 377858 | −1.00% | +3.35% |
+
+Service gained 5.30% TPS and reduced P99 by 13.39% against SQLite.
+Stage c31back9 (ltap-80ttg_2h) failed in cell 9 tick 2 at 1,265,044 µs.
+For the first eight cells, Pageserver CPU moved from 43.86 to 42.19 s
+(−3.81%) and write bytes from 25,190,400 to 25,260,032 (+0.28%).
+Relative to the stage, Off TPS and P99 moved +0.26% and −1.04%,
+SQLite +2.10% and −4.75% and Service +0.41% and −2.88%. The matching
+SQLite scheduled median fell from 547283 to 309422.5 µs (−43.46%)
+and Service from 291650.5 to 280913.5 µs (−3.68%).
+
+The second standalone run c31repeat6 (ltap-365229ar) passed with
+111,985 samples and 30 refreshes. Off TPS was 1906.1 (1904.2–1915.7)
+and P99 was 1079 µs (1035–1079). SQLite TPS was 1813.9 (1813.7–1844.9)
+and P99 was 1266 µs (1203–1280), changes of −4.84% and +17.33%.
+Its scheduled median and maximum were 280534.5 and 511355 µs.
+The stage also passed this time. In c31back6 (ltap-5ctojpd3), SQLite
+P99 was 1226 µs against 1078 µs (+13.73%). This variation in the
+baseline limits attribution of the first P99 improvement. Against
+this second stage run, final Off TPS and P99 moved +0.49% and +0.09%,
+SQLite −1.46% and +3.26%. The SQLite scheduled median decreased
+43.18% from 493749.5 µs.
+
+#### Final disposition
+
+The remote test overlay contained 51 LTAP Python files matching the
+stage and 53 matching the candidate, including the two new modules.
+The candidate digests also matched on ARM64. The remote overlay
+excluded unrelated tests. The nine installed PG and Neon binary
+checks passed, as did the scanner and frozen publisher digest checks.
+At 05:01 UTC on the replacement machine the serial run lock was free,
+the migration files were gone, only SSH and DNS listeners remained
+and there were no live test service processes. The forwarded local
+ports had closed. This check does not establish the original host's
+state.
+
+C1 functional coverage and C2 migration passed. Both nine-cell and
+standalone rotations passed on the candidate. C3, B5 and H4 remain
+blocked by the extended deadline failure. The longer SQLite control
+also exceeded the P99 limit on the complete repeat. Keep the cold
+reader experimental. It adds catalog reads and raises the peak
+number of source connections. The evidence covers the original
+short workload and a fixed two-host mapping. Hosted CI and the
+original host check remain open under C4. The server protocol,
+PG build, tenant defaults and format are unchanged.
+
+Independent review reproduced the original and reverse comparisons
+from the saved samples, checked collection against JUnit, examined
+the source digests, migration receipt and teardown records, and
+verified the fourteen-file patch against 020ee86. The reviewer
+confirmed the scoped functional passes and the remaining C3 and C4
+blockers without rerunning the remote tests. Overall acceptance,
+merge readiness and production readiness remain unestablished.
+
+### Review hardening matrix
+
+Use the reviewed revision 6 tree as the immediate control. The
+original changes start at 020ee86. Do not change the seven lock
+acquisitions, four independent checks, WAL format or catalog protocol.
+
+* D1. Hold only the second advisory lock exclusively. Fail preparation
+  and check connection closure and availability of the first lock
+  before the enclosing stack exits. Exercise nested use and exhaustion
+  without silent reconnection. Retain the physical suite's success,
+  DDL, error precedence, disconnect and retry checks.
+* D2. Reject duplicate nodes per role before catalog access and an
+  invalid destination before cluster setup. Check the local child with
+  a fixture-resolved binary directory, empty and explicit scanner
+  settings, and a round trip with a native scanner on another host.
+* D3. Compare the same negative cases before and after repair. Run
+  physical and service on the replacement host, check collection,
+  JUnit, Python checks, docs, teardown and independent acceptance.
+  The repair does not target TP performance. Prior measurements
+  describe revision 6 only. The extended comparison remains open.
+
+#### Negative controls and repair
+
+On 2026-12-31 the control was the reviewed revision 6 overlay on
+020ee86. The six Python files touched by this follow-up were compared
+by SHA-256 between the local sources and the test copies. The harness
+and the dedicated `testing` build use the same replacement host as
+the preceding tests. Use PG17.5, release, LFC off and zero retries.
+
+* With the original migration test and no `NEON_BIN`, h31noenv failed
+  with `KeyError: 'NEON_BIN'` in the local peer. The pytest fixture
+  had already located the build, but the child lacked the variable.
+  With `LTAP_WAL=''`, h31empty failed in the initial publication
+  with an empty executable name (errno 13), before the peer could
+  calculate its scanner digest. Each invocation exited 1.
+* The new tests over the original implementation, h31red, failed
+  2/2. Under contention for the second advisory lock, the first
+  transaction lock had been acquired and the connection was still
+  open when preparation returned an error. A failed try-lock returns
+  false without aborting the transaction. A PostgreSQL statement
+  error need not retain those locks. The second test observed a
+  registration error for duplicate Pageserver IDs, proving that the
+  old peer had reached the catalog lookup.
+* The old migration CLI accepted a missing parent and a dangling
+  symlink as far as build checks in a deliberately empty installation.
+  The repaired CLI returned 2 before creating the test output for
+  both inputs, a relative path and an existing file. The occupied
+  entries remained intact.
+
+The focused command for h31both used the project's standard target
+layout, the phase four dependencies and `LTAP_WEED`. Run from the
+repository root with the PG17 release environment.
+
+```sh
+env -u NEON_BIN LTAP_PHASE4=1 LTAP_SERVICE=1 LTAP_WAL='' \
+    ./scripts/pytest -n 0 --reruns 0 -o xfail_strict=true \
+    test_runner/regress/test_ltap_migrate.py::test_ltap_migrate -ra
+```
+
+With the repair, h31both passed 1/1 in 49.100 s, including a real
+publish, a local process takeover and return. The peer scanner
+digest matched the installed release helper. Both the digest check
+and the actual WAL execution now use the same scanner selection.
+The test also covers an explicit relative path and a command on PATH.
+The remote peer continues to require its own local `NEON_BIN`.
+
+#### Functional checks after the review
+
+Run the [phase four](../../../test_runner/README.md#ltap-phase-four)
+physical and service suites with the pinned object server and an
+explicit `LTAP_WAL`. ARM64 used std-fs. The x86-64 runs used
+tokio-epoll-uring. The new assertions run inside the two existing
+mandatory tests. The collection checker rejected every single-case
+omission in the 18 physical, five service and one manual selection.
+
+The physical test holds advisory key 1 until the failed reader has
+closed, then obtains key 0 exclusively under a five-second lock
+timeout while the outer stack is still alive. It also rejects nesting
+with and without a parent, switching an active cold reader to pooled
+sessions and consuming more than the planned connections. No fallback
+connection may open. The migration test distinguishes a duplicate ID
+in each role from an invalid registration and checks that the epoch
+and head remain unchanged. It also checks CLI preflight and scanner
+selection before running the local peer.
+
+| Host | Suite | Result directory | Tests | JUnit seconds |
+| --- | --- | --- | ---: | ---: |
+| ARM64 | physical | ltap-l7r6t4db | 18/18 | 158.872 |
+| ARM64 | service | ltap-8f13kkpt | 5/5 | 183.290 |
+| x86-64 | physical | ltap-6a7nxfqc | 18/18 | 153.420 |
+| x86-64 | service | ltap-lw1fxoem | 5/5 | 196.325 |
+| x86-64 | incremental | ltap-3_4ge4mi | 10/10 | 183.310 |
+| x86-64 and ARM64 | migrate | ltap-be4b8sok | 1/1 | 59.129 |
+
+The [phase three](../../../scripts/ltap_phase3.py) incremental suite
+ran because scanner selection is shared. It and the manual migration
+used std-fs on the driver. The peer used its own ARM64 scanner.
+All post-repair collections matched JUnit with no skips or retries.
+The manual driver and peer exited 0. Epochs 1, 2 and 3 published
+22329392, 22329992 and 22330608 respectively. The receipt agreed
+on the peer PID, scanner digest and cut. The peer scanned 600 WAL
+bytes once, modified two pages and reread zero bytes. After pin
+release the driver checked HTTP 404 for all five retired objects.
+The private handoff and tunnel were removed. At 07:39 UTC the run
+lock was free and no live test services or test listeners remained
+on the replacement host.
+
+Ruff formatting and lint passed from the repository root. The
+workspace mypy run encountered the pre-existing duplicate csn_horizon
+modules in ignored output. A clean copy of the tracked Python inputs
+and both new modules passed mypy on 377 files. The documentation
+examples passed shell syntax checks. The two patch scopes were
+checked for whitespace and replayed against their respective inputs.
+This follow-up targets failure cleanup and configuration validation.
+The TP rotations were not repeated. Neither the extended deadline
+failure nor the hosted CI and original machine checks are closed.
+
+Independent review checked the full delta and the follow-up patch,
+replayed the recorded results, matched JUnit to the required suite
+selections, and confirmed the failure controls and cleanup. It did
+not rerun the remote tests. The regular CI runner sets NEON_BIN, so
+the unset case relies on the focused command above. Hosted timing
+against the 20-minute job step remains unverified.
