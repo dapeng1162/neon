@@ -23,3 +23,78 @@ Each increment includes its module notes and permanent tests. See
 
 Acceptance covers the isolated v1 experiments, the split deployment and
 the [on-host suites](../ltap-consistency/VERIFICATION.md#on-host-integration-on-2026-12-30).
+The follow-up below covers the resident worker, catalog and explicit SQL.
+Automatic replica routing and production approval remain open.
+
+## Remaining storage boundaries
+
+USER LOCKED. Complete the three remaining storage boundaries and integrate
+on the designated remote host. Delete completed items from the task list.
+No commit or push. Baseline de8b218 plus S1–S5 and previous integration,
+pre-change file inventory 39b49e997331bbad750ed669f2516b367b6c7c4df5fb0a9e388d31d10b3613b3.
+[Service v1](../../rfcs/2026-12-30-ltap-service.md) ACCEPTED.
+Reassess if snapshot fencing, durable publication or exact recovery fails.
+
+| ID | Scope and dependencies | State |
+| --- | --- | --- |
+| B1 | Batch scanner, Direct and differential tests | DONE (local) |
+| B2 | Resident service, catalog, object and cross-host tests using B1 | BLOCKED (two-host rerun) |
+| B3 | Native import and recovery using B1 and B2 | DONE (local) |
+| B4 | Explicit replica SQL and shared analysis using B2 | DONE (local) |
+| B5 | Performance, CI, remote integration and independent review | BLOCKED (remote integration) |
+
+Approved adjustments to v1 after reproducing failures in integration.
+
+* List the private prefix under the reacquired state lock and reread
+  the live set on that connection before deleting. A disconnected
+  collector must fail before deleting a successor's uploads.
+* Carry the actual preceding WAL boundary in the batch result and pass
+  it to historical fullbackup. Reject a missing predecessor or mismatched
+  signals. The legacy single-request format stays unchanged.
+
+See the [service evidence](VERIFICATION.md#resident-service) for local,
+split-host and on-host scope. A local pass cannot close B5.
+
+B5 exceeded the TP P99 limit on its first comparison. The independently
+reviewed revision limits catalog connection reuse to each side of one
+synchronous call. Maintain separate transactions, existing locks and
+fail-on-disconnect behavior. Include connection counts and a disconnect
+regression. Repeat service, both comparisons and the site gate where
+reachable. Preserve the first result.
+
+After the second P99 failure, independent review accepted worker-private
+reuse of idle primary sessions and the S3 client. Verify idle backend
+identity, fail on a lost backend, discard connections on error and
+reattach without caching validation results. Keep all comparisons and
+data checks unchanged.
+
+The third TP comparison still exceeded the off P99 bound. Independent
+review approved reusing HTTP connections per storage node in the
+publisher. Preserve every validation, timeout and retry policy. Keep
+the scheduling priority fixed. Count client creation and responses
+separately. Rebuild all clients when the publisher reattaches.
+
+Independent final review accepted the local functional and performance
+results. B2 and B5 require restored SSH access to check and stop the
+isolated test processes and complete the final two-host and on-host
+tests. Confirm the scope of the updated source transfer before deploying.
+See [outstanding gates](VERIFICATION.md#outstanding-gates). No merge or
+production approval.
+
+## Review fixes
+
+User requested verification and repair of review findings 1 through 8
+against de8b218 plus the prior service worktree (32-file digest
+725564ddc13a0a790d44e41356695be3c8a83779fd3442958b1f41d116b6de97).
+[Handoff design](../../rfcs/2026-12-30-ltap-service-handoff.md).
+B2–B5 results above predate the review repairs. Follow the
+[revised results](VERIFICATION.md#review-fixes). Preserve
+unrelated local files, exclude them from delivery and keep release
+decisions separate from source review.
+
+| Scope | Owner | State |
+| --- | --- | --- |
+| H1 Publication, GC, leases, service failure and peer | Service worker | DONE (local) |
+| H2 Replica SQL, engine protocol and cancellation | Statement worker | DONE (local) |
+| H3 Backup failure cleanup | Lead | DONE (local) |
+| H4 Delivery isolation, verification, CI and evidence | Lead and verifier | BLOCKED (target SSH and hosted CI) |

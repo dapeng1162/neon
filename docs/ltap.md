@@ -344,6 +344,24 @@ reader consumes this private catalog. See the
 [design](rfcs/2026-12-30-ltap-storage.md) and
 [acceptance matrix](features/ltap-storage/VERIFICATION.md).
 
+### Resident publication and replica SQL
+
+The [resident publisher](../test_runner/regress/ltap-service.md) uses
+one WAL stream for all four heaps, a separate PostgreSQL catalog for
+writer epochs, heads and reader leases, and persistent S3 objects.
+[Catalog v2](rfcs/2026-12-30-ltap-service-handoff.md) transfers a
+reader lease in the publication transaction. Uploads and collection
+coordinate separately from the state row. Use a fresh database and
+prefix when switching versions.
+It can supply physical heap groups for a historical, single-owner Neon
+import with a retained native backup. A trusted [replica SQL function](../test_runner/regress/ltap-statement.md)
+and an independent process read the same pin. Establishing the standby
+snapshot can block concurrent writers. This opt-in experiment requires
+trusted hosts, cooperative DDL, fixed partition trees and a fresh
+registration after a history change. The existing integer provider and
+the standard compute and storage paths are unchanged. See the
+[service design](rfcs/2026-12-30-ltap-service.md).
+
 ## Qualification boundary
 
 The [initial architecture](rfcs/2026-12-18-ltap-baseline.md) defines the

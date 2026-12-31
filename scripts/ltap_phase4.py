@@ -28,6 +28,7 @@ SERVICE = {
     "test_runner/regress/test_ltap_batch.py": ("test_ltap_batch",),
     "test_runner/regress/test_ltap_service.py": ("test_ltap_service",),
     "test_runner/regress/test_ltap_restore.py": ("test_ltap_restore",),
+    "test_runner/regress/test_ltap_statement.py": ("test_ltap_statement",),
 }
 PHYSICAL = {
     "test_runner/regress/test_ltap_codec.py": ("test_ltap_codec", "test_ltap_summaries"),
@@ -62,6 +63,7 @@ def main() -> None:
             "service",
             "service-tp",
             "site",
+            "statement-perf",
             "all",
         ),
         default="all",
@@ -73,7 +75,7 @@ def main() -> None:
         os.environ["LTAP_SITE"] = "1"
         run_cases({"test_runner/regress/test_ltap_site.py": ("test_ltap_site",)})
         return
-    if args.suite in ("service", "service-tp"):
+    if args.suite in ("service", "service-tp", "statement-perf"):
         if not os.getenv("LTAP_WEED"):
             parser.error("pass LTAP_WEED pointing at the pinned object server")
         os.environ.update(LTAP_PHASE4="1", LTAP_SERVICE="1")

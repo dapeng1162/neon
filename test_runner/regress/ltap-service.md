@@ -22,6 +22,9 @@ the service, reap the child and start a new writer. An unclaimed token
 expires after 30 seconds. Reload the durable head after uncertain commit.
 The process stays up between requests. It has no autonomous scheduler.
 Each refresh still launches a decoder and reads the complete parent.
+The [SQL coordinator](ltap-statement.md) obtains its own fresh cut and
+establishes a replica snapshot before releasing the primary barrier.
+
 Only the serial worker reuses source PG sessions, an S3 HTTP client
 and one HTTP session per Pageserver, Safekeeper and storage controller
 across requests. Each request still checks placement, source history
@@ -153,10 +156,11 @@ after the run. This test does not simulate a failure of the catalog host.
 Use the same toolchain, dependency lock and release options for both
 scanner builds. Save the stage binary built from de8b218 before rebuilding
 the candidate. Keep the original scanner at LTAP_WAL_CONTROL and the
-candidate at LTAP_WAL. Run the comparisons serially on an idle host.
+candidate at LTAP_WAL. Run the two comparisons serially on an idle host.
 
 ```sh
 ./scripts/ltap_phase4.py --suite service-tp
+./scripts/ltap_phase4.py --suite statement-perf
 ```
 
 See the [measurement protocol](../../docs/features/ltap-storage/VERIFICATION.md#resident-service).
@@ -173,4 +177,4 @@ parent and published image reads. GET includes LIST. PUT counts actual
 new objects. DELETE includes collection in every enabled service tick.
 The startup probe is excluded. Backlog is WAL flush distance from X,
 including writes on an unrelated table. Use service-tp.json to recompute
-per-cell TPS and nearest-rank P99.
+per-cell TPS and nearest-rank P99 and statement.json for SQL timing.

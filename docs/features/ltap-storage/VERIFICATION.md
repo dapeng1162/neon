@@ -183,10 +183,581 @@ successfully.
 
 ## Resident service
 
-Run the publication and handoff tests with the [service instructions](../../../test_runner/regress/ltap-service.md).
+PG17 testing release with persistent SeaweedFS S3 and a disposable PG catalog.
+Check exact collection, JUnit and exit status through phase four. Preserve
+the old physical suite. Run the new functional suite in the same PG17 CI job.
+Multi-host and performance runs are separate acceptance gates.
 
-Run off/SQLite/service, SQLite/service/off and service/off/SQLite serially. Each ten-second cell follows two seconds of client warmup. Require all ten ticks to finish within their one-second budgets. Compare median TPS and median per-cell nearest-rank P99 with each control. Fail for a regression over 20% on either metric.
+| ID | Required observations and counterexamples | Status |
+| --- | --- | --- |
+| B1 | One streamed interval vs four identical legacy intervals, matching deltas and pending, commit-only, abort, truncate, invalid batch | LOCAL PASS |
+| B2 | Repeated publication by one service, persistent PUT/GET/LIST/DELETE, failed publication, stale writer and takeover, process restart, remote reader survives collection until release, expiry, corruption, retry | LOCAL PASS, SITE BLOCKED |
+| B3 | Strip main files at X, reject corruption and missing inventory, import rebuilt native backup, compare SQL at X after later source writes, update and restart | LOCAL PASS |
+| B4 | Real replica statement under login role and same-snapshot PG oracle, concurrent change, lag, revoke, RLS, AP-2 equivalence, input/result/IPC limits and live cancellation, retry | LOCAL PASS |
+| B5 | Exact new and affected suites remotely, CI selection and omission checks, root checks, independent review, serial measurements | LOCAL PERFORMANCE PASS, REMOTE BLOCKED |
+
+For TP keep the earlier measurement protocol with three rotating triples
+(off, existing four-scan SQLite, resident S3), ten hot refreshes per enabled
+cell, separate client, 2 s warmup and 10 s sampled. Compare median TPS and
+nearest-rank P99 against both controls, 20% maximum regression for each.
+Log request counts, GC, backlog and scan bytes. For SQL use the identical
+unmodified native replica path for both references. Compare the same ordered
+grouped join on duplicate keys, one worker, one warmup and three alternating
+pairs on the same host. Gate each comparable median latency at 20%. Report
+speedup only for a faster complete SQL path. Separate setup including locks,
+fresh publication and replay from repeated statements in the pinned snapshot.
+
+Independent design review approved v1 with these requirements.
+
+* Reject empty, oversized, duplicate and mixed batches before connecting.
+  Validate all source fields, port, anchors, bounds and marker.
+* Reacquire the catalog lock and rebuild the live set after manifest GC
+  commits. Exercise an actual second host holding a pin and reading S3,
+  and a fenced old publisher after takeover. Only an identical cut may retry.
+* Bind native remainder, all four files, generation, digests and X.
+* Wait on a separate monitor before creating the replica snapshot. Retain
+  both primary locks through access checks. Bind the single-use request
+  to the authorized backend and reject other callers. Check pin cleanup.
+* Use 2,000 identical join keys on each side (4 million matches), one
+  client and one thread. Include IPC and full result consumption. Time
+  first use including setup separately from repeated SQL. No AP-2 detail
+  result in the SQL performance comparison.
+
+### Local service evidence on 2026-12-30
+
+Use the [service instructions](../../../test_runner/regress/ltap-service.md)
+and the same ARM64 testing server builds as the earlier local integration.
+PG17.5, std-fs, LFC off, synchronous commits, Safekeeper fsync enabled.
+Use PG17 for the independent catalog and SeaweedFS 4.07 on loopback.
+The release testing scanner uses opt-level 1, debug 0, the locked workspace
+and the same toolchain for both builds. SHA-256 for the de8b218 control
+is `44c7f2a701d5953301e177bc65c296abf5e2e1df7294e00ff461fcc008fc9939`
+and for the batch binary
+`2b5208f2a7d92b3855a0f52cc4d9e27ad766547175b94bd91e98e802b14bd717`.
+The bounds evidence bundle contains collection.txt and results.xml.
+Check the exact case names, JUnit results and successful process exit.
+The initial 32-file manifest digest before connection changes is
+`45085e11d7e79f36100fe0ee073017a03cdc4430867de686c766f767936a11e0`.
+
+* B1. Five cuts took five batch streams and twenty single-heap controls
+  in the Safekeeper log. The deltas matched, including commit-only and
+  rollback revisits of two and one pending pages respectively. The next
+  stream rejected truncation. Invalid batches never opened a stream.
+* B2. The initial service regression recorded 122 GET including LIST, 15 PUT
+  and 3 DELETE through its instrumented client. Two failed-publication
+  objects and one superseded physical group became unreachable. The
+  initial visible batch was shared. Counting it as dead would be wrong.
+  Tested process kill, catalog restart, explicit epoch takeover, expiry,
+  stale parent, conflicting retry, corruption and GC during disconnect.
+* B3. At 0/1568040 the predecessor was 0/1567FF8. A separate decoder
+  checked exactly one record. After later writes on the source, exclude
+  all four heap main files from the remainder, discard the native input,
+  rebuild from Parquet and import a new tenant and timeline. Both table
+  comparisons, independent update and compute restart passed. Wrong cut,
+  wrong registration, missing and corrupt groups failed before import.
+* B4. A replica login ran the report with a same-snapshot PG oracle
+  and independent analysis on the same pin. Covered newer replay,
+  paused replay, lost primary locks, revoke, RLS, Arrow, result and
+  framed IPC limits, live cancellation, cleanup and retry.
+
+Three earlier service runs each failed two cases. In service1, losing
+the PG lock during LIST allowed GC to delete a successor's object.
+The corrected ordering passed the disconnect case in service2. In both
+runs historical import without a predecessor refused writable startup.
+See [fullbackup](../../../pageserver/src/basebackup.rs#L125) and
+[import](../../../pageserver/src/import_datadir.rs#L613). The two
+signal checks and explicit WAL predecessor passed in service3. In
+service2 and service3 a newly created bucket could answer HEAD before a
+volume accepted writes. The service fixture now verifies a dedicated
+PUT, GET and DELETE before starting the worker. Measured requests have
+no added retry. The subsequent service suite passed all four cases.
+
+### Split-host scope on 2026-12-30
+
+The initial site1 run used a separate machine for PG and persistent S3.
+The driver passed 1/1 in 34.217 s (ltap-bu43bbmo). Both commands exited
+successfully. The peer claimed epoch 2 and verified all eight references
+at cut 22290632 while the head was 22291248. The stale publisher was
+fenced and its replacement held epoch 3. The driver counted 34 GET
+including LIST, eight PUT and one DELETE. Both converters ran on the
+driver host. This run preceded the GC ordering fix, batch predecessor
+and peer HTTP 404 assertion. The earlier on-host 26-case result also
+predates this change. Neither run qualifies the final candidate remotely.
+
+### First performance comparison and revision
+
+Service-tp (ltap-ntjg3gut) failed the 20% gate with exit 1. All nine
+cells completed. The following values are TPS and nearest-rank P99 in
+microseconds from service-tp.json, in execution order within each arm.
+
+| Arm | First | Second | Third | Median |
+| --- | --- | --- | --- | --- |
+| Off | 1848.0 / 886 | 1875.8 / 796 | 1880.8 / 805 | 1875.8 / 805 |
+| SQLite | 1856.3 / 944 | 1787.9 / 1196 | 1703.0 / 1355 | 1787.9 / 1196 |
+| Service | 1821.8 / 980 | 1858.2 / 870 | 1679.1 / 1348 | 1821.8 / 980 |
+
+Service throughput changed by −2.88% and +1.90% relative to off and
+SQLite respectively. P99 changed by **+21.74%** and −18.06%. All 30
+service updates together used 510 GET including LIST, 60 PUT and 57
+DELETE. Median publication backlog was 53,436 bytes against 34,932 for
+SQLite. Median duplicate WAL bytes fell from 765,132 to zero.
+
+Using cumulative client latencies as approximate offsets, 2.02%, 1.99%
+and 6.28% of service samples exceeded 1 ms in the first 150 ms of each
+second, versus 0.76%, 0.46% and 2.32% in the remaining time. This
+suggests pressure around refreshes. Loop overhead and other scheduling
+effects limit precision. Each steady-state RPC opened twelve catalog
+connections by code inspection, seven in the publisher and five in the
+caller, plus two for collection. Reduce connection setup without
+combining transactions. Hold the workload, thresholds and comparison
+order fixed. The timing data cannot isolate connection setup as the
+only cause of the tail.
+
+Statement-perf (ltap-3nepk7cc) passed 1/1 in 41.647 s at cut 22704208.
+Setup took 863,431 µs and first use including setup took 1,885,510 µs.
+Ordered PG/service pairs took 364894/77770, 258747/73079 and 255289/76537 µs.
+The warm medians were 258747/76537 µs, a 3.38× speedup. This measures
+the four-million-match grouped query in an existing snapshot.
+
+### Catalog connection reuse
+
+The first revision (code.sha256 digest
+`6f30a954c366745444065594c1913bf9aff0fbb93c559879f6e4b2b82419e18e`)
+kept each catalog transaction independent and used one connection per
+side of an RPC. In service-tp2 (ltap-hwwcnfum), all service ticks used
+four catalog connections including GC. GET including LIST, PUT and
+DELETE remained 510, 60 and 57. The median publication backlog was
+48,736 bytes versus 34,616 for SQLite. The 20% gate still failed, exit 1.
+
+| Arm | First | Second | Third | Median |
+| --- | --- | --- | --- | --- |
+| Off | 1852.1 / 714 | 1834.5 / 962 | 1834.8 / 808 | 1834.8 / 808 |
+| SQLite | 1812.3 / 1090 | 1868.3 / 845 | 1852.7 / 897 | 1852.7 / 897 |
+| Service | 1679.2 / 1612 | 1813.9 / 1003 | 1816.3 / 969 | 1813.9 / 1003 |
+
+Throughput changed by −1.14% and −2.09%. P99 changed by **+24.13%**
+and +11.82%. The first service cell was particularly slow. Avoiding
+catalog backend startup alone did not resolve the tail. The publisher
+still opened multiple primary sessions and created S3 clients on the
+critical path of every refresh.
+
+### Affected suites and repository checks
+
+| Suite | Run | Cases | Seconds | Exit |
+| --- | --- | --- | --- | --- |
+| service before connection changes | ltap-ng2ufft1 | 4/4 | 164.546 | 0 |
+| physical | ltap-l9mchw0p | 15/15 | 124.275 | 0 |
+| restart | ltap-07hdy3rl | 2/2 | 118.394 | 0 |
+| incremental | ltap-wdowi0j_ | 10/10 | 162.986 | 0 |
+
+Use phase four for physical and service, phase three for restart and
+incremental. Collection and JUnit agreed without skips or reruns.
+The legacy suites do not exercise the resident connection changes.
+The [PG17 x64 release job](../../../.github/workflows/_build-and-test-locally.yml#L574)
+runs the service suite with testing and LFC off. Hosted CI was not run.
+Independent negative controls included missing, skipped and failed cases.
+
+* `cargo test --offline --locked --release -p safekeeper --features testing --bin ltap_wal`
+  passed 4/4. Targeted rustfmt and Clippy with `--no-deps -- -D warnings`
+  passed. No cargo-nextest was installed. Workspace format reported
+  pre-existing differences in gcs_bucket.rs. The full Clippy script
+  failed on 41 diagnostics in unchanged remote_storage code.
+* Root Poetry Ruff format and lint passed. Root mypy stopped at duplicate
+  csn_horizon modules in ignored test output. A clean source copy using
+  the normal Poetry environment passed mypy on 372 files. An earlier
+  run with the optional runtime PYTHONPATH exposed a no-any-return
+  diagnostic in unchanged ltap_scale.py at line 178.
+
+### Publisher connection reuse
+
+The second revision has 32-file code.sha256 digest
+`caa77a1ea7ab4e876790dc3a435ddda8c4eae0d01865bba1eac1be71e87cd2b2`.
+It retains idle primary connections and one S3 client inside the serial
+worker. Authentication, registration, WAL, lock, object digest, lease and
+catalog checks remain on the request path.
+
+Statement-perf2 passed 1/1 in 42.151 s, exit 0 (ltap-j7h_x14_).
+The cut was 22695936. Setup was 850,772 µs and first use was
+1,913,608 µs including setup. The native replica path is identical
+for the fixed and stage baselines. On one backend with one pinned
+snapshot the three PG/service pairs were 254552/76809, 252950/73668
+and 252219/75113 µs. The medians were 252950/75113 µs, **3.37×**
+or 70.30% lower warm latency against each reference. The join has
+four million matches but returns only eight groups. These results
+include IPC, validation and fetching all rows. They do not establish
+a benefit for first use, a fresh snapshot per query or large outputs.
+
+Service-tp3 (ltap-w6gg3mc9) failed with exit 1. GET including LIST,
+PUT and DELETE stayed at 510, 60 and 57. Median service publication
+backlog was 28,676 bytes, against 34,700 for SQLite.
+
+| Arm | First | Second | Third | Median |
+| --- | --- | --- | --- | --- |
+| Off | 1894.7 / 688 | 1912.8 / 649 | 1922.4 / 670 | 1912.8 / 670 |
+| SQLite | 1876.7 / 821 | 1878.6 / 800 | 1864.4 / 817 | 1876.7 / 817 |
+| Service | 1902.6 / 833 | 1908.3 / 827 | 1899.4 / 842 | 1902.6 / 833 |
+
+Throughput changed by −0.53% and +1.38%. P99 changed by **+24.33%**
+and +1.96%. Absolute service P99 improved, but the off median also
+fell. Timing alone cannot establish why. Each source validation created
+fresh HTTP sessions on all owners, WAL members and the controller. Test
+transport reuse alone while retaining validation and scheduler priority.
+
+Service4 (ltap-ixuxocu0) passed 4/4 in 134.631 s, exit 0. Terminating
+the catalog backend between transactions failed that session. The next
+successful refresh opened two catalog connections. Three source PG
+backends remained idle with no transaction or granted lock. Losing one
+failed the request, preserved the head and drained the entire pool.
+The next call used three new backends.
+
+### Per-node HTTP sessions
+
+The 32-file code.sha256 digest is
+`725564ddc13a0a790d44e41356695be3c8a83779fd3442958b1f41d116b6de97`.
+Service-tp4 (ltap-c_z1mplr) passed 1/1 in 151.822 s, exit 0. Use service-tp.json from the
+[TP driver](../../../test_runner/performance/test_ltap_service_tp.py)
+to recompute TPS as sample count divided by ten and P99 as the sorted
+sample at one-based rank ceil(0.99 × count). All nine cells completed.
+
+| Arm | First | Second | Third | Median |
+| --- | --- | --- | --- | --- |
+| Off | 1837.5 / 957 | 1907.9 / 658 | 1799.4 / 878 | 1837.5 / 878 |
+| SQLite | 1878.4 / 827 | 1866.0 / 835 | 1864.1 / 833 | 1866.0 / 833 |
+| Service | 1894.6 / 814 | 1886.7 / 821 | 1896.9 / 788 | 1894.6 / 814 |
+
+Throughput changed by +3.11% and +1.53%. P99 changed by −7.29% and
+−2.28%. All four comparisons met the threshold. Off P99 varied from
+658 to 957 µs against 788 to 821 µs for service. The change in the
+off median from 670 to 878 µs contributed substantially to the result.
+The second service cell alone was 821 versus 658 µs for off (+24.77%).
+The predeclared median gate passed. The data cannot attribute the entire
+difference to HTTP reuse or guarantee a stable improvement.
+
+All 30 service ticks hit one modified page and one scan, with zero
+duplicate bytes. Median total WAL was 265,312 bytes against 1,041,632
+for SQLite, including 781,224 duplicate bytes in that control. Median
+conversion output was 5,087 bytes in each. The measured scan and conversion
+interval took a median 61,005.5 µs against 58,262.5 µs. Median backlog
+at conversion was 16,040 bytes against 16,548. After publication and
+service collection the medians were 27,124 and 35,316 bytes, with ranges
+18,520–88,104 and 24,600–57,048. These include unrelated WAL. Every
+refresh completed within the one-second deadline.
+
+There were four catalog connections per tick including collection, 60
+PUT, 510 GET including LIST and 57 DELETE in total. GC removed all
+30 old manifests and one or two objects per sweep. Every service tick
+reused client instances, with 316 responses from each of the two
+Pageservers, 128 from the Safekeeper and 384 from the controller in
+total. This counts HTTP responses and client creation. The transport
+may still reconnect sockets.
+
+Statement-perf3 (ltap-ywbz86qd) passed 1/1 in 41.728 s, exit 0,
+at cut 22704208. Setup took 887,441 µs. First use took 1,858,332 µs
+including setup. Warm PG/service pairs in µs were 253391/75195,
+254361/72825 and 253897/74393. The medians were 253897/74393,
+a 3.41× speedup or 70.70% lower latency against both native references.
+The same limits on interpretation apply as for statement-perf2.
+
+Service5 (ltap-_jcxzme2) passed 4/4 in 130.693 s, exit 0. The
+disconnect, session reuse and recovery checks exercised four opens
+per node across the service regression, with 109 controller replies,
+79 per Pageserver and 35 from the Safekeeper. The instrumented client
+recorded 162 GET including LIST, 15 PUT and 3 DELETE. The new failed
+RPC and verification reads are included. The historical cut and
+predecessor matched the first service run.
+
+Loopback3 (ltap-rukmwt1e) passed 1/1 in 10.051 s, exit 0. A local
+diagnostic ran the site driver and routed the peer shell commands
+to local bash in place of SSH. Both processes used real PG and S3.
+The peer verified eight references at 22290632, released the pin and
+observed HTTP 404 on the one collected key after head 22291248.
+The driver counted 42 GET including LIST, eight PUT and one DELETE.
+Both dedicated local servers stopped. Two earlier local diagnostic
+launches failed before the test, first for a missing boto3 environment
+and then for using its client as a context manager. Neither counts as
+a test. This diagnostic cannot replace the two-host gate.
+
+### Independent final review
+
+Local functional and performance acceptance passed. The reviewer checked
+the 32 source hashes, both scanner digests, exact collection, JUnit and
+exit codes for 33/33 cases across physical, restart, incremental, service5,
+service-tp4 and statement-perf3. They recomputed the 168,315 TP samples,
+30 service updates and SQL medians. They also verified the separate
+loopback diagnostic. Review included 24 negative selection and result
+controls. This was a review of test evidence and implementation, without
+an independent performance campaign or live remote rerun.
+Repository-wide failures and outstanding remote integration preclude
+a merge or production recommendation.
+
+### Outstanding gates
+
+SSH to the designated machine timed out repeatedly after site1.
+The final two-host run, on-host build, suite and performance reruns,
+and confirmation of shutdown of the isolated remote PG and SeaweedFS
+processes remain blocked. Recheck those services before reusing the
+host. Use a fresh catalog database and dedicated bucket for the
+[site gate](../../../test_runner/regress/ltap-service.md#two-host-gate).
+Moving actual conversion to another machine is outside the tested
+handoff. Keep native recovery and explicit activation. The experiment
+does not qualify transparent routing, automatic failover or production.
 
 ## Review fixes
 
-Check pin handoff during collection, catalog and publisher disconnects, and S3 lock boundaries.
+* H1. Reproduce the unpinned interval and exercise an interleaved
+  successor and GC. Verify reader progress during object IO, safety
+  of in-flight PUT, loss of catalog session, version isolation,
+  bounded responses, dead workers, cleanup and lease expiry.
+* H2. Fragment engine headers and errors, reject oversized and short
+  frames, malformed text and unauthorized roles. Exercise cancellation
+  under backpressure and reject reuse of failed reports.
+* H3. Inject late errors into both tar operations, check absence of
+  partial artifacts and native data, preserve existing files, then retry
+  the same paths and complete a real import.
+* H4. Run the exact service suite, site where available and the original
+  performance protocol. Compare with native/off, SQLite and the pre-review
+  service in alternating serial cells on the same host. Use the original
+  20% median limits and separate cold setup observations. Review clean
+  delivery inputs and CI selection. Preserve failures and blocked gates.
+
+### Review reproduction on 2026-12-30
+
+The pre-review service and candidate had 32-file source manifest digests
+`725564ddc13a0a790d44e41356695be3c8a83779fd3442958b1f41d116b6de97`
+and `f11c1c67dc447d589d9f423d00f9a58404f0cc756cd4bfc651e188b19f13d08f`.
+Use the same local ARM64 PG17.5 testing build, release scanner and S3
+server as the preceding comparisons. No server binaries changed.
+
+With the new regression assertions on the earlier implementation, three
+individual runs of scripts/pytest with -n 0 and --reruns 0 exited 1.
+Each stopped at its first counterexample.
+
+| Report | Observed failure |
+| --- | --- |
+| repair-red1 | FOR UPDATE NOWAIT from a second connection during PUT could not lock ltap_state |
+| repair-red2 | The fragmented error expected err and received just a NUL byte |
+| repair-red3 | Injecting an exception after copying left both native.tar and remainder.tar |
+
+The repaired [phase four service suite](../../../test_runner/README.md#ltap-phase-four)
+passed all four collected cases in 162.537 s, exit 0 (h-service,
+ltap-i7icmn4n). Both the batch scanner and the following cases ran.
+
+* H1. A second connection acquired the row during PUT, LIST and
+  DELETE. The collector observed an in-flight upload and waited on the
+  advisory lock. A successor advanced the head and collected between
+  commit and reply handling. The transferred lease kept the original
+  image readable. Also checked catalog version refusal, unpin error
+  preservation, expiry, a killed worker, pipe cleanup and reply bounds.
+* H2. Tested fragmented and incomplete frames, invalid UTF-8, embedded
+  NUL, BYPASSRLS, backend cancellation at a full Unix listener queue,
+  invalidated report reuse and independent analysis cancellation. The
+  C function was also compiled outside the repository working directory.
+* H3. Interrupted both tar copy paths after bytes were written. Checked
+  cleanup and no replacement of existing files. Repeated the same paths,
+  imported the result, compared both tables and wrote and restarted
+  the new tenant.
+
+The separate h-site diagnostic ran the v2 peer shell commands locally
+against real PG and SeaweedFS, substituting local bash for SSH. It
+passed 1/1 in 11.054 s, exit 0 (ltap-labpyj74). The peer
+verified eight references at 22290632, released its lease and observed
+HTTP 404 on the sole collected key under physical/v2 after head
+22291248. Both local services stopped. This covers the peer logic
+on one machine only.
+
+### Review performance protocol
+
+Reuse the prior controls and the pre-review implementation on the
+same hardware. Keep the [original measurement protocol](#resident-service)
+and serial execution. In an isolated copy of the TP driver, add
+the pre-review publisher as a fourth arm. Import that revision of
+ltap_service under a separate module name. Construct each publisher
+and its Store from its own revision with a fresh catalog database and
+registration. Keep the candidate driver, client, writes and assertions.
+Use off/SQLite/service/prior, SQLite/prior/service/off and
+service/off/prior/SQLite, retaining the original relative order of
+the three other arms. Compare service medians to all three controls.
+
+Run the unmodified statement-perf suite for three pairs of separate
+clusters, alternating prior/new, new/prior and prior/new. Keep each
+run's own native SQL check. Compare the medians of all nine warm
+latencies per revision and report first use separately.
+
+### Review checks and delivery boundary
+
+Independent review checked the source manifest and the three original
+failures against the final service collection, JUnit and process status.
+Fourteen additional negative engine frame and publisher reply checks
+passed. Root Ruff formatting and lint passed. The clean-source mypy
+run passed on 372 files. The workspace run still sees two ignored copies
+of csn_horizon. The earlier workspace Rust limitations remain recorded
+above. No Rust or PostgreSQL source changed in the review repair.
+
+The [PR matrix](../../../.github/workflows/build_and_test.yml#L225)
+includes the local build job. Its testing flags enable ltap_wal,
+the binary installation enumerates Cargo binary targets, the PG
+artifact carries pg_install and the build image includes build-essential.
+The service cases run in the existing PG17 x64 release qualification
+step without LFC. This is a static path check. Neither a hosted job
+nor a remote build was executed for this revision.
+
+### Review SQL results
+
+All six one-case reports had exact collection, no skips and exit 0.
+All readings below are microseconds at cut 22704208, in execution order.
+Each warm pair gives PG and the explicit report, regardless of which
+executed first.
+
+| Run | Setup | First use | Warm 1 | Warm 2 | Warm 3 |
+| --- | ---: | ---: | --- | --- | --- |
+| h-oldsql1 | 1165665 | 3934367 | 265801 / 202127 | 267724 / 130375 | 257523 / 90297 |
+| h-newsql1 | 748599 | 1676958 | 251893 / 73140 | 251192 / 71793 | 255897 / 73864 |
+| h-newsql2 | 959638 | 2031484 | 258442 / 82153 | 260585 / 78934 | 256534 / 84619 |
+| h-oldsql2 | 921148 | 1920626 | 258208 / 78802 | 258402 / 79022 | 258580 / 89099 |
+| h-oldsql3 | 877582 | 2188304 | 252493 / 76470 | 254669 / 70483 | 252558 / 74012 |
+| h-newsql3 | 927550 | 2893150 | 256466 / 140255 | 260294 / 122611 | 258003 / 109308 |
+
+Median warm latency changed from 79,022 to 82,153 µs (+3.96%) against
+the prior service. The new native control was 256,534 µs (3.12× warm
+speedup). Median setup changed from 921,148 to 927,550 µs (+0.70%),
+first use from 2,188,304 to 2,031,484 µs (−7.17%). The slowest sets
+were the first prior run and the last candidate run. Both also had
+longer first-use times. The timings do not isolate the cause of this
+variation. No samples were discarded.
+
+### Review TP results
+
+The first comparison h-tp (ltap-vpe_drn4, exit 1) failed the one-second
+refresh deadline during tick 1 of cell 11, the pre-review service.
+The assertion ran 93.4 ms late. The second WAL stream started at
+09:07:50.608506 UTC and finished at 09:07:50.610642. The available
+logs do not isolate which subsequent operation accounted for the
+delay. The new publisher completed its three cells. The incomplete
+run cannot qualify the comparison. Retain these ten completed cells
+in execution order (TPS / nearest-rank P99 in microseconds).
+
+| Round | First | Second | Third | Fourth |
+| --- | --- | --- | --- | --- |
+| 1 | Off 1648.3 / 1135 | SQLite 1738.0 / 2380 | Service 1917.4 / 783 | Prior 1670.7 / 1564 |
+| 2 | SQLite 1427.3 / 1665 | Prior 1468.8 / 1996 | Service 1488.3 / 2045 | Off 1420.3 / 2210 |
+| 3 | Service 1631.2 / 1152 | Off 1544.6 / 1365 | Prior interrupted | SQLite not run |
+
+Repeat the entire comparison on fresh clusters with identical code,
+rotation, deadline and limits. Keep the runs separate.
+
+The repeat h-tp2 (ltap-nzkftddl, exit 1) also missed a deadline
+in cell 11. The pre-review service finished tick 5 about 119.4 ms
+late. Neither run completed all control cells.
+
+| Round | First | Second | Third | Fourth |
+| --- | --- | --- | --- | --- |
+| 1 | Off 1671.8 / 846 | SQLite 1578.6 / 1327 | Service 1642.3 / 1042 | Prior 1653.7 / 1301 |
+| 2 | SQLite 1791.8 / 1143 | Prior 1864.3 / 905 | Service 1780.0 / 1006 | Off 1912.4 / 702 |
+| 3 | Service 1550.9 / 1484 | Off 1677.5 / 842 | Prior interrupted | SQLite not run |
+
+Off and service each have three complete cells in h-tp2. TPS medians
+were 1677.5 and 1642.3 (−2.10%). The P99 medians of 842 and 1042 µs
+show a **23.75% regression**. Do not use either incomplete comparison
+to qualify the build.
+
+### Reads under a committed lease
+
+The preceding revision still acquired the state row three times per
+download, once for each pin check and again for the manifest. That
+adds six FOR UPDATE transactions across the parent and output reads
+of an incremental refresh. A concurrent state update can stall even
+a reader already protected by a committed pin. Test one change to
+the catalog read path, leaving the other controls and gates unchanged.
+
+Read the source, version, pin and immutable manifest in one statement
+and validate the pin again in a new snapshot after all downloads.
+Pin creation, handoff, deletion and GC keep their existing locks.
+See the [catalog protocol](../../../test_runner/regress/ltap-service.md).
+The new 32-file source manifest digest is
+`4808d8866183be37c74e943d0f3ea5bc801ba0c42dc66b029b1f57f82b2d93de`.
+
+With only the new test applied to the preceding revision, r-red
+failed 1/1 in 56.24 s, exit 1. The second connection timed out at
+session.check(held) trying to lock a tuple of ltap_state. The new
+test also sets the pin expiry in another transaction after the
+first GET and requires the post-download check to fail.
+
+The revised r-tp (ltap-99ftdhy4) passed 1/1 in 202.883 s, exit 0.
+Recomputing from 204,564 samples gives the following TPS / P99 µs.
+
+| Arm | First | Second | Third | Median |
+| --- | --- | --- | --- | --- |
+| Off | 1666.3 / 987 | 1885.4 / 808 | 1747.6 / 1055 | 1747.6 / 987 |
+| SQLite | 1634.9 / 1045 | 1527.8 / 1353 | 1478.4 / 1772 | 1527.8 / 1353 |
+| Prior | 1658.5 / 1027 | 1850.5 / 776 | 1622.8 / 1060 | 1658.5 / 1027 |
+| Service | 1648.1 / 1068 | 1870.3 / 1156 | 1865.8 / 945 | 1865.8 / 1068 |
+
+Relative to off, SQLite and the pre-review service respectively, TPS
+changed by +6.76%, +22.12% and +12.50%. P99 changed by +8.21%, −21.06%
+and +3.99%. The six median comparisons met the gate. Service P99 in the
+second round was 43.07% higher than off and 48.97% higher than prior.
+The off median rose from 842
+to 987 µs between h-tp2 and r-tp while service rose from 1042 to 1068.
+The reader no longer waits for a concurrent state row lock. These
+timings cannot attribute the change in relative P99 to that improvement
+or establish tail stability on other hosts.
+
+All enabled cells met all ten deadlines. Each service version used
+510 GET including LIST, 60 PUT and 57 DELETE. Median WAL reads were
+250,884 bytes for service, 237,520 for prior and 886,176 for SQLite.
+The two services had zero rereads. Median WAL distance after publication
+and collection was 49,112 bytes (18,184–135,216) for service against
+39,112 (18,184–96,608) for prior, a 25.57% increase. SQLite measured
+36,180 (22,464–121,976). This diagnostic includes unrelated writes
+at varying transaction rates. It does not measure elapsed time and
+has no separate latency threshold. Investigate it along with P99
+on the target host.
+
+### Revised integration and delivery
+
+* r-service (ltap-ku5do28l) passed 4/4 in 136.971 s, exit 0 with
+  the revised reader. The second session checked and read the old cut
+  while another session held the state row. Expiry during GET rejected
+  the result. The earlier publication, backup and SQL cases also ran.
+* r-site (ltap-0lwlne4y) passed 1/1 in 11.058 s, exit 0. The local
+  peer checked eight groups at 22282360, released its lease and
+  confirmed HTTP 404 on the collected v2 key. The local services
+  stopped. This used the same loopback adaptation as h-site.
+* Root Ruff formatting and lint passed again, as did clean-source
+  mypy on 372 files. The ignored duplicate module remains in the
+  working directory. The Linux PG17 boundary is unchanged.
+* The review series isolates 51 paths in five ordered patches against
+  de8b218. They cover the physical foundation, batch WAL, publisher
+  and peer, reconstruction, and replica SQL. Each includes its own
+  tests and applicable documentation. Test results describe integrated
+  code. Intermediate checks cover patch order, dependencies and reversal.
+  The series excludes unrelated local changes and drafts.
+* Remote integration is still blocked. Repeated SSH attempts to the
+  target timed out on port 22. Remote cleanup, the final two-host
+  gate and x86-64 rerun remain unverified. Hosted CI was not run.
+
+### Revised SQL comparisons
+
+All six unmodified statement-perf runs passed one collected case each
+with exit 0. Values are microseconds. Each warm column shows PG / LTAP.
+
+| Run | Cut | Setup | First use | Warm 1 | Warm 2 | Warm 3 |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| r-oldsql1 | 22695936 | 1306972 | 5431663 | 259585 / 143808 | 259098 / 86871 | 258359 / 97135 |
+| r-newsql1 | 22704208 | 885507 | 1989941 | 257367 / 81226 | 258870 / 78548 | 258265 / 80849 |
+| r-newsql2 | 22704208 | 951542 | 2233353 | 260228 / 91812 | 259778 / 120109 | 259233 / 84939 |
+| r-oldsql2 | 22704208 | 904859 | 2030286 | 256926 / 81790 | 258452 / 78943 | 258345 / 79601 |
+| r-oldsql3 | 22704208 | 937417 | 2003214 | 257661 / 82516 | 257811 / 79100 | 257521 / 129777 |
+| r-newsql3 | 22704208 | 1116047 | 2298699 | 259644 / 83612 | 252485 / 80568 | 259454 / 83828 |
+
+Median setup changed from 937,417 to 951,542 µs (+1.51%). Median
+first use including setup changed from 2,030,286 to 2,233,353 µs
+(+10.00%). The nine warm reports per revision had medians of 82,516
+and 83,612 µs (+1.33%). Native medians were 258,345 and 259,233 µs
+(+0.34%). Repeated reports on one snapshot were 3.10× faster than
+the candidate's native control. First use remained slower. Warm report
+observations ranged from 78,943 to 143,808 µs before the review and
+78,548 to 120,109 µs after. Both stages used the same fixed data and
+checked all eight groups. The first prior cluster used a different
+physical cut. Every comparison with native SQL used its own matching
+snapshot. These results do not isolate the source of the variation.
