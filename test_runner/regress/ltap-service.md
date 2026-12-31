@@ -151,6 +151,88 @@ releases its pin and checks the deleted key and manifest. Require both
 commands to exit successfully. Stop the dedicated services and tunnel
 after the run. This test does not simulate a failure of the catalog host.
 
+## Converter migration
+
+The [migration test](test_ltap_migrate.py) keeps the source, catalog
+and objects together. It runs the second publisher on a separate
+process in `--suite service`. The manual `--suite migrate` gate requires
+two isolated Linux hosts of different architectures, both little-endian.
+Use matching source trees, test dependencies and native release scanner
+builds. Set `NEON_BIN` on each host. The peer hashes and runs the
+[selected scanner](ltap-incremental.md). Use the same unprivileged login name
+on both hosts for the trust-only catalog. Keep loopback addresses out
+of HTTP proxies. Run only one peer, with no concurrent branch changes.
+
+Follow the [phase four setup](../README.md#ltap-phase-four) on both
+hosts to install the optional dependencies into each host's own
+`$work/python`. On the source host also install the object server
+in `$work/storage`. Supply a new absolute path in an existing private
+directory. The driver rejects an occupied name, including a dangling
+symlink, before starting the cluster.
+
+```sh
+(
+set -eu
+private=$(mktemp -d)
+trap 'rm -rf -- "$private"' EXIT
+export LTAP_MIGRATE_FILE="$private/handoff.json"
+printf '%s\n' "$LTAP_MIGRATE_FILE"
+LTAP_WEED="$work/storage/weed" PYTHONPATH="$work/python" ./scripts/ltap_phase4.py --suite migrate
+)
+```
+
+On the other host, check that `poetry run python -c 'import sys, psycopg2; print(sys.executable)'`
+selects the project virtual environment before starting the driver.
+Set `source_host` to the SSH destination and
+`handoff` to that printed path. Run the following in Bash as soon
+as the file appears. Use a trusted SSH connection. The ports expose
+test-only APIs and raw database access. The driver waits up to 175
+seconds after publishing the file. A catalog pin lasts 280 seconds
+and the source lease lasts five minutes.
+
+```bash
+(
+set -euo pipefail
+cleanup() {
+    local rc=$?
+    if [[ -S "$private/control" ]]; then
+        ssh -S "$private/control" -O exit "$source_host" || rc=1
+    fi
+    rm -rf -- "$private"
+    exit "$rc"
+}
+private=$(mktemp -d)
+trap cleanup EXIT
+scp "$source_host:$handoff" "$private/handoff.json"
+ports=$(python3 -c 'import json,sys
+for p in json.load(open(sys.argv[1]))["ports"]:
+    assert type(p) is int and 1024 <= p <= 65535
+    print(p)' "$private/handoff.json")
+forward=()
+for p in $ports; do
+    forward+=(-L "127.0.0.1:$p:127.0.0.1:$p")
+done
+ssh -o ExitOnForwardFailure=yes -S "$private/control" -fMN "${forward[@]}" "$source_host"
+PYTHONPATH="test_runner:$work/python" poetry run python -m fixtures.ltap_migrate "$private/handoff.json"
+)
+```
+
+The [peer](../fixtures/ltap_migrate.py) reconstructs a temporary main
+mapping from the trusted handoff. It checks that node IDs are unique
+within each role before accessing the catalog. A Pageserver and a
+Safekeeper can share an ID. It compares the registration digest
+with the live catalog. It reattaches before claiming epoch 2, publishes
+one incremental batch covering a two-table transaction and records its
+architecture, child PID, scanner digest, cut and manifest digest after
+shutdown. The driver checks the original branch mapping before and after
+takeover. It rejects the fenced writer, verifies the pinned image through
+GC, resumes in epoch 3 and compares both tables with PG. The last sweep
+must remove exactly the unreachable keys and GET must return HTTP 404
+for each. Require both commands to exit successfully. Confirm tunnel
+closure, discard the handoff and use a fresh cluster after any failure.
+This exercise excludes concurrent branch remapping, moving the catalog
+and recovery from loss of the source host.
+
 ## Performance
 
 Use the same toolchain, dependency lock and release options for both

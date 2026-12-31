@@ -24,7 +24,9 @@ SCALE = {
         "test_ltap_scale_maintenance",
     )
 }
+MIGRATE = {"test_runner/regress/test_ltap_migrate.py": ("test_ltap_migrate",)}
 SERVICE = {
+    **MIGRATE,
     "test_runner/regress/test_ltap_batch.py": ("test_ltap_batch",),
     "test_runner/regress/test_ltap_service.py": ("test_ltap_service",),
     "test_runner/regress/test_ltap_restore.py": ("test_ltap_restore",),
@@ -72,6 +74,7 @@ def main() -> None:
             "service-tp-isolated",
             "service-tp-images",
             "site",
+            "migrate",
             "statement-perf",
             "all",
         ),
@@ -87,11 +90,17 @@ def main() -> None:
         os.environ["LTAP_SITE"] = "1"
         run_cases({"test_runner/regress/test_ltap_site.py": ("test_ltap_site",)})
         return
-    if args.suite in ("service", "service-tp", "statement-perf"):
+    if args.suite in ("service", "migrate", "service-tp", "statement-perf"):
         if not os.getenv("LTAP_WEED"):
             parser.error("pass LTAP_WEED pointing at the pinned object server")
         os.environ.update(LTAP_PHASE4="1", LTAP_SERVICE="1")
-        if args.suite == "service":
+        if args.suite == "migrate":
+            handoff = Path(os.getenv("LTAP_MIGRATE_FILE", ""))
+            if not handoff.is_absolute() or not handoff.parent.is_dir() or os.path.lexists(handoff):
+                parser.error("set LTAP_MIGRATE_FILE to a new absolute path in a private directory")
+            run_cases(MIGRATE)
+        elif args.suite == "service":
+            os.environ.pop("LTAP_MIGRATE_FILE", None)
             run_cases(SERVICE)
         else:
             slug = args.suite.replace("-", "_")

@@ -5,8 +5,10 @@ PG17 release build with `testing`, one isolated tenant and synthetic data.
 The normal build does not include the [ltap_wal tool](../../safekeeper/src/bin/ltap_wal.rs).
 It reads one JSON request from stdin and writes one result on success.
 The [coordinator](../fixtures/ltap_incremental.py) starts a fresh process
-from `NEON_BIN` for each nonempty interval. Set `LTAP_WAL` only when
-testing another build of this helper. Never give the tool a production
+from `NEON_BIN` for each nonempty interval when `LTAP_WAL` is unset
+or empty. To test another build, set `LTAP_WAL` to a path (including
+`./ltap_wal`) or an executable name on `PATH`. An unavailable override
+fails the scan. Never give the tool a production
 replication connection. It assumes an unauthenticated loopback test cluster.
 
 ## Registration and advancement

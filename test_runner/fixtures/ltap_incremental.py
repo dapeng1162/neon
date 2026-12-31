@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 import tomllib
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -348,8 +350,21 @@ def _decode(
     return _scan(env, _request(env, reg, base, cut, upper))
 
 
+def scanner_path(neon_binpath: Path) -> Path:
+    """Use the same executable for the peer receipt and the WAL scan."""
+    override = os.getenv("LTAP_WAL")
+    if not override:
+        return neon_binpath / "ltap_wal"
+    if os.path.dirname(override):
+        return Path(override).absolute()
+    executable = shutil.which(override)
+    if not executable:
+        raise FileNotFoundError(f"LTAP_WAL executable not found on PATH: {override}")
+    return Path(executable).absolute()
+
+
 def _scan(env: NeonEnv, request: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
-    command = [os.environ.get("LTAP_WAL", str(env.neon_binpath / "ltap_wal"))]
+    command = [str(scanner_path(env.neon_binpath))]
     if isinstance(request, list):
         command.append("--batch")
     result = subprocess.run(

@@ -420,7 +420,7 @@ class Connections:
         )
 
     def attach(self, source: str, resources: ExitStack, calls: Counter[str]) -> Direct:
-        # Bind only in the child. A failed attach or refresh discards every
+        # Bind in the attaching process. Discard every
         # client and hook without changing the captured addresses.
         def bind(name: str, client: requests.Session) -> requests.Session:
             resources.enter_context(closing(client))
@@ -432,20 +432,20 @@ class Connections:
             calls[f"{name}-open"] += 1
             return client
 
-        def server(node: int, pg: int, client: requests.Session) -> SimpleNamespace:
+        def server(node: int, pg: int, http: int, client: requests.Session) -> SimpleNamespace:
             return SimpleNamespace(
                 id=node,
-                service_port=SimpleNamespace(pg=pg),
-                port=SimpleNamespace(pg=pg),
+                service_port=SimpleNamespace(pg=pg, http=http),
+                port=SimpleNamespace(pg=pg, http=http),
                 http_client=lambda: client,
             )
 
         owners = {
-            node: server(node, pg, bind(f"PS-{node}", PageserverHttpClient(http, bool)))
+            node: server(node, pg, http, bind(f"PS-{node}", PageserverHttpClient(http, bool)))
             for node, (pg, http) in self.owners.items()
         }
         members = [
-            server(node, pg, bind(f"SK-{node}", SafekeeperHttpClient(http)))
+            server(node, pg, http, bind(f"SK-{node}", SafekeeperHttpClient(http)))
             for node, pg, http in self.members
         ]
         controller = _Controller(self.controller_api, bind("controller", requests.Session()))

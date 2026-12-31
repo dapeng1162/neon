@@ -352,8 +352,12 @@ writer epochs, heads and reader leases, and persistent S3 objects.
 [Catalog v2](rfcs/2026-12-30-ltap-service-handoff.md) transfers a
 reader lease in the publication transaction. Uploads and collection
 coordinate separately from the state row. Use a fresh database and
-prefix when switching versions.
-It can supply physical heap groups for a historical, single-owner Neon
+prefix when switching versions. The isolated
+[converter migration test](../test_runner/regress/ltap-service.md#converter-migration)
+moves publication to another host and back on a fixed branch. The
+database, object store and source stay in place.
+
+The publisher can supply physical heap groups for a historical, single-owner Neon
 import with a retained native backup. A trusted [replica SQL function](../test_runner/regress/ltap-statement.md)
 and an independent process read the same pin. Establishing the standby
 snapshot can block concurrent writers. This opt-in experiment requires
