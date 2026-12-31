@@ -492,6 +492,9 @@ a merge or production recommendation.
 
 ### Outstanding gates
 
+This section records the December 30 state. The [replacement run](#replacement-host-on-2026-12-31)
+supersedes the two-host status.
+
 SSH to the designated machine timed out repeatedly after site1.
 The final two-host run, on-host build, suite and performance reruns,
 and confirmation of shutdown of the isolated remote PG and SeaweedFS
@@ -732,9 +735,10 @@ on the target host.
   tests and applicable documentation. Test results describe integrated
   code. Intermediate checks cover patch order, dependencies and reversal.
   The series excludes unrelated local changes and drafts.
-* Remote integration is still blocked. Repeated SSH attempts to the
-  target timed out on port 22. Remote cleanup, the final two-host
-  gate and x86-64 rerun remain unverified. Hosted CI was not run.
+* On December 30, repeated SSH attempts to the original target
+  timed out on port 22. See the [replacement host](#replacement-host-on-2026-12-31)
+  for subsequent site and x86-64 results. Cleanup on the original
+  host remains unverified. Hosted CI was not run.
 
 ### Revised SQL comparisons
 
@@ -761,3 +765,418 @@ observations ranged from 78,943 to 143,808 µs before the review and
 checked all eight groups. The first prior cluster used a different
 physical cut. Every comparison with native SQL used its own matching
 snapshot. These results do not isolate the source of the variation.
+
+## Replacement host on 2026-12-31
+
+The target changed to a fresh Ubuntu 26.04 x86-64 machine with 16
+logical CPUs. Keep the reviewed 32-file digest `4808d8866183be37c74e943d0f3ea5bc801ba0c42dc66b029b1f57f82b2d93de`.
+Use public Neon fa504217 with PG17.5 at 1e01fce, Rust 1.88.0,
+testing release with opt-level 1 and debug disabled, Python 3.11,
+std-fs and LFC off. Keep wrap in its own PG prefix.
+
+Require exact collection and JUnit membership with no failures, skips
+or reruns and zero process exit status for service (4), physical (15),
+restart (2), incremental (10), wrap (1) and the two-host site case (1).
+Check both site processes, lease release, manifest removal, HTTP 404
+and teardown. Keep the [review performance protocol](#review-performance-protocol)
+including the original thresholds, all twelve TP cells and the six
+serial statement-perf runs. Public environment checks count for zero
+LTAP cases. The earlier host and hosted CI remain separate checks.
+
+### Two-host gate
+
+The reviewed reader passed `./scripts/ltap_phase4.py --suite site`
+on 2026-12-31 at 00:59 UTC. The driver and both converters ran on
+the ARM64 host with the release scanner `2b5208f2…` identified above.
+The replacement x86-64 machine ran the dedicated PG17 catalog and
+SeaweedFS 4.07 on loopback, reached over SSH. The peer script used
+real SSH sessions to run psql, curl and sha256sum on that machine.
+No converter migrated between hosts.
+
+* Run ltap-te8amkgx, release-pg17-std-fs, 1/1 in 32.094 s. Driver
+  and peer both exited 0. No skips, errors or retries.
+* The peer claimed epoch 2 and kept cut 22282360 pinned. The old
+  writer was fenced. Its replacement committed 22282976 at epoch 3.
+  The peer checked all eight references after the first collection.
+  Releasing the pin allowed removal of the older manifest and exactly
+  one object. The peer verified HTTP 404. The driver counted 42 GET
+  including LIST, eight PUT and one DELETE.
+* A separate readback confirmed catalog version 2, epoch 3, head
+  22282976, stage collected, one image and zero pins. A second GET
+  returned 404. The PG cluster, object store and tunnel were stopped.
+  No test listeners remained on either end of the tunnel.
+
+### Replacement host preflight
+
+The public testing build with PG17.5 and Python 3.11.18 passed
+`./scripts/pytest -n 0 --reruns 0 test_runner/regress/test_combocid.py`
+with 5/5 cases in 50.617 s, exit 0. The public checkout and PG gitlink
+matched the pinned revisions. Both server banners advertised testing.
+DuckDB 1.4.4, PyArrow 26.0.1 and PyIceberg 0.12.0 imported successfully.
+No test services remained after the smoke run.
+
+An isolated logical decoding probe failed without neon_rmgr (resource
+manager 134) and passed after preloading it. Two independent store
+startup probes failed during bucket creation retries. The second
+probe was interrupted. The site run used a fresh store, verified an
+empty bucket after a successful PUT, GET and DELETE, and completed
+the full peer protocol. The earlier failed probes are excluded from
+the successful test counts.
+
+Independent review checked the local and remote evidence including
+exact test selection, exit codes, the peer transcript and catalog
+readback. A subsequent teardown check verified that the local SSH
+control socket and listeners were gone and no test services remained
+on the new host. The review did not rerun the tests.
+
+### On-host build and selection
+
+After transfer authorization, the 54-file overlay on fa504217
+matched the source manifest with digest
+`aa2f23baece50af0061b7328dab50c006ed08a285d6320b8d0e145e0d4a6bece`.
+Both 32-file digests matched the reviewed candidate and pre-review
+control. The latter uses eight file replacements on a separate copy.
+Only the TP comparison uses the extra fourth arm in a third copy.
+
+Both scanners were built using `cargo build --offline --locked --release
+-p safekeeper --features testing --bin ltap_wal` with the same Rust
+toolchain and options as the servers. The public binary digests
+matched again after building the scanners.
+
+| Version | Scanner source SHA-256 | Executable SHA-256 |
+| --- | --- | --- |
+| de8b218 | b65f61c13c35685126305ede8ae0068b554d781ce5ed4d2bf556d4e2fceacf28 | a44a68fcdf61751984f538fb604b20af277e0e5900dd7627757bf474c64b6bbd |
+| Reviewed | 34cdb9fba9ec525c9a9a1fccf03757fc9616279e63fa89757f042fa506f8032a | 8c291dd263f9f615e98e4bba8a1b092be5bb8108d346389eddd166530d4bcee3 |
+
+The first service invocation (ltap-cc8b1wvd) exited 1 during collection.
+The unprivileged runner could not read test_ltap_service.py or
+test_ltap_statement.py. Only two cases were collected and no cases
+executed. After granting the test group read access and rechecking
+the source hashes, the full suite ran in a new output directory.
+
+### Functional results on the replacement host
+
+Use `./scripts/ltap_phase4.py --suite physical` and
+`./scripts/ltap_phase4.py --suite service`. Use
+`./scripts/ltap_phase3.py --suite` with restart, incremental or wrap.
+Only wrap used the copied installation with the XID accelerator.
+Each driver checked the server banners, collected its exact case set
+and executed it with pytest workers and reruns disabled.
+
+| Suite | Run | Passed / collected | JUnit seconds | Exit |
+| --- | --- | ---: | ---: | ---: |
+| physical | ltap-gpnmawc7 | 15 / 15 | 132.929 | 0 |
+| restart | ltap-i9f6cjpe | 2 / 2 | 119.185 | 0 |
+| incremental | ltap-zpeztdbi | 10 / 10 | 183.187 | 0 |
+| wrap | ltap-jjbi5eh_ | 1 / 1 | 46.079 | 0 |
+| service | ltap-8k8gd2r6 | 4 / 4 | 149.760 | 0 |
+
+All 32 expected cases matched the collection and JUnit records.
+None were skipped or rerun. The earlier two-host case and public
+smoke checks are counted separately.
+
+The incremental suite recorded 18 cost combinations with a maximum
+visibility delay of 1,699,399,114 ns. After checking the recorded
+60,000,251,964 ns idle interval, all 13 acknowledged changes were
+observable with zero breaches, zero pending and a maximum delay of
+1,265,001,941 ns. The wrap run recorded 43 batches and overlapping
+writer XIDs 4294959109 and 4294975489 on opposite sides of the epoch
+boundary. Both the ordinary and large-batch restart cases ran.
+
+### On-host TP comparison
+
+The first four-arm run (tp, ltap-7wyl_i41) exited 1. SQLite missed
+the first one-second deadline of the last cell by 175.785 ms. The
+eleven completed cells contain 209,125 samples. Keep this run separate
+from any complete comparison. The following entries give TPS / P99 µs.
+
+| Round | First | Second | Third | Fourth |
+| --- | --- | --- | --- | --- |
+| 1 | Off 1955.1 / 1071 | SQLite 1852.5 / 1242 | Service 1889.8 / 1125 | Prior 1888.1 / 1100 |
+| 2 | SQLite 1830.9 / 1251 | Prior 1915.8 / 1089 | Service 1926.8 / 1087 | Off 1925.1 / 1072 |
+| 3 | Service 1882.6 / 1112 | Off 1959.3 / 1046 | Prior 1886.5 / 1123 | SQLite interrupted |
+
+The last logged refresh scanned four streams, reading 2,406,944
+WAL bytes including 1,805,208 duplicate bytes. The direct reader
+recorded 467,792 µs inside its scan and conversion interval. The first
+stream ended at 01:41:06.796782 UTC and the second began at
+01:41:07.234123, a gap of 437.341 ms. The interval includes work
+between streams. The logs cannot attribute the full delay to any
+one operation. The maximum scan and conversion times in completed
+enabled cells rose in sequence from 103,211 to 448,498 µs.
+
+The repeat on a fresh cluster (tp2, ltap-3v7y68ve) used the same
+binaries, driver, order, deadlines and thresholds. It also exited 1
+at tick 0 in the final SQLite cell, this time 224.419 ms late.
+The eleven completed cells contain 201,461 samples.
+
+| Round | First | Second | Third | Fourth |
+| --- | --- | --- | --- | --- |
+| 1 | Off 1912.9 / 1094 | SQLite 1814.9 / 1262 | Service 1891.3 / 1136 | Prior 1855.5 / 1131 |
+| 2 | SQLite 1803.3 / 1219 | Prior 1853.1 / 1145 | Service 1820.3 / 1167 | Off 1872.5 / 1109 |
+| 3 | Service 1768.3 / 1281 | Off 1782.8 / 1194 | Prior 1771.2 / 1245 | SQLite interrupted |
+
+The last direct read scanned 2,304,832 bytes in four streams with
+1,728,624 duplicate bytes. Scan and conversion took 462,437 µs.
+The gap between streams one and two was 432.894 ms (01:51:58.615922
+to 01:51:59.048816 UTC). Both runs made 93 get_slru_segment calls
+on the first Pageserver. The aggregate durations were 19.522 and
+18.902 s. Eleven and four calls respectively exceeded 400 ms.
+The [direct reader](../../../test_runner/fixtures/ltap_direct.py)
+can request CLOG in that gap. The histograms do not identify
+individual requests. Timing page fetch, CLOG and conversion
+separately would help isolate this part of the delay.
+
+Three complete cells per arm are available for Off, Prior and Service.
+The following median changes describe only those arms. Neither
+experiment qualifies the four-arm gate. SQLite lacks a third cell in
+both runs. Do not combine runs or substitute a cell from another test.
+
+| Run | Service TPS / P99 µs | TPS vs Off | P99 vs Off | TPS vs Prior | P99 vs Prior |
+| --- | --- | ---: | ---: | ---: | ---: |
+| tp | 1889.8 / 1112 | −3.34% | +3.83% | +0.09% | +1.09% |
+| tp2 | 1820.3 / 1167 | −2.79% | +5.23% | −1.77% | +1.92% |
+
+For each run and each service revision, all 30 refreshes made one
+scan with zero duplicate bytes. Each recorded 510 GET, 60 PUT, 57
+DELETE and 120 catalog connections in total. Service publication
+backlog medians were 87,748 and 82,692 bytes, with maxima 107,920
+and 105,272. Prior medians were 80,516 and 73,728 bytes, with maxima
+137,048 and 124,040. These figures exclude warm-up.
+
+### Unmodified service-tp run
+
+The separate `./scripts/ltap_phase4.py --suite service-tp` run used
+the reviewed tree with the original three arms on another fresh
+cluster. Run stock (ltap-tsonfgfu) collected one case and failed it
+in 160.224 s, exit 1. The first eight cells contributed 147,272
+samples, shown as TPS / nearest-rank P99 µs.
+
+| Round | First | Second | Third |
+| --- | --- | --- | --- |
+| 1 | Off 1836.7 / 1144 | SQLite 1779.6 / 1304 | Service 1829.0 / 1188 |
+| 2 | SQLite 1755.2 / 1244 | Service 1836.7 / 1112 | Off 1877.4 / 1072 |
+| 3 | Service 1892.8 / 1053 | Off 1919.8 / 1011 | SQLite interrupted |
+
+SQLite missed tick 2 of cell 9 by 180.911 ms. The last direct read
+scanned 996,896 bytes in four streams with 747,672 duplicate bytes.
+Scan and conversion took 331,527 µs. The first gap between streams
+was 309.980 ms. All 62 get_slru_segment calls completed within
+400 ms. The deadline applies to the entire refresh and publication.
+The failure also occurs without the additional pre-review arm.
+
+Median TPS changed from 1877.4 (Off) to 1836.7 (Service), down 2.17%.
+Median P99 changed from 1072 to 1112 µs, up 3.73%. All 30 Service
+refreshes completed with a single scan and zero reread bytes.
+Publication backlog had a median of 61,384 bytes and a maximum of
+87,272. Service recorded 510 GET, 60 PUT, 57 DELETE and 120 catalog
+connections. The missing last SQLite cell prevents a complete
+comparison against both baselines.
+
+### On-host SQL comparisons
+
+Six serial runs of `./scripts/ltap_phase4.py --suite statement-perf`
+each collected and passed one case with exit 0. Each warm pair gives
+PG / LTAP in microseconds. Setup and first use are also microseconds.
+
+| Run | Cut | Setup | First use | Warm 1 | Warm 2 | Warm 3 |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| oldsql1 | 22743472 | 1625552 | 3470441 | 516532 / 195940 | 518138 / 188004 | 516456 / 192198 |
+| newsql1 | 22735200 | 1625786 | 3442572 | 518617 / 191061 | 536886 / 191988 | 529349 / 198251 |
+| newsql2 | 22735200 | 1574602 | 3382943 | 526281 / 192927 | 526881 / 192785 | 523127 / 198478 |
+| oldsql2 | 22743472 | 1619831 | 3458980 | 524230 / 198530 | 527463 / 193794 | 522688 / 191244 |
+| oldsql3 | 22735200 | 1590206 | 3363343 | 521936 / 197994 | 518782 / 192400 | 515382 / 196849 |
+| newsql3 | 22743472 | 1563858 | 3328642 | 522972 / 186927 | 533725 / 183912 | 527061 / 187427 |
+
+Setup medians changed from 1,619,831 to 1,574,602 µs (−2.79%).
+First use including setup changed from 3,458,980 to 3,382,943 µs
+(−2.20%). Warm reports ranged from 188,004 to 198,530 µs for the
+prior service and 183,912 to 198,478 µs for the candidate. The
+nine-sample medians changed from 193,794 to 191,988 µs (−0.93%).
+Native medians changed from 518,782 to 526,881 µs (+1.56%). Each
+cluster verified the same eight groups against native PG at its own
+cut. The revised warm report was 2.74× faster than native PG on this
+grouped join. First use was slower. These samples do not establish
+the cause of the small variation between revisions.
+
+### Replacement host disposition
+
+At 01:55 UTC all queues had finished and the serial run lock was
+free. The source, comparison driver, scanners and public binary
+digests matched. No test processes or test TCP listeners remained.
+The isolated build and run directories were retained for diagnosis.
+
+Independent review compared the collections, JUnit results and
+exit codes, recomputed the SQL and TP metrics from the raw samples
+and checked the stream timestamps, histograms and teardown record.
+The reviewer did not rerun the tests.
+
+Functional and SQL checks passed. Both TP protocols failed the
+one-second deadline before reaching the final 20% regression checks.
+Keep B5 and H4 open. Hosted CI, migration of the converters between
+hosts and cleanup on the original machine remain unverified. These
+results do not establish merge readiness or production suitability.
+
+### Diagnosis of the three TP deadline failures
+
+All three assertions in the [TP client](../../../test_runner/performance/test_ltap_storage.py)
+compare the clock with the scheduled start of a tick plus one second.
+The limit covers scheduling, the source UPDATE, validation, refresh,
+publication and the final checks. The direct reader's elapsed_us only
+covers the inner scan and conversion. Subtracting it from the time
+since the scheduled start gives the following breakdown in ms.
+
+| Original run | Cell / tick (zero-based tick) | Entire interval | Inner scan | Outside scan |
+| --- | --- | ---: | ---: | ---: |
+| tp | 12 / 0 | 1175.785 | 467.792 | 707.993 |
+| tp2 | 12 / 0 | 1224.419 | 462.437 | 761.982 |
+| stock | 9 / 2 | 1180.911 | 331.527 | 849.384 |
+
+The original logs bracket two intervals containing source checks.
+Measure from the logged flush-LSN query after conversion to the next
+first-shard attachment response, then from the direct result log to
+the next first-shard response during publication. These windows
+include other work. The two four-arm failures recorded 182 + 140 ms
+and 196 + 147 ms. In the original nine-cell run these windows grew
+from 146 + 128 ms and 159 + 121 ms on the two successful ticks of
+cell 9 to 232 + 247 ms on the failed tick. The combined increase
+from tick 1 to tick 2 was 199 ms. The inner scan grew by only
+23.192 ms over those same ticks. The original traces cannot separate
+the individual calls within the windows.
+
+The [driver](../../../test_runner/performance/test_ltap_service_tp.py)
+creates one cluster for the whole rotation. Dropping the test tables
+between cells leaves the timeline, transaction history and system
+catalogs in place. SQLite always occupies the last cell. Both protocols
+use 1 MB of shared buffers and disable LFC. The [local endpoint default](../../../control_plane/src/endpoint.rs#L467)
+deliberately exercises remote page reads.
+
+For diagnosis, instrument separate copies on the same host with the
+same binaries, order, load, assertions and deadline. Use monotonic
+timestamps around calls in SQLite cells, buffer events until the TP
+client exits and record the scheduled and actual start of each tick.
+After the last cell, compare reads of leased early and late cuts in
+alternating order on shard zero. Compare cold and reused sessions
+on the same identity query. Check a fixed CLOG segment before and
+after flushing the open layer and requesting compaction with forced
+image creation. These interventions occur after measurement on
+disposable timelines. They cannot qualify a performance gate.
+
+#### Four-arm reproduction and controls
+
+The first two diagnostic copies lost their test group ownership and
+failed on importing ltap_service.py before measurement. After restoring
+group read access, both runs used fresh output directories.
+Run probe4b (ltap-fo9zskgc) reproduced the deadline failure at cell
+12, tick 0, exit 1. Times below are ms. Use medians of ten ticks for
+the first two SQLite cells and the single failed tick for cell 12.
+Individual columns are measured separately. The publication column
+excludes its nested source check, already counted in other columns.
+
+| Cell | Scheduled start to check | Identity SQL ×4 | CLOG | PG connect ×6 | Source bounds | WAL scans ×4 | Publication excluding check |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 475.00 | 230.44 | 60.38 | 52.64 | 49.30 | 23.59 | 3.55 |
+| 5 | 731.89 | 359.50 | 170.99 | 53.49 | 49.89 | 22.25 | 3.75 |
+| 12 | 1167.53 | 519.34 | 429.34 | 53.44 | 48.92 | 31.55 | 3.17 |
+
+The two largest operations consumed 81.26% of the failed tick.
+Scheduling lateness was 0.08 ms. Heap fetch and size checks took
+1.18 ms and conversion took 1.38 ms. The six connections, four WAL
+scans and SQLite work do not explain the growth across cells.
+
+1. [Direct.refresh](../../../test_runner/fixtures/ltap_direct.py#L372)
+   validates the parent, resolves the source under lock and checks
+   the new image. [Catalog.publish](../../../test_runner/fixtures/ltap_catalog.py#L74)
+   validates again. Each call executes the partition and catalog
+   identity query in a separate PostgreSQL session. After the TP
+   client stopped, three fresh sessions took 104.67, 107.32 and
+   104.68 ms on this same query. The two Pageservers counted 77, 77
+   and 73 page requests during those intervals. These counters are
+   server-wide. The first query on a
+   [reusable session](../../../test_runner/fixtures/ltap_service.py#L393)
+   cost 99.38 ms with 73 reads. Repeating the same locks and query
+   in two new transactions on that backend took 1.23 and 1.00 ms
+   with zero page reads. All six results matched the registration.
+   Separate EXPLAIN ANALYZE runs confirmed shared block reads during
+   both planning and execution for fresh sessions and none on reuse.
+   The session comparison changes backend cache state. It does not
+   isolate the effect of increasing shared_buffers alone.
+
+2. [WAL ingestion](../../../pageserver/src/walingest.rs#L824)
+   appends CLOG changes for transactions on the whole timeline.
+   [Direct](../../../test_runner/fixtures/ltap_direct.py#L429) deduplicates
+   segment reads only within one refresh. The [Pageserver](../../../pageserver/src/pgdatadir_mapping.rs#L880)
+   reconstructs every allocated page of the segment at the requested
+   cut. The [open layer](../../../pageserver/src/tenant/storage_layer/inmemory_layer.rs#L409)
+   walks the per-key history back to an initializing record or the
+   lower bound. After writes stopped, three alternating reads per cut
+   on segment zero took a median 48.95 ms at 26472888 (one page)
+   and 386.26 ms at 58846016 (eight pages). Only 2.89 ms of median
+   redo time was recorded at the latter cut. The segment request
+   includes locating and reading versions before applying them.
+
+   At fixed cut 61390608 the nine-page result had identical SHA-256
+   across all nine reads. Median latency was 402.73 ms with the open
+   layer, 245.65 ms after a flush and 221.72 ms after compaction.
+   The new image began **after** this historical cut. Reading a
+   newer cut above the image took 0.92 ms, but the digest differed.
+   These two cuts cannot establish a same-version improvement.
+
+#### Three-arm reproduction and same-cut control
+
+Run probe3b (ltap-pyrftv6b, exit 1) failed in the last SQLite cell.
+Tick 0 exceeded the deadline by 5.035 ms. The original stock run
+failed at tick 2 by 180.911 ms. The failing cell and the two major
+costs reproduced. The tick number and overrun varied. Instrumentation
+overhead could affect a near-threshold observation.
+
+| Cell | Scheduled start to check | Identity SQL ×4 | CLOG | PG connect ×6 | Source bounds | WAL scans ×4 | Publication excluding check |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 466.13 | 221.16 | 62.00 | 50.99 | 49.31 | 22.87 | 3.58 |
+| 4 | 614.35 | 286.65 | 128.91 | 55.27 | 49.76 | 24.03 | 3.57 |
+| 9 | 1005.03 | 481.49 | 309.75 | 48.53 | 52.29 | 31.36 | 3.45 |
+
+The table uses the same ms and tick counts as the four-arm table.
+Identity SQL and CLOG occupied 78.73% of the failed interval. Three
+fresh backend queries after the load took 182.94, 98.13 and 96.14 ms.
+The pooled backend took 99.64 ms on first use, then 1.33 and 1.06 ms
+with zero additional page requests. Alternating CLOG reads had
+medians of 48.67 and 284.62 ms at the early and late leased cuts.
+
+After flushing shard zero without compaction, emit a WAL marker and
+wait until the Pageserver reaches it. Use that fixed cut for three
+reads before and three after compaction with forced image creation.
+Keep the earlier cut as a control in the same layer layout. Interleave
+its reads with the two series at the later cut after compaction. All
+these segment-zero reads returned the same seven pages, digest
+prefix c37bad45.
+
+| Cut | Before compaction, ms | After compaction, ms | Image available at cut |
+| --- | ---: | ---: | --- |
+| 51976096 | 193.832 | 198.660 | No |
+| 51976216 | 180.601 | 0.827 | Yes |
+
+The image starts at 51976097. At 51976216 the median server-side
+segment time fell from 180.318 to 0.588 ms. The counted redo work
+went from seven calls to zero per read. The earlier snapshot still
+required reconstruction. This control implicates the cost of gathering
+and rebuilding history. It does not establish a general policy for
+checkpointing or compaction.
+
+#### Diagnostic conclusion
+
+Repeated cold-session catalog reads and segment reconstruction
+together consume most of the one-second budget late in these runs.
+The fixed order gives the last SQLite cell the longest transaction
+history. The exact contribution of each call to the three original
+failures is unknown. A test of a remedy must preserve the validated
+source identity, connection failure semantics, snapshot cut, workload,
+original baselines and every deadline. No production code or performance
+gate changed. After the runs, the original drivers, readers, catalogs,
+service and binary hashes matched. No test processes or listeners
+remained on the replacement host.
+
+Independent review recomputed the original timing windows, both
+instrumented runs and the paired controls from the saved evidence.
+The reviewer checked the driver and probe digests and the shutdown
+record. The TP acceptance decision remains unchanged.

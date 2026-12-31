@@ -37,11 +37,11 @@ Reassess if snapshot fencing, durable publication or exact recovery fails.
 
 | ID | Scope and dependencies | State |
 | --- | --- | --- |
-| B1 | Batch scanner, Direct and differential tests | DONE (local) |
-| B2 | Resident service, catalog, object and cross-host tests using B1 | BLOCKED (two-host rerun) |
-| B3 | Native import and recovery using B1 and B2 | DONE (local) |
-| B4 | Explicit replica SQL and shared analysis using B2 | DONE (local) |
-| B5 | Performance, CI, remote integration and independent review | BLOCKED (remote integration) |
+| B1 | Batch scanner, Direct and differential tests | DONE (local and x86-64) |
+| B2 | Resident service, catalog, object and cross-host tests using B1 | DONE (local and two-host gate) |
+| B3 | Native import and recovery using B1 and B2 | DONE (local and x86-64) |
+| B4 | Explicit replica SQL and shared analysis using B2 | DONE (local and x86-64) |
+| B5 | Performance, CI, remote integration and independent review | BLOCKED (TP refresh deadline) |
 
 Approved adjustments to v1 after reproducing failures in integration.
 
@@ -75,11 +75,10 @@ the scheduling priority fixed. Count client creation and responses
 separately. Rebuild all clients when the publisher reattaches.
 
 Independent final review accepted the local functional and performance
-results. B2 and B5 require restored SSH access to check and stop the
-isolated test processes and complete the final two-host and on-host
-tests. Confirm the scope of the updated source transfer before deploying.
-See [outstanding gates](VERIFICATION.md#outstanding-gates). No merge or
-production approval.
+results. The [replacement two-host run](VERIFICATION.md#two-host-gate)
+closed B2. See the [on-host results](#replacement-host-on-2026-12-31)
+for B5. Check the original host's isolated services before reusing it.
+No merge or production approval.
 
 ## Review fixes
 
@@ -94,7 +93,22 @@ decisions separate from source review.
 
 | Scope | Owner | State |
 | --- | --- | --- |
-| H1 Publication, GC, leases, service failure and peer | Service worker | DONE (local) |
-| H2 Replica SQL, engine protocol and cancellation | Statement worker | DONE (local) |
-| H3 Backup failure cleanup | Lead | DONE (local) |
-| H4 Delivery isolation, verification, CI and evidence | Lead and verifier | BLOCKED (target SSH and hosted CI) |
+| H1 Publication, GC, leases, service failure and peer | Service worker | DONE (local and x86-64) |
+| H2 Replica SQL, engine protocol and cancellation | Statement worker | DONE (local and x86-64) |
+| H3 Backup failure cleanup | Lead | DONE (local and x86-64) |
+| H4 Delivery isolation, verification, CI and evidence | Lead and verifier | BLOCKED (TP refresh deadline), hosted CI pending |
+
+## Replacement host on 2026-12-31
+
+The [replacement run](VERIFICATION.md#replacement-host-on-2026-12-31)
+passed the two-host gate, 32 on-host functional tests and six SQL
+comparisons. Public smoke checks count separately. Both four-arm TP
+runs missed the first refresh deadline in the last SQLite cell.
+The original three-arm suite also missed tick 2 in its final SQLite
+cell. The [diagnosis](VERIFICATION.md#diagnosis-of-the-three-tp-deadline-failures)
+identified repeated catalog reads on fresh backends and reconstruction
+of the entire CLOG segment as major costs. Address both without
+discarding validation, changing the controls or reading a different
+snapshot. Repeat both protocols with the same gates.
+Keep the earlier host's cleanup status separate. No new product
+changes, commits or pushes are part of this validation.
