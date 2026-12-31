@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import pyarrow as pa
@@ -101,8 +102,28 @@ def _convert(
     return threading.get_ident(), data, batch.serialize().to_pybytes()
 
 
+def _predecessor(shared: dict[str, Any], start: int, cut: int) -> int:
+    positions = [delta.get("prev_lsn") for delta in shared.values()]
+    if (
+        not positions
+        or any(not isinstance(pos, int) for pos in positions)
+        or len(set(positions)) != 1
+        or not start <= positions[0] < cut
+        or positions[0] % 8
+    ):
+        raise ValueError("invalid WAL predecessor")
+    return int(positions[0])
+
+
 class Direct:
-    def __init__(self, primary: Endpoint, branch: str = "main"):
+    def __init__(
+        self,
+        primary: Endpoint,
+        branch: str = "main",
+        *,
+        unsharded: bool = False,
+        resume: str | None = None,
+    ):
         self.primary = primary
         self.branch = branch
         self.env = env = primary.env
@@ -110,26 +131,56 @@ class Direct:
         self.system = int(
             primary.safe_psql_scalar("SELECT system_identifier FROM pg_control_system()")
         )
-        self.placement = Source(primary, "items").placement()
+        self.unsharded = unsharded
         self.shards = sorted(
             tenant_get_shards(env, env.initial_tenant), key=lambda pair: pair[0].shard_number
         )
-        if sorted((str(s), p.id) for s, p in self.shards) != [
-            (s, pid) for s, pid, _ in self.placement
-        ]:
-            raise ValueError("changing shard placement")
-        self.history, _ = wal._wal_history(env, self.system, self.timeline, self.placement)
-        self.start = self._bounds()[0]
-        with self._locked(register=True) as cur:
+        if unsharded:
+            if [(str(s), p.id) for s, p in self.shards] != [
+                (str(env.initial_tenant), env.pageserver.id)
+            ]:
+                raise ValueError("expected a single unsharded source")
+            self.history = wal._source(env, self.system, self.timeline)[0]
+        else:
+            placement = Source(primary, "items").placement()
+            if sorted((str(s), p.id) for s, p in self.shards) != [
+                (s, pid) for s, pid, _ in placement
+            ]:
+                raise ValueError("changing shard placement")
+            self.history, _ = wal._wal_history(env, self.system, self.timeline, placement)
+        last, durable, _ = self._bounds()
+        with self._locked(register=resume is None) as cur:
             self.identity = self._identity(cur)
             self.database = self.identity[0][1]
             self.leaves = {f"{r[0]}/{r[3]}": r[3] for r in self.identity if r[4] == "r"}
-            cur.execute("SELECT pg_snapshot_xmin(pg_current_snapshot())::text")
-            self.oldest = int(cur.fetchall()[0][0])
-            nonce = uuid4().hex
-            cur.execute("SELECT pg_logical_emit_message(false,'ltap.init',%s,false)", (nonce,))
-            self.marker = int(Lsn(cur.fetchall()[0][0])), nonce
-            cur.connection.commit()
+            if resume is None:
+                self.start = last
+                cur.execute("SELECT pg_snapshot_xmin(pg_current_snapshot())::text")
+                self.oldest = int(cur.fetchall()[0][0])
+                nonce = uuid4().hex
+                cur.execute("SELECT pg_logical_emit_message(false,'ltap.init',%s,false)", (nonce,))
+                self.marker = int(Lsn(cur.fetchall()[0][0])), nonce
+                cur.connection.commit()
+            else:
+                # A trusted catalog owns these three original registration
+                # fields. Recompute every source identity field from live PG.
+                saved = json.loads(resume)
+                if not isinstance(saved, list) or len(saved) != 9:
+                    raise ValueError("invalid registration")
+                start, oldest, marker = saved[-3:]
+                if (
+                    not isinstance(start, int)
+                    or not isinstance(oldest, int)
+                    or oldest < 3
+                    or not isinstance(marker, list)
+                    or len(marker) != 2
+                    or not isinstance(marker[0], int)
+                    or not 0 < start < marker[0] <= min(last, durable)
+                    or not isinstance(marker[1], str)
+                    or not re.fullmatch("[0-9a-f]{32}", marker[1])
+                ):
+                    raise ValueError("invalid registration")
+                self.start, self.oldest, self.marker = start, oldest, (marker[0], marker[1])
         self.source = json.dumps(
             [
                 1,
@@ -143,6 +194,8 @@ class Direct:
                 self.marker,
             ]
         )
+        if resume is not None and self.source != resume:
+            raise ValueError("registration identity changed")
 
     @contextmanager
     def _locked(self, *, register: bool = False) -> Iterator[cursor]:
@@ -204,6 +257,11 @@ class Direct:
         env = self.env
         if wal._timeline(env, self.branch) != self.timeline:
             raise ValueError("branch changed")
+        if self.unsharded:
+            history, last, durable, cutoff = wal._source(env, self.system, self.timeline)
+            if history != self.history:
+                raise ValueError("source history changed")
+            return last, durable, cutoff
         # Observe the candidate before the SK bound so continuous writers
         # cannot keep moving the candidate ahead of the sampled watermark.
         details = [
@@ -286,8 +344,37 @@ class Direct:
             if time.time_ns() // 1000 >= image.expires_us:
                 raise ValueError("original read lease expired")
 
+    def _requests(self, previous: Image | None, cut: int, anchor: int) -> dict[str, dict[str, Any]]:
+        requests = {}
+        for leaf, rel in self.leaves.items():
+            reg = wal.Registration(
+                (
+                    self.system,
+                    self.database,
+                    rel,
+                    str(self.env.initial_tenant),
+                    str(self.timeline),
+                ),
+                self.history,
+                self.start,
+                self.oldest,
+                self.marker,
+                1,
+            )
+            base = (
+                State(0, "", previous.cut, previous.anchor, previous.pending[leaf], {}, {})
+                if previous
+                else None
+            )
+            requests[leaf] = wal._request(self.env, reg, base, cut, anchor)
+        return requests
+
     def refresh(
-        self, previous: Image | None = None, *, between: Callable[[], None] | None = None
+        self,
+        previous: Image | None = None,
+        *,
+        between: Callable[[], None] | None = None,
+        batch: bool = False,
     ) -> Image:
         if previous:
             self.check(previous)
@@ -308,35 +395,26 @@ class Direct:
             sizes = {}
             pending = {}
             segments: dict[int, bytes] = {}
-            stats = dict(modified=0, wal_bytes=0, written_bytes=0, objects=0, records=0)
+            requests = self._requests(previous, cut, anchor)
+            shared = wal._scan(self.env, list(requests.values())) if batch else {}
+            if batch and set(shared) != {str(rel) for rel in self.leaves.values()}:
+                raise ValueError("wrong WAL batch inventory")
+            stats = dict(
+                modified=0, wal_bytes=0, written_bytes=0, objects=0, records=0, wal_scans=0
+            )
+            if batch:
+                stats["prev_lsn"] = _predecessor(shared, parent or self.start, cut)
             threads = set()
             for idx, (leaf, rel) in enumerate(self.leaves.items()):
                 if idx == 2 and between:
                     between()
-                reg = wal.Registration(
-                    (
-                        self.system,
-                        self.database,
-                        rel,
-                        str(self.env.initial_tenant),
-                        str(self.timeline),
-                    ),
-                    self.history,
-                    self.start,
-                    self.oldest,
-                    self.marker,
-                    1,
-                )
-                base = (
-                    State(0, "", parent, previous.anchor, previous.pending[leaf], {}, {})
-                    if previous
-                    else None
-                )
-                delta = wal._decode(self.env, reg, base, cut, anchor)
+                delta = shared[str(rel)] if batch else wal._scan(self.env, requests[leaf])
                 pending[leaf] = delta["pending"]
                 stats["modified"] += len(delta["modified"])
-                stats["wal_bytes"] += delta["wal_bytes"]
-                stats["records"] += delta["records"]
+                if not batch or idx == 0:
+                    stats["wal_scans"] += 1
+                    stats["wal_bytes"] += delta["wal_bytes"]
+                    stats["records"] += delta["records"]
                 size = sizes[leaf] = ports[0].size(self.database, rel)
                 blocks = delta["candidates"] if previous else list(range(size))
                 if previous and (
@@ -350,7 +428,9 @@ class Direct:
                     b: page
                     for i, port in enumerate(ports)
                     for b, page in port.fetch(
-                        self.database, rel, [b for b in blocks if wire.owner(rel, b) == i]
+                        self.database,
+                        rel,
+                        [b for b in blocks if self.unsharded or wire.owner(rel, b) == i],
                     ).items()
                 }
                 for page in pages.values():

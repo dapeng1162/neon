@@ -322,11 +322,11 @@ class _EventAttempt:
         return captured.cut
 
 
-def _decode(
+def _request(
     env: NeonEnv, reg: Registration, base: State | None, cut: int, upper: int
 ) -> dict[str, Any]:
     system, database, filenode = reg.identity[:3]
-    request = {
+    return {
         "tenant": reg.identity[-2],
         "timeline": reg.identity[-1],
         "port": env.safekeepers[0].port.pg,
@@ -340,8 +340,20 @@ def _decode(
         "marker": None if base else reg.marker,
         "pending": base.pending if base else {},
     }
+
+
+def _decode(
+    env: NeonEnv, reg: Registration, base: State | None, cut: int, upper: int
+) -> dict[str, Any]:
+    return _scan(env, _request(env, reg, base, cut, upper))
+
+
+def _scan(env: NeonEnv, request: dict[str, Any] | list[dict[str, Any]]) -> dict[str, Any]:
+    command = [os.environ.get("LTAP_WAL", str(env.neon_binpath / "ltap_wal"))]
+    if isinstance(request, list):
+        command.append("--batch")
     result = subprocess.run(
-        [os.environ.get("LTAP_WAL", str(env.neon_binpath / "ltap_wal"))],
+        command,
         input=json.dumps(request),
         text=True,
         capture_output=True,

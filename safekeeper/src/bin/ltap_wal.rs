@@ -51,6 +51,8 @@ struct Changes {
     pending: Pending,
     records: u64,
     wal_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prev_lsn: Option<u64>,
 }
 
 fn full_xid(xid: u32, oldest: u64, next: u64) -> Result<u64> {
@@ -92,9 +94,13 @@ impl Changes {
         }
     }
 
-    fn apply(&mut self, req: &Request, record: DecodedWALRecord) -> Result<()> {
+    fn apply(
+        leaves: &mut BTreeMap<u32, Self>,
+        req: &Request,
+        record: DecodedWALRecord,
+    ) -> Result<()> {
         let matches = |r: &RelFileNode| {
-            r.spcnode == 1663 && r.dbnode == req.database && r.relnode == req.relfilenode
+            r.spcnode == 1663 && r.dbnode == req.database && leaves.contains_key(&r.relnode)
         };
         let mut data = record.record.slice(record.main_data_offset..);
         let op = record.xl_info & XLR_RMGR_INFO_MASK;
@@ -113,7 +119,9 @@ impl Changes {
                     // The record header can describe the finishing transaction
                     // instead of the prepared transaction. Use the parsed XID.
                     for xid in std::iter::once(parsed.xid).chain(parsed.subxacts) {
-                        self.resolve(xid, req.oldest, req.next);
+                        for changes in leaves.values_mut() {
+                            changes.resolve(xid, req.oldest, req.next);
+                        }
                     }
                 }
                 XLOG_XACT_PREPARE | 0x50 | 0x60 => {} // assignment and invalidations
@@ -139,13 +147,12 @@ impl Changes {
             _ => {}
         }
         for b in record.blocks {
-            if b.rnode_spcnode != 1663
-                || b.rnode_dbnode != req.database
-                || b.rnode_relnode != req.relfilenode
-                || b.forknum != 0
-            {
+            if b.rnode_spcnode != 1663 || b.rnode_dbnode != req.database || b.forknum != 0 {
                 continue;
             }
+            let Some(changes) = leaves.get_mut(&b.rnode_relnode) else {
+                continue;
+            };
             let dml = match (record.xl_rmid, op & XLOG_HEAP_OPMASK) {
                 (
                     RM_NEON_ID,
@@ -173,7 +180,7 @@ impl Changes {
             let xid = dml
                 .then(|| full_xid(record.xl_xid, req.oldest, req.next))
                 .transpose()?;
-            self.visit(xid, b.blkno);
+            changes.visit(xid, b.blkno);
         }
         Ok(())
     }
@@ -216,7 +223,7 @@ fn chunk_len(expected: u64, end: u64, start: u64, committed: u64, len: usize) ->
     Ok(len.min((end - start) as usize))
 }
 
-async fn read(mut req: Request) -> Result<Changes> {
+fn validate(req: &Request) -> Result<()> {
     ensure!(
         req.start > 0
             && req.start < req.end
@@ -241,6 +248,42 @@ async fn read(mut req: Request) -> Result<Changes> {
             "invalid bootstrap"
         );
     }
+    Ok(())
+}
+
+async fn read(mut requests: Vec<Request>, batch: bool) -> Result<BTreeMap<u32, Changes>> {
+    ensure!((1..=4).contains(&requests.len()), "invalid batch size");
+    let mut leaves = BTreeMap::new();
+    let req = &requests[0];
+    for leaf in &requests {
+        ensure!(
+            leaf.port == req.port
+                && leaf.tenant == req.tenant
+                && leaf.timeline == req.timeline
+                && leaf.system_id == req.system_id
+                && leaf.database == req.database
+                && leaf.start == req.start
+                && leaf.end == req.end
+                && leaf.oldest == req.oldest
+                && leaf.next == req.next
+                && leaf.marker == req.marker,
+            "inconsistent batch"
+        );
+        validate(leaf)?;
+    }
+    for leaf in &mut requests {
+        ensure!(
+            leaf.relfilenode != 0
+                && leaves
+                    .insert(
+                        leaf.relfilenode,
+                        Changes::new(std::mem::take(&mut leaf.pending))
+                    )
+                    .is_none(),
+            "invalid or duplicate heap"
+        );
+    }
+    let req = &mut requests[0];
     let (client, connection) = Config::new()
         .host("127.0.0.1")
         .user("ltap")
@@ -272,8 +315,10 @@ async fn read(mut req: Request) -> Result<Changes> {
         .await?;
     let mut stream = pin!(ReplicationStream::new(raw));
     let mut decoder = WalStreamDecoder::new(start, PgMajorVersion::PG17);
-    let mut changes = Changes::new(std::mem::take(&mut req.pending));
+    let mut wal_bytes = 0;
+    let mut records = 0;
     let mut end = req.start;
+    let mut prev_lsn = req.start;
     while decoder.available().0 < req.end {
         let packet = stream.next().await.context("premature end of WAL")??;
         let chunk = match packet {
@@ -289,11 +334,14 @@ async fn read(mut req: Request) -> Result<Changes> {
             chunk.data().len(),
         )?;
         decoder.feed_bytes(&chunk.data()[..len]);
-        changes.wal_bytes += len as u64;
+        wal_bytes += len as u64;
         while let Some((pos, bytes)) = decoder.poll_decode()? {
             ensure!(end < pos.0 && pos.0 <= req.end, "cut splits a record");
+            // Preserve the preceding end even at page and segment boundaries.
+            // Normalization skips page headers only for START_REPLICATION.
+            prev_lsn = end;
             end = pos.0;
-            changes.records += 1;
+            records += 1;
             if req.marker.as_ref().is_some_and(|(lsn, _)| end < *lsn) {
                 continue;
             }
@@ -303,7 +351,7 @@ async fn read(mut req: Request) -> Result<Changes> {
                 ensure!(lsn == end, "registration boundary missing");
                 check_marker(record, req.database, &nonce)?;
             } else {
-                changes.apply(&req, record)?;
+                Changes::apply(&mut leaves, req, record)?;
             }
         }
     }
@@ -311,14 +359,36 @@ async fn read(mut req: Request) -> Result<Changes> {
         end == req.end && req.marker.is_none(),
         "incomplete WAL interval"
     );
-    Ok(changes)
+    // Each per-leaf response describes the same interval. Account for its
+    // cost only once when consuming a batch.
+    for changes in leaves.values_mut() {
+        changes.records = records;
+        changes.wal_bytes = wal_bytes;
+        changes.prev_lsn = batch.then_some(prev_lsn);
+    }
+    Ok(leaves)
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let req = serde_json::from_reader(std::io::stdin().lock())?;
-    let changes = tokio::time::timeout(Duration::from_secs(10), read(req)).await??;
-    serde_json::to_writer(std::io::stdout().lock(), &changes)?;
+    let mut args = std::env::args().skip(1);
+    let batch = match (args.next().as_deref(), args.next()) {
+        (None, None) => false,
+        (Some("--batch"), None) => true,
+        _ => bail!("usage: ltap_wal [--batch]"),
+    };
+    let requests = if batch {
+        serde_json::from_reader(std::io::stdin().lock())?
+    } else {
+        vec![serde_json::from_reader(std::io::stdin().lock())?]
+    };
+    let leaves = tokio::time::timeout(Duration::from_secs(10), read(requests, batch)).await??;
+    if batch {
+        serde_json::to_writer(std::io::stdout().lock(), &leaves)?;
+    } else {
+        let result = leaves.into_values().next().context("missing heap")?;
+        serde_json::to_writer(std::io::stdout().lock(), &result)?;
+    }
     Ok(())
 }
 

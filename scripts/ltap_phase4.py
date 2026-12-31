@@ -24,6 +24,9 @@ SCALE = {
         "test_ltap_scale_maintenance",
     )
 }
+SERVICE = {
+    "test_runner/regress/test_ltap_batch.py": ("test_ltap_batch",),
+}
 PHYSICAL = {
     "test_runner/regress/test_ltap_codec.py": ("test_ltap_codec", "test_ltap_summaries"),
     "test_runner/regress/test_ltap_direct.py": ("test_ltap_direct", "test_ltap_direct_failures"),
@@ -48,9 +51,22 @@ PHYSICAL = {
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--suite", choices=("replica", "scale", "physical", "storage-tp", "all"), default="all"
+        "--suite",
+        choices=(
+            "replica",
+            "scale",
+            "physical",
+            "storage-tp",
+            "service",
+            "all",
+        ),
+        default="all",
     )
     args = parser.parse_args()
+    if args.suite == "service":
+        os.environ["LTAP_PHASE4"] = "1"
+        run_cases(SERVICE)
+        return
     if args.suite == "storage-tp":
         os.environ["LTAP_STORAGE_TP"] = "1"
         run_cases({"test_runner/performance/test_ltap_storage.py": ("test_ltap_storage_tp",)})

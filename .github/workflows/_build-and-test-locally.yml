@@ -570,6 +570,8 @@ jobs:
             --target "$work/python" -r scripts/ltap-requirements.txt
           PYTHONPATH="$work/python" ./scripts/ltap_phase4.py --suite scale
           PYTHONPATH="$work/python" ./scripts/ltap_phase4.py --suite physical
+          ./scripts/ltap_object_store.sh "$work/storage"
+          LTAP_WEED="$work/storage/weed" PYTHONPATH="$work/python" ./scripts/ltap_phase4.py --suite service
           ./scripts/ltap_pg_duckdb.sh "$work/replica" --replica
           export POSTGRES_DISTRIB_DIR="$work/replica"
           ./scripts/ltap_phase4.py --suite replica

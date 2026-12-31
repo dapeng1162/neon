@@ -158,12 +158,14 @@ poetry run python -m pip install --only-binary=:all: --no-deps \
   --target "$work/python" -r scripts/ltap-requirements.txt
 PYTHONPATH="$work/python" ./scripts/ltap_phase4.py --suite scale
 PYTHONPATH="$work/python" ./scripts/ltap_phase4.py --suite physical
+./scripts/ltap_object_store.sh "$work/storage"
+LTAP_WEED="$work/storage/weed" PYTHONPATH="$work/python" ./scripts/ltap_phase4.py --suite service
 ./scripts/ltap_pg_duckdb.sh "$work/replica" --replica
 export POSTGRES_DISTRIB_DIR="$work/replica"
 ./scripts/ltap_phase4.py --suite replica
 ```
 
-The [driver](../scripts/ltap_phase4.py) checks 15 physical, four scale and three replica cases
+The [driver](../scripts/ltap_phase4.py) checks 15 physical, one service, four scale and three replica cases
 by exact PG17 collection and JUnit results. See the [replica faults](regress/ltap-replica-faults.md)
 and [expanded tables](regress/ltap-scale.md) guides. The
 [physical case](regress/test_ltap_candidate.py) requires the testing
